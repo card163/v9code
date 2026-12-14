@@ -127,6 +127,23 @@ enum Action {
     CancelRestore,
 }
 
+/// Developer aid: `V9_SNAPSHOT=out.ppm` drives a scripted session (open the first thread, send
+/// `V9_DEMO_PROMPT`, open both panels, type into the shell) and saves a screenshot of the window.
+struct Demo {
+    out: PathBuf,
+    prompt: String,
+    frame: u32,
+    typed: bool,
+    asked: bool,
+}
+
+impl Demo {
+    fn from_env() -> Option<Demo> {
+        let out = std::env::var_os("V9_SNAPSHOT")?.into();
+        Some(Demo { out, prompt: std::env::var("V9_DEMO_PROMPT").unwrap_or_else(|_| "echo:hello".into()), frame: 0, typed: false, asked: false })
+    }
+}
+
 /// What the Changes panel compares the working tree against.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Compare {
@@ -156,6 +173,7 @@ pub struct App {
     dirty: bool,
     last_save: Instant,
     scroll_down: bool,
+    demo: Option<Demo>,
     changes_open: bool,
     terminal_open: bool,
     compare: Compare,
@@ -182,6 +200,7 @@ impl App {
             dirty: false,
             last_save: Instant::now(),
             scroll_down: false,
+            demo: Demo::from_env(),
             changes_open: false,
             terminal_open: false,
             compare: Compare::default(),
@@ -295,6 +314,51 @@ impl App {
         }
     }
 
+    fn run_demo(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.demo.take() else { return };
+        d.frame += 1;
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let thread = self.state.threads.first().map(|t| t.id.clone());
+        if let Some(id) = thread {
+            if d.frame == 3 {
+                self.state.selected = Some(id.clone());
+                self.changes_open = true;
+                self.terminal_open = true;
+                self.compare = Compare::Head;
+                self.want_diff = true;
+                self.draft.text = d.prompt.clone();
+                self.send(&id);
+            }
+            let live = self.state.thread(&id).is_some_and(|t| t.live);
+            if live && d.frame > 3 {
+                self.want_diff = self.want_diff || d.frame % 10 == 0;
+                if let Some(term) = self.state.thread(&id).and_then(|t| t.terminal.as_ref()).filter(|t| !d.typed && !t.parser.lock().unwrap().screen().contents().trim().is_empty()) {
+                    let data = b"echo \"V9 terminal works\"; ls --color=auto 2>/dev/null || ls -G; printf '\\033[31mred\\033[0m \\033[1;32mbold green\\033[0m\\n'\n".to_vec();
+                    self.backend.send(Cmd::TermInput { thread: id.clone(), id: term.id.clone(), data });
+                    d.typed = true;
+                    d.frame = d.frame.max(40);
+                }
+            }
+        }
+        if d.typed && d.frame == 50 && !d.asked {
+            let out = d.out.clone();
+            ctx.request_screenshot(move |img| {
+                let mut bytes = format!("P6\n{} {}\n255\n", img.width(), img.height()).into_bytes();
+                for p in &img.pixels {
+                    bytes.extend_from_slice(&[p.r(), p.g(), p.b()]);
+                }
+                let _ = std::fs::write(&out, bytes);
+                std::process::exit(0);
+            });
+            d.asked = true;
+        }
+        if d.frame > 400 {
+            eprintln!("demo timed out");
+            std::process::exit(2);
+        }
+        self.demo = Some(d);
+    }
+
     /// Opens a shell for the thread unless it has a running one.
     fn start_terminal(&mut self, thread: &str) {
         let Some(t) = self.state.thread_mut(thread) else { return };
@@ -352,6 +416,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
+        self.run_demo(ui.ctx());
         let mut actions = Vec::new();
         if self.want_diff && self.changes_open {
             self.request_diff();
@@ -715,17 +780,20 @@ impl App {
             let conn = self.state.connection(&t.connection).map(|c| c.name.clone()).unwrap_or_else(|| "(removed)".into());
             let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else { "not connected" };
             ui.horizontal(|ui| {
-                ui.heading(&t.title);
-                ui.label(RichText::new(format!("{conn} · {status}")).weak());
+                // buttons keep their place; the title gives way when space is short
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(self.changes_open, "Changes").clicked() {
-                        actions.push(Action::ToggleChanges);
-                    }
                     if ui.selectable_label(self.terminal_open, "Terminal").clicked() {
                         actions.push(Action::ToggleTerminal);
                     }
+                    if ui.selectable_label(self.changes_open, "Changes").clicked() {
+                        actions.push(Action::ToggleChanges);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&t.title).heading()).truncate());
+                    });
                 });
             });
+            ui.label(RichText::new(format!("{conn} · {status}")).weak());
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.set_width(ui.available_width());

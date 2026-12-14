@@ -82,6 +82,10 @@ are listed only while the thread is connected.
 The **Terminal** button opens an emulated terminal (colours, cursor, resize, paste, arrow/Ctrl/Alt keys) in a
 bottom panel.
 
+For development, `V9_SNAPSHOT=out.ppm V9_DEMO_PROMPT=…` runs a scripted session against the first saved thread
+(opens both panels, types into the shell) and writes a screenshot of the window, then exits. It saves state
+like a normal run, so point `V9_STATE` at a scratch file.
+
 Not built yet: mobile clients.
 
 ## Development
