@@ -92,7 +92,7 @@ repository, so a resumed thread finds them again.
 The **Terminal** button opens an emulated terminal (colours, cursor, resize, paste, arrow/Ctrl/Alt keys) in a
 bottom panel.
 
-For development, `V9_SNAPSHOT=out.ppm V9_DEMO_PROMPT=…` runs a scripted session against the first saved thread
+For development, `V9_SNAPSHOT=out.ppm V9_DEMO_PROMPT='first|second|…'` (prompts sent one after another; `V9_THEME=dark` for dark mode) runs a scripted session against the first saved thread
 (opens both panels, types into the shell) and writes a screenshot of the window, then exits. It saves state
 like a normal run, so point `V9_STATE` at a scratch file.
 

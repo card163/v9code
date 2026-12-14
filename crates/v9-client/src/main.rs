@@ -8,6 +8,12 @@ fn main() -> eframe::Result<()> {
         eframe::NativeOptions { viewport, ..Default::default() },
         Box::new(move |cc| {
             ui::install_fonts(&cc.egui_ctx);
+            v9_client::theme::install(&cc.egui_ctx);
+            match std::env::var("V9_THEME").as_deref() {
+                Ok("dark") => cc.egui_ctx.set_theme(eframe::egui::ThemePreference::Dark),
+                Ok("light") => cc.egui_ctx.set_theme(eframe::egui::ThemePreference::Light),
+                _ => {}
+            }
             Ok(Box::new(ui::App::new(cc.egui_ctx.clone(), path)))
         }),
     )

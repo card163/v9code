@@ -68,6 +68,13 @@ fn main() {
                     chunk(&session, &rest[mid..]);
                 } else if text == "mcp?" {
                     chunk(&session, &servers.to_string());
+                } else if text == "tools" {
+                    for (n, title) in ["Read Cargo.toml", "Run cargo test", "Edit src/main.rs"].iter().enumerate() {
+                        let tid = format!("g{n}");
+                        update(&session, json!({"sessionUpdate":"tool_call","toolCallId":tid,"title":title,"kind":"execute","status":"in_progress"}));
+                        update(&session, json!({"sessionUpdate":"tool_call_update","toolCallId":tid,"status":"completed"}));
+                    }
+                    chunk(&session, "All three finished.");
                 } else if text == "tool" {
                     update(&session, json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read Cargo.toml","kind":"read","status":"in_progress"}));
                     update(&session, json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"[workspace]"}}]}));

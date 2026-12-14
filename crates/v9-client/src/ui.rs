@@ -12,6 +12,7 @@ use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
 use crate::termview;
+use crate::theme;
 
 // ---------------------------------------------------------------- markdown-lite
 
@@ -76,25 +77,23 @@ fn heading(line: &str) -> Option<Block> {
 }
 
 fn markdown(ui: &mut egui::Ui, text: &str) {
+    let p = theme::pal(ui);
     for block in blocks(text) {
         match block {
             Block::Heading(level, t) => {
                 let size = 20.0 - f32::from(level.min(4)) * 1.5;
+                ui.add_space(4.0);
                 ui.label(RichText::new(t).strong().size(size));
             }
             Block::Code(c) => {
-                egui::Frame::new()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .corner_radius(6)
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(c).monospace());
-                    });
+                egui::Frame::new().fill(p.code).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(c).monospace());
+                });
             }
             Block::Bullet(t) => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("•");
+                    ui.label(RichText::new("•").color(p.weak));
                     ui.label(t);
                 });
             }
@@ -131,7 +130,8 @@ enum Action {
 /// `V9_DEMO_PROMPT`, open both panels, type into the shell) and saves a screenshot of the window.
 struct Demo {
     out: PathBuf,
-    prompt: String,
+    prompts: Vec<String>,
+    sent: usize,
     frame: u32,
     typed: bool,
     asked: bool,
@@ -140,7 +140,8 @@ struct Demo {
 impl Demo {
     fn from_env() -> Option<Demo> {
         let out = std::env::var_os("V9_SNAPSHOT")?.into();
-        Some(Demo { out, prompt: std::env::var("V9_DEMO_PROMPT").unwrap_or_else(|_| "echo:hello".into()), frame: 0, typed: false, asked: false })
+        let prompts = std::env::var("V9_DEMO_PROMPT").unwrap_or_else(|_| "echo:hello".into()).split('|').map(String::from).collect();
+        Some(Demo { out, prompts, sent: 0, frame: 0, typed: false, asked: false })
     }
 }
 
@@ -157,6 +158,7 @@ pub enum Compare {
 #[derive(Default)]
 struct Draft {
     text: String,
+    search: String,
     new_connection: Option<String>,
     new_project: Option<String>,
 }
@@ -326,17 +328,22 @@ impl App {
                 self.terminal_open = true;
                 self.compare = Compare::Head;
                 self.want_diff = true;
-                self.draft.text = d.prompt.clone();
+            }
+            // one prompt after another, each once the previous turn is over
+            let (busy, connecting) = self.state.thread(&id).map(|t| (t.busy, t.connecting)).unwrap_or_default();
+            if d.frame >= 3 && !busy && !connecting && d.sent < d.prompts.len() {
+                self.draft.text = d.prompts[d.sent].clone();
                 self.send(&id);
+                d.sent += 1;
             }
             let live = self.state.thread(&id).is_some_and(|t| t.live);
-            if live && d.frame > 3 {
+            if live && d.frame > 3 && d.sent == d.prompts.len() {
                 self.want_diff = self.want_diff || d.frame % 10 == 0;
                 if let Some(term) = self.state.thread(&id).and_then(|t| t.terminal.as_ref()).filter(|t| !d.typed && !t.parser.lock().unwrap().screen().contents().trim().is_empty()) {
                     let data = b"echo \"V9 terminal works\"; ls --color=auto 2>/dev/null || ls -G; printf '\\033[31mred\\033[0m \\033[1;32mbold green\\033[0m\\n'\n".to_vec();
                     self.backend.send(Cmd::TermInput { thread: id.clone(), id: term.id.clone(), data });
                     d.typed = true;
-                    d.frame = d.frame.max(40);
+                    d.frame = 40;
                 }
             }
         }
@@ -444,69 +451,76 @@ impl eframe::App for App {
 
 impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::Panel::left("sidebar").exact_size(250.0).show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.heading("V9 Code");
-            ui.add_space(6.0);
-
+        let p = theme::pal(ui);
+        let frame = egui::Frame::new().fill(p.side).inner_margin(Margin::symmetric(10, 12));
+        egui::Panel::left("sidebar").exact_size(268.0).frame(frame).show(ui, |ui| {
             let conn = self.connection_for_new();
-            if let Some(conn) = &conn {
-                let name = |id: &str| self.state.connection(id).map(|c| c.name.clone()).unwrap_or_default();
-                egui::ComboBox::from_id_salt("new_conn").width(ui.available_width()).selected_text(name(conn)).show_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 34.0;
+                if ui.add_enabled(conn.is_some(), egui::Button::new(RichText::new("+  New thread").strong()).min_size(egui::vec2(w, 32.0)).fill(p.card).stroke(egui::Stroke::new(1.0, p.line))).clicked() {
+                    actions.push(Action::NewThread);
+                }
+                // where the next thread goes
+                ui.menu_button("▾", |ui| {
+                    ui.set_min_width(220.0);
+                    ui.label(RichText::new("Connection").small().color(p.weak));
                     for c in &self.state.connections {
                         ui.selectable_value(&mut self.draft.new_connection, Some(c.id.clone()), &c.name);
                     }
-                });
-                let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone());
-                egui::ComboBox::from_id_salt("new_proj").width(ui.available_width()).selected_text(project.unwrap_or_else(|| "No project".into())).show_ui(ui, |ui| {
+                    ui.separator();
+                    ui.label(RichText::new("Project").small().color(p.weak));
                     ui.selectable_value(&mut self.draft.new_project, None, "No project");
-                    for p in &self.state.projects {
-                        ui.selectable_value(&mut self.draft.new_project, Some(p.id.clone()), &p.name);
+                    for pr in &self.state.projects {
+                        ui.selectable_value(&mut self.draft.new_project, Some(pr.id.clone()), &pr.name);
                     }
                 });
-                if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("New thread")).clicked() {
-                    actions.push(Action::NewThread);
+            });
+            if conn.is_none() {
+                if ui.link("Add a connection to begin").clicked() {
+                    self.settings_open = true;
                 }
-            } else if ui.button("Add a connection").clicked() {
-                self.settings_open = true;
+            } else {
+                let name = conn.as_deref().and_then(|c| self.state.connection(c)).map(|c| c.name.clone()).unwrap_or_default();
+                let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone()).unwrap_or_else(|| "no project".into());
+                ui.label(RichText::new(format!("{name} · {project}")).small().color(p.weak));
             }
-            ui.separator();
+            ui.add_space(6.0);
+            ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text("Search threads").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 6)));
+            ui.add_space(8.0);
 
-            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 40.0).show(ui, |ui| {
-                let mut groups: Vec<(Option<String>, String)> = vec![(None, "No project".into())];
+            let needle = self.draft.search.trim().to_lowercase();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
+                let mut groups: Vec<(Option<String>, String)> = vec![(None, "Chats".into())];
                 groups.extend(self.state.projects.iter().map(|p| (Some(p.id.clone()), p.name.clone())));
                 for (pid, pname) in groups {
-                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.project == pid).rev().collect();
+                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.project == pid && (needle.is_empty() || t.title.to_lowercase().contains(&needle))).rev().collect();
                     if threads.is_empty() {
                         continue;
                     }
-                    ui.label(RichText::new(pname).small().weak());
-                    for t in threads {
-                        let selected = self.state.selected.as_deref() == Some(t.id.as_str());
-                        let mark = if t.busy || t.connecting { "… " } else { "" };
-                        let resp = ui.selectable_label(selected, format!("{mark}{}", t.title));
-                        if resp.clicked() {
-                            actions.push(Action::Select(t.id.clone()));
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Delete thread").clicked() {
-                                actions.push(Action::DeleteThread(t.id.clone()));
-                                ui.close();
+                    egui::CollapsingHeader::new(RichText::new(pname).small().color(p.weak)).id_salt(("group", &pid)).default_open(true).show(ui, |ui| {
+                        for t in threads {
+                            let selected = self.state.selected.as_deref() == Some(t.id.as_str());
+                            let resp = list_row(ui, selected, &t.title, t.busy || t.connecting, &p);
+                            if resp.clicked() {
+                                actions.push(Action::Select(t.id.clone()));
                             }
-                        });
-                    }
-                    ui.add_space(6.0);
+                            resp.context_menu(|ui| {
+                                if ui.button("Delete thread").clicked() {
+                                    actions.push(Action::DeleteThread(t.id.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
                 }
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                if ui.button("Settings").clicked() {
+                if list_row(ui, false, "Settings", false, &p).clicked() {
                     self.settings_open = true;
                 }
             });
         });
     }
-
-
 
     fn terminal_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let Some(id) = self.state.selected.clone().filter(|_| self.terminal_open) else { return };
@@ -733,52 +747,37 @@ impl App {
     }
 
     fn main_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let p = theme::pal(ui);
         let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
         let Some(id) = selected else {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() / 3.0);
-                    ui.heading("What should we build?");
-                    ui.label(if self.state.connections.is_empty() {
+                    ui.label(RichText::new("What should we build?").size(28.0));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(if self.state.connections.is_empty() {
                         "Add a connection in Settings: the proxy address and its access token."
                     } else {
-                        "Pick a connection and press New thread."
-                    });
+                        "Start a new thread from the sidebar."
+                    }).color(p.weak));
                 });
             });
             return;
         };
+        const COLUMN: f32 = 760.0;
 
-        egui::Panel::bottom("composer").show(ui, |ui| {
-            ui.add_space(6.0);
-            let busy = self.state.thread(&id).is_some_and(|t| t.busy);
-            let box_id = ui.make_persistent_id(("composer", &id));
-            let focused = ui.ctx().memory(|m| m.has_focus(box_id));
-            let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            ui.add(
-                egui::TextEdit::multiline(&mut self.draft.text)
-                    .id(box_id)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Ask anything. Enter sends, Shift+Enter adds a line."),
-            );
-            ui.horizontal(|ui| {
-                if busy {
-                    if ui.button("Stop").clicked() {
-                        actions.push(Action::Stop(id.clone()));
-                    }
-                } else if ui.button("Send").clicked() || enter {
-                    actions.push(Action::Send(id.clone()));
-                }
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 10));
+        egui::Panel::bottom("composer").frame(frame).show(ui, |ui| {
+            let col = ui.available_width().min(COLUMN);
+            ui.vertical_centered(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, &id, actions, &p));
             });
-            ui.add_space(4.0);
         });
 
         let stick = std::mem::take(&mut self.scroll_down);
-        egui::CentralPanel::default().show(ui, |ui| {
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 8));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let Some(t) = self.state.thread(&id) else { return };
-            let conn = self.state.connection(&t.connection).map(|c| c.name.clone()).unwrap_or_else(|| "(removed)".into());
-            let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else if t.session.is_some() { "not connected · resumes on your next message" } else { "not connected" };
             ui.horizontal(|ui| {
                 // buttons keep their place; the title gives way when space is short
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -789,23 +788,107 @@ impl App {
                         actions.push(Action::ToggleChanges);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&t.title).heading()).truncate());
+                        ui.add(egui::Label::new(RichText::new(&t.title).strong().size(15.0)).truncate());
                     });
                 });
             });
-            ui.label(RichText::new(format!("{conn} · {status}")).weak());
             ui.separator();
+            let width = ui.available_width();
             egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(width);
                 if stick {
                     ui.ctx().request_repaint();
                 }
-                for (n, item) in t.items.iter().enumerate() {
-                    ui.push_id(n, |ui| item_ui(ui, &id, item, actions));
-                    ui.add_space(8.0);
-                }
+                let col = width.min(COLUMN);
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add_space(8.0);
+                        let mut n = 0;
+                        while n < t.items.len() {
+                            // consecutive tool calls fold into one line
+                            if matches!(t.items[n], Item::Tool(_)) {
+                                let start = n;
+                                while n < t.items.len() && matches!(t.items[n], Item::Tool(_)) {
+                                    n += 1;
+                                }
+                                let tools: Vec<&crate::model::ToolItem> = t.items[start..n].iter().filter_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).collect();
+                                ui.push_id(start, |ui| tool_group(ui, &tools, &p));
+                            } else {
+                                ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col));
+                                n += 1;
+                            }
+                            ui.add_space(10.0);
+                        }
+                        ui.add_space(24.0);
+                    });
+                });
             });
         });
+    }
+
+    /// The rounded input box with the send/stop button, and a quiet status line under it.
+    fn composer(&mut self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette) {
+        let busy = self.state.thread(id).is_some_and(|t| t.busy);
+        let box_id = ui.make_persistent_id(("composer", id));
+        let focused = ui.ctx().memory(|m| m.has_focus(box_id));
+        let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let stroke = egui::Stroke::new(1.0, if focused { p.accent.gamma_multiply(0.7) } else { p.line });
+        let mut go = enter;
+        egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(18).inner_margin(Margin { left: 16, right: 10, top: 12, bottom: 8 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::TextEdit::multiline(&mut self.draft.text)
+                    .id(box_id)
+                    .frame(egui::Frame::NONE)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Ask anything. Shift+Enter for a new line."),
+            );
+            ui.horizontal(|ui| {
+                if let Some(t) = self.state.thread(id) {
+                    let agent = self.state.connection(&t.connection).map(|c| if c.agent.is_empty() { c.name.clone() } else { format!("{} · {}", c.name, c.agent) }).unwrap_or_default();
+                    ui.label(RichText::new(agent).small().color(p.weak));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                    let can = busy || !self.draft.text.trim().is_empty();
+                    let fill = if can { p.accent } else { p.line };
+                    let fill = if resp.hovered() && can { fill.gamma_multiply(0.85) } else { fill };
+                    let c = rect.center();
+                    ui.painter().circle_filled(c, 16.0, fill);
+                    let white = Color32::WHITE;
+                    if busy {
+                        ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)), 2.0, white);
+                    } else {
+                        let st = egui::Stroke::new(2.0, white);
+                        ui.painter().line_segment([c + egui::vec2(0.0, 7.0), c + egui::vec2(0.0, -7.0)], st);
+                        ui.painter().line_segment([c + egui::vec2(-6.0, -1.0), c + egui::vec2(0.0, -7.0)], st);
+                        ui.painter().line_segment([c + egui::vec2(6.0, -1.0), c + egui::vec2(0.0, -7.0)], st);
+                    }
+                    if resp.clicked() {
+                        if busy {
+                            actions.push(Action::Stop(id.to_string()));
+                        } else {
+                            go = true;
+                        }
+                    }
+                });
+            });
+        });
+        if go && !busy {
+            actions.push(Action::Send(id.to_string()));
+        }
+        if let Some(t) = self.state.thread(id) {
+            let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else if t.session.is_some() { "not connected · resumes on your next message" } else { "not connected" };
+            let color = if t.live { p.ok } else { p.weak };
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, color);
+                let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| format!("  ·  {}", p.path)).unwrap_or_default();
+                ui.add(egui::Label::new(RichText::new(format!("{status}{project}")).small().color(p.weak)).truncate());
+            });
+        }
     }
 
     fn settings(&mut self, ctx: &egui::Context) {
@@ -910,80 +993,151 @@ impl App {
     }
 }
 
-fn card(ui: &mut egui::Ui, fill: Color32, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        body(ui);
+/// A small filled or hollow dot, used as a status marker.
+fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
+    if filled {
+        ui.painter().circle_filled(r.center(), 4.0, color);
+    } else {
+        ui.painter().circle_stroke(r.center(), 3.5, egui::Stroke::new(1.5, color));
+    }
+}
+
+/// One clickable list row: highlight on hover/selection, text cut with "…", optional busy dot.
+fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, busy: bool, p: &theme::Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    if selected || resp.hovered() {
+        let fill = if selected { p.bubble } else { p.bubble.gamma_multiply(0.55) };
+        ui.painter().rect_filled(rect, 8.0, fill);
+    }
+    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(egui::FontId::proportional(14.0), p.text));
+    job.wrap = egui::text::TextWrapping { max_width: rect.width() - if busy { 38.0 } else { 20.0 }, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    if busy {
+        ui.painter().circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 3.5, p.accent);
+    }
+    resp
+}
+
+fn tool_color(status: &str, p: &theme::Palette) -> Color32 {
+    match status {
+        "completed" => p.ok,
+        "failed" => p.bad,
+        "in_progress" => p.accent,
+        _ => p.weak,
+    }
+}
+
+fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
+    ui.horizontal(|ui| {
+        if t.status == "in_progress" {
+            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+        } else {
+            dot(ui, tool_color(&t.status, p), t.status != "pending");
+        }
+        let label = if t.kind.is_empty() { t.title.clone() } else { format!("{}  ·  {}", t.title, t.kind) };
+        if t.text.is_empty() {
+            ui.add(egui::Label::new(RichText::new(label).color(p.weak)).truncate());
+        } else {
+            egui::CollapsingHeader::new(RichText::new(label).color(p.weak)).id_salt(&t.id).show(ui, |ui| {
+                egui::Frame::new().fill(p.code).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(&t.text).monospace());
+                });
+            });
+        }
     });
 }
 
-fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>) {
-    let v = ui.visuals().clone();
+/// Consecutive tool calls: one is a row, several fold under "Ran N commands".
+fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], p: &theme::Palette) {
+    if let [one] = tools {
+        return tool_row(ui, one, p);
+    }
+    let running = tools.iter().any(|t| t.status == "in_progress");
+    let failed = tools.iter().filter(|t| t.status == "failed").count();
+    let mut title = format!("Ran {} commands", tools.len());
+    if failed > 0 {
+        title.push_str(&format!("  ·  {failed} failed"));
+    }
+    ui.horizontal(|ui| {
+        if running {
+            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+        } else {
+            dot(ui, if failed > 0 { p.bad } else { p.ok }, true);
+        }
+        egui::CollapsingHeader::new(RichText::new(title).color(p.weak)).id_salt(("group", &tools[0].id)).default_open(false).show(ui, |ui| {
+            for t in tools {
+                tool_row(ui, t, p);
+            }
+        });
+    });
+}
+
+fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32) {
     match item {
-        Item::User(t) => card(ui, v.faint_bg_color, |ui| {
-            ui.label(RichText::new("You").small().weak());
-            ui.label(t);
-        }),
-        Item::Agent(t) => markdown(ui, t),
-        Item::Thought(t) => {
-            egui::CollapsingHeader::new(RichText::new("Thinking").weak()).show(ui, |ui| {
-                ui.label(RichText::new(t).weak());
+        Item::User(t) => {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                    ui.set_max_width(col * 0.82);
+                    ui.add(egui::Label::new(t.as_str()).wrap());
+                });
             });
         }
-        Item::Tool(t) => card(ui, v.extreme_bg_color, |ui| {
-            let (mark, color) = match t.status.as_str() {
-                "completed" => ("done", Color32::from_rgb(80, 170, 100)),
-                "failed" => ("failed", Color32::from_rgb(210, 90, 80)),
-                "in_progress" => ("running", Color32::from_rgb(200, 160, 60)),
-                _ => ("pending", v.weak_text_color()),
-            };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("[{mark}]")).color(color).monospace());
-                ui.label(RichText::new(&t.title).strong());
-                if !t.kind.is_empty() {
-                    ui.label(RichText::new(&t.kind).weak());
+        Item::Agent(t) => markdown(ui, t),
+        Item::Thought(t) => {
+            egui::CollapsingHeader::new(RichText::new("Thinking").italics().color(p.weak)).show(ui, |ui| {
+                ui.label(RichText::new(t).color(p.weak));
+            });
+        }
+        Item::Tool(_) => {}
+        Item::Permission { req, title, options, answer } => {
+            egui::Frame::new().fill(p.warn_fill).stroke(egui::Stroke::new(1.0, p.warn_line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Permission requested").small().color(p.weak));
+                ui.label(RichText::new(title).strong());
+                match answer {
+                    Some(a) => {
+                        ui.label(RichText::new(format!("Answered: {a}")).color(p.weak));
+                    }
+                    None => {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for o in options {
+                                let allow = o.name.to_lowercase().contains("allow");
+                                let b = if allow { egui::Button::new(RichText::new(&o.name).color(Color32::WHITE)).fill(p.accent) } else { egui::Button::new(&o.name) };
+                                if ui.add(b).clicked() {
+                                    actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: Some(o.id.clone()), label: o.name.clone() });
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: None, label: "Cancelled".into() });
+                            }
+                        });
+                    }
                 }
             });
-            if !t.text.is_empty() {
-                egui::CollapsingHeader::new("Output").id_salt(&t.id).show(ui, |ui| {
-                    ui.label(RichText::new(&t.text).monospace());
-                });
-            }
-        }),
-        Item::Permission { req, title, options, answer } => card(ui, Color32::from_rgb(70, 55, 20), |ui| {
-            ui.label(RichText::new("Permission requested").small());
-            ui.label(RichText::new(title).strong());
-            match answer {
-                Some(a) => {
-                    ui.label(RichText::new(format!("Answered: {a}")).weak());
-                }
-                None => {
-                    ui.horizontal_wrapped(|ui| {
-                        for o in options {
-                            if ui.button(&o.name).clicked() {
-                                actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: Some(o.id.clone()), label: o.name.clone() });
-                            }
+        }
+        Item::Plan(rows) => {
+            egui::Frame::new().stroke(egui::Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Plan").small().color(p.weak));
+                for r in rows {
+                    ui.horizontal(|ui| {
+                        match r.status.as_str() {
+                            "completed" => dot(ui, p.ok, true),
+                            "in_progress" => dot(ui, p.accent, true),
+                            _ => dot(ui, p.weak, false),
                         }
-                        if ui.button("Cancel").clicked() {
-                            actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: None, label: "Cancelled".into() });
-                        }
+                        let text = RichText::new(&r.content);
+                        ui.label(if r.status == "completed" { text.color(p.weak).strikethrough() } else { text });
                     });
                 }
-            }
-        }),
-        Item::Plan(rows) => card(ui, v.faint_bg_color, |ui| {
-            ui.label(RichText::new("Plan").small().weak());
-            for r in rows {
-                let mark = match r.status.as_str() {
-                    "completed" => "[x]",
-                    "in_progress" => "[~]",
-                    _ => "[ ]",
-                };
-                ui.label(format!("{mark} {}", r.content));
-            }
-        }),
+            });
+        }
         Item::Notice(t) => {
-            ui.label(RichText::new(t).color(Color32::from_rgb(210, 110, 90)));
+            ui.label(RichText::new(t).small().color(p.bad));
         }
     }
 }
