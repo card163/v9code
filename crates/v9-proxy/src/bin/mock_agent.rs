@@ -26,12 +26,14 @@ fn update(session: &str, u: Value) {
 fn choices(config_options: bool, mode: &str, model: &str, effort: &str) -> Value {
     let modes = [("ask", "Ask before edits"), ("code", "Edit automatically"), ("plan", "Plan only")];
     let models = [("mock-small", "Mock Small"), ("mock-large", "Mock Large")];
+    // the larger model is marked as drawing on paid usage credits
+    let model_json = |(v, n): &(&str, &str)| json!({"value": v, "name": n, "_meta": {"requiresUsageCredits": *v == "mock-large"}});
     if config_options {
         json!({"configOptions": [
             {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode,
              "options": modes.iter().map(|(v, n)| json!({"value": v, "name": n})).collect::<Vec<_>>()},
             {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
-             "options": [{"group": "mock", "name": "Mock", "options": models.iter().map(|(v, n)| json!({"value": v, "name": n})).collect::<Vec<_>>()}]},
+             "options": [{"group": "mock", "name": "Mock", "options": models.iter().map(model_json).collect::<Vec<_>>()}]},
             {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": effort,
              "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]}
         ]})

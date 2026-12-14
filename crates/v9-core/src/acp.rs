@@ -239,6 +239,8 @@ pub enum Via {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChoiceOption {
+    /// The agent marked this option (`_meta.requiresUsageCredits`) as drawing on paid usage credits.
+    pub credits: bool,
     pub value: String,
     pub name: String,
     pub description: String,
@@ -314,7 +316,7 @@ pub fn parse_choices(result: &Value) -> Choices {
             for i in items {
                 let value = str_field(i, "value");
                 if !value.is_empty() {
-                    options.push(ChoiceOption { name: opt_str(i, "name").unwrap_or_else(|| value.clone()), description: str_field(i, "description"), value });
+                    options.push(ChoiceOption { credits: i["_meta"]["requiresUsageCredits"] == true, name: opt_str(i, "name").unwrap_or_else(|| value.clone()), description: str_field(i, "description"), value });
                 }
             }
         }
@@ -343,7 +345,7 @@ fn legacy(v: Option<&Value>, current: &str, list: &str, id_key: &str) -> Option<
         .get(list)?
         .as_array()?
         .iter()
-        .map(|o| ChoiceOption { value: str_field(o, id_key), name: opt_str(o, "name").unwrap_or_else(|| str_field(o, id_key)), description: str_field(o, "description") })
+        .map(|o| ChoiceOption { credits: o["_meta"]["requiresUsageCredits"] == true, value: str_field(o, id_key), name: opt_str(o, "name").unwrap_or_else(|| str_field(o, id_key)), description: str_field(o, "description") })
         .filter(|o| !o.value.is_empty())
         .collect();
     (!options.is_empty()).then(|| Choice { via: Via::Method, current: str_field(v, current), options })
@@ -371,7 +373,7 @@ mod choice_tests {
                 {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "ask",
                  "options": [{"value": "ask", "name": "Ask"}, {"value": "code", "name": "Code", "description": "edits"}]},
                 {"id": "m", "name": "Model", "category": "model", "type": "select", "currentValue": "b",
-                 "options": [{"group": "g", "name": "G", "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]}]},
+                 "options": [{"group": "g", "name": "G", "options": [{"value": "a", "name": "A", "_meta": {"requiresUsageCredits": true}}, {"value": "b", "name": "B"}]}]},
                 {"id": "effort", "category": "thought_level", "currentValue": "x", "options": [{"value": "x", "name": "X"}]}
             ],
             "modes": {"currentModeId": "ignored", "availableModes": [{"id": "ignored", "name": "I"}]}
@@ -381,6 +383,7 @@ mod choice_tests {
         assert_eq!(mode.options[1].description, "edits");
         assert_eq!(c.effort.as_ref().unwrap().via, Via::Config("effort".into()));
         let model = c.model.unwrap();
+        assert!(model.options[0].credits && !model.options[1].credits);
         assert_eq!((model.via.clone(), model.current_name().to_string(), model.options.len()), (Via::Config("m".into()), "B".to_string(), 2));
     }
 

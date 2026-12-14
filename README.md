@@ -102,7 +102,8 @@ Under the message box, the client shows the permission mode and the model the ag
 session and lets you change them. It reads session config options (`configOptions`, categories `mode`
 and `model`) and falls back to the older `modes` / `models` fields; changes go out as
 `session/set_config_option`, `session/set_mode` or `session/set_model`. Agents that offer neither
-show no selector.
+show no selector. An option the agent marks with `_meta.requiresUsageCredits: true` gets a
+"Requires usage credits" tag; the client never guesses this from a model's name.
 
 Not built yet: mobile clients.
 

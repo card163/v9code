@@ -183,6 +183,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "Actions" => "操作",
         "More models" => "更多模型",
         "Effort" => "推理强度",
+        "Requires usage credits" => "需要用量额度",
         "Mode" => "权限模式",
         "Model" => "模型",
         "Open a panel" => "打开面板",

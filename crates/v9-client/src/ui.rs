@@ -1638,10 +1638,10 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
     let mut pick_effort: Option<usize> = None;
     let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
     egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
-        ui.set_width(250.0);
+        ui.set_width(310.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         for (n, o) in c.options.iter().take(SHOWN).enumerate() {
-            if choice_row(ui, &o.name, &o.description, o.value == c.current, Some(n + 1), p) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, KEYS[n])) {
+            if choice_row(ui, &o.name, &o.description, o.credits, o.value == c.current, Some(n + 1), p) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, KEYS[n])) {
                 pick = Some(n);
                 ui.close();
             }
@@ -1652,7 +1652,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
                 ui.set_width(200.0);
                 for (n, o) in e.options.iter().enumerate() {
-                    if choice_row(ui, &o.name, &o.description, o.value == e.current, None, p) {
+                    if choice_row(ui, &o.name, &o.description, o.credits, o.value == e.current, None, p) {
                         pick_effort = Some(n);
                         ui.close();
                     }
@@ -1664,7 +1664,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             ui.menu_button(format!("  {}", tr("More models")), |ui| {
                 ui.set_width(230.0);
                 for (n, o) in c.options.iter().enumerate().skip(SHOWN) {
-                    if choice_row(ui, &o.name, &o.description, o.value == c.current, None, p) {
+                    if choice_row(ui, &o.name, &o.description, o.credits, o.value == c.current, None, p) {
                         pick = Some(n);
                         ui.close();
                     }
@@ -1687,7 +1687,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
 }
 
 /// One roomy menu row: the name on the left, a blue check (current) or its number key on the right.
-fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, current: bool, number: Option<usize>, p: &theme::Palette) -> bool {
+fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, credits: bool, current: bool, number: Option<usize>, p: &theme::Palette) -> bool {
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(400.0), 32.0), egui::Sense::click());
     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !description.is_empty() {
@@ -1697,7 +1697,22 @@ fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, current: bool, n
         ui.painter().rect_filled(rect, 8.0, p.bubble);
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
-    ui.painter().text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, name, font.clone(), p.text);
+    let name_rect = ui.painter().text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, name, font.clone(), p.text);
+    if credits {
+        // a small pill: (i) Requires usage credits
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let galley = ui.painter().layout_no_wrap(tr("Requires usage credits").to_string(), small, p.weak);
+        let pill = egui::Rect::from_min_size(
+            egui::pos2(name_rect.right() + 10.0, rect.center().y - 11.0),
+            egui::vec2(galley.size().x + 32.0, 22.0),
+        );
+        ui.painter().rect_filled(pill, 11.0, p.bubble);
+        let ic = egui::pos2(pill.left() + 12.0, pill.center().y);
+        ui.painter().circle_stroke(ic, 5.5, egui::Stroke::new(1.2, p.weak));
+        ui.painter().line_segment([ic + egui::vec2(0.0, -0.5), ic + egui::vec2(0.0, 2.5)], egui::Stroke::new(1.2, p.weak));
+        ui.painter().circle_filled(ic + egui::vec2(0.0, -2.5), 0.8, p.weak);
+        ui.painter().galley(egui::pos2(pill.left() + 22.0, pill.center().y - galley.size().y / 2.0), galley, p.weak);
+    }
     let right = rect.right_center() - egui::vec2(12.0, 0.0);
     if current {
         icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(right - egui::vec2(4.0, 0.0), egui::vec2(16.0, 16.0)), p.accent);
