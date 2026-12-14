@@ -292,6 +292,7 @@ pub struct App {
     settings_open: bool,
     probes: std::collections::HashMap<String, String>,
     add_connection: Connection,
+    add_credit_model: String,
     add_project: Project,
     dirty: bool,
     last_save: Instant,
@@ -333,6 +334,7 @@ impl App {
             draft: Draft::default(),
             probes: Default::default(),
             add_connection: Connection::default(),
+            add_credit_model: String::new(),
             add_project: Project::default(),
             dirty: false,
             last_save: Instant::now(),
@@ -1301,7 +1303,7 @@ impl App {
                     for (kind, label) in [(ChoiceKind::Mode, tr("Mode")), (ChoiceKind::Model, tr("Model"))] {
                         if let Some(c) = t.choices.get(kind) {
                             let effort = if kind == ChoiceKind::Model { t.choices.effort.as_ref() } else { None };
-                            choice_menu(ui, id, kind, label, c, effort, actions, p);
+                            choice_menu(ui, id, kind, label, c, effort, &self.state, actions, p);
                         }
                     }
                 }
@@ -1481,6 +1483,47 @@ impl App {
                 });
 
                 ui.add_space(18.0);
+                section(ui, &p, tr("Usage credits"), tr("Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu."));
+                let mut toggles: Vec<(String, String, bool)> = Vec::new();
+                let mut rows: Vec<(String, String)> = self.state.seen_models.clone();
+                for m in &self.state.credit_models {
+                    // marks for models no agent has offered yet (typed by hand) stay listed
+                    if !rows.iter().any(|(v, n)| m.eq_ignore_ascii_case(v) || m.eq_ignore_ascii_case(n)) {
+                        rows.push((m.clone(), m.clone()));
+                    }
+                }
+                if rows.is_empty() {
+                    ui.label(RichText::new(tr("Models appear here once a connection has offered them.")).small().color(p.weak));
+                }
+                for (value, name) in &rows {
+                    let marked = self.state.credit_models.iter().any(|m| m.eq_ignore_ascii_case(value) || m.eq_ignore_ascii_case(name));
+                    let mut on = marked;
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut on, name.as_str());
+                        if name != value {
+                            ui.label(RichText::new(value).small().color(p.weak));
+                        }
+                    });
+                    if on != marked {
+                        toggles.push((value.clone(), name.clone(), on));
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let w = ui.available_width() - 90.0;
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.add_credit_model).hint_text(tr("Model id or name")).desired_width(w).margin(Margin::symmetric(8, 6)));
+                    let add = ui.add_enabled(!self.add_credit_model.trim().is_empty(), egui::Button::new(tr("Add"))).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.add_credit_model.trim().is_empty());
+                    if add {
+                        let m = std::mem::take(&mut self.add_credit_model).trim().to_string();
+                        toggles.push((m.clone(), m, true));
+                    }
+                });
+                for (value, name, on) in toggles {
+                    self.state.set_credit_model(&value, &name, on);
+                    self.dirty = true;
+                }
+
+                ui.add_space(18.0);
                 section(ui, &p, tr("Appearance"), "");
                 ui.horizontal(|ui| {
                     for (value, label) in [("", tr("System")), ("light", tr("Light")), ("dark", tr("Dark"))] {
@@ -1622,7 +1665,7 @@ static DEMO_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// A quiet "Sonnet 5.5" button that opens, above it, the options the agent offers for `kind`:
 /// the first four with their number keys, the rest under a submenu.
-fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, effort: Option<&v9_core::acp::Choice>, actions: &mut Vec<Action>, p: &theme::Palette) {
+fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, effort: Option<&v9_core::acp::Choice>, state: &State, actions: &mut Vec<Action>, p: &theme::Palette) {
     let current = c.current_name();
     let current = if current.chars().count() > 28 { format!("{}…", current.chars().take(27).collect::<String>()) } else { current.to_string() };
     let resp = ui
@@ -1641,7 +1684,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
         ui.set_width(310.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         for (n, o) in c.options.iter().take(SHOWN).enumerate() {
-            if choice_row(ui, &o.name, &o.description, o.credits, o.value == c.current, Some(n + 1), p) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, KEYS[n])) {
+            if choice_row(ui, &o.name, &o.description, state.needs_credits(o), o.value == c.current, Some(n + 1), p) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, KEYS[n])) {
                 pick = Some(n);
                 ui.close();
             }
@@ -1652,7 +1695,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
                 ui.set_width(200.0);
                 for (n, o) in e.options.iter().enumerate() {
-                    if choice_row(ui, &o.name, &o.description, o.credits, o.value == e.current, None, p) {
+                    if choice_row(ui, &o.name, &o.description, state.needs_credits(o), o.value == e.current, None, p) {
                         pick_effort = Some(n);
                         ui.close();
                     }
@@ -1664,7 +1707,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             ui.menu_button(format!("  {}", tr("More models")), |ui| {
                 ui.set_width(230.0);
                 for (n, o) in c.options.iter().enumerate().skip(SHOWN) {
-                    if choice_row(ui, &o.name, &o.description, o.credits, o.value == c.current, None, p) {
+                    if choice_row(ui, &o.name, &o.description, state.needs_credits(o), o.value == c.current, None, p) {
                         pick = Some(n);
                         ui.close();
                     }

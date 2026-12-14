@@ -103,7 +103,9 @@ session and lets you change them. It reads session config options (`configOption
 and `model`) and falls back to the older `modes` / `models` fields; changes go out as
 `session/set_config_option`, `session/set_mode` or `session/set_model`. Agents that offer neither
 show no selector. An option the agent marks with `_meta.requiresUsageCredits: true` gets a
-"Requires usage credits" tag; the client never guesses this from a model's name.
+"Requires usage credits" tag; the client never guesses this from a model's name. Settings has a "Usage credits" list where you tick
+the models that need credits yourself (it lists every model an agent has offered; you can also type an
+id or name).
 
 Not built yet: mobile clients.
 

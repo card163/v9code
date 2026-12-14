@@ -107,6 +107,12 @@ pub struct State {
     /// "" (follow the system), "en" or "zh".
     #[serde(default)]
     pub language: String,
+    /// Models (their id or their name, any case) the user marked as drawing on paid usage credits.
+    #[serde(default)]
+    pub credit_models: Vec<String>,
+    /// Every model an agent has offered so far, `(id, name)`, so Settings can list them offline.
+    #[serde(default)]
+    pub seen_models: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -207,6 +213,23 @@ impl State {
 
     pub fn connection(&self, id: &str) -> Option<&Connection> {
         self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// Whether an option carries the "requires usage credits" tag: the agent said so, or the user did.
+    pub fn needs_credits(&self, o: &v9_core::acp::ChoiceOption) -> bool {
+        o.credits || self.credit_models.iter().any(|m| m.eq_ignore_ascii_case(&o.value) || m.eq_ignore_ascii_case(&o.name))
+    }
+
+    /// Turns the mark on or off for a model, by its id.
+    pub fn set_credit_model(&mut self, value: &str, name: &str, on: bool) {
+        let hit = |m: &String| m.eq_ignore_ascii_case(value) || m.eq_ignore_ascii_case(name);
+        if on {
+            if !self.credit_models.iter().any(hit) {
+                self.credit_models.push(value.to_string());
+            }
+        } else {
+            self.credit_models.retain(|m| !hit(m));
+        }
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -313,6 +336,11 @@ impl State {
                 }
             }
             Event::Choices { thread, choices } => {
+                for o in choices.model.iter().flat_map(|c| &c.options) {
+                    if !self.seen_models.iter().any(|(v, _)| *v == o.value) {
+                        self.seen_models.push((o.value.clone(), o.name.clone()));
+                    }
+                }
                 if let Some(t) = self.thread_mut(&thread) {
                     t.choices = choices;
                 }
@@ -458,6 +486,26 @@ mod tests {
         assert_eq!(t.items, vec![Item::User("hello there".into()), Item::Agent("ab".into())]);
         s.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
         assert!(!s.thread(&id).unwrap().busy);
+    }
+
+    #[test]
+    fn the_user_can_mark_models_that_need_credits() {
+        use v9_core::acp::{parse_choices, ChoiceOption};
+        let (mut s, id) = state();
+        let opt = |v: &str, n: &str, credits| ChoiceOption { value: v.into(), name: n.into(), description: String::new(), credits };
+        assert!(!s.needs_credits(&opt("fable", "Fable 5.2", false)));
+        s.set_credit_model("fable", "Fable 5.2", true);
+        s.set_credit_model("fable", "Fable 5.2", true);
+        assert_eq!(s.credit_models, vec!["fable"]);
+        assert!(s.needs_credits(&opt("fable", "Fable 5.2", false)));
+        assert!(s.needs_credits(&opt("other", "FABLE 5.2", false)), "matches the name too, in any case");
+        assert!(s.needs_credits(&opt("x", "X", true)), "the agent's own mark counts");
+        s.set_credit_model("fable", "Fable 5.2", false);
+        assert!(s.credit_models.is_empty());
+        let offered = parse_choices(&serde_json::json!({"configOptions": [{"id": "model", "category": "model", "currentValue": "a", "options": [{"value": "a", "name": "A"}]}]}));
+        s.apply(Event::Choices { thread: id.clone(), choices: offered.clone() });
+        s.apply(Event::Choices { thread: id, choices: offered });
+        assert_eq!(s.seen_models, vec![("a".to_string(), "A".to_string())]);
     }
 
     #[test]
