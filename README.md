@@ -50,7 +50,9 @@ A thread remembers its ACP session id (in `~/.v9/state.json`). After a restart, 
 asks the agent to pick the session up again: `session/resume` when the agent advertises it, otherwise
 `session/load` (the history it replays is dropped, since the thread already shows it). If the agent cannot
 restore the session, a new one is started and the thread says so. Agents that support neither start fresh
-every time.
+every time. Verified against `claude-agent-acp`: a restarted thread kept its session id and the agent remembered
+the earlier turn. `V9_REAL_AGENT=<cmd> cargo test -p v9-client --test real_agent -- --ignored` repeats that check
+(it spends two tiny prompts of the agent's own quota).
 
 ### Terminals
 
