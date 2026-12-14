@@ -28,6 +28,10 @@ pub enum Icon {
     Eye,
     /// A token is visible (shows a struck-through eye: click to hide).
     EyeOff,
+    /// A paperclip: add files.
+    Attach,
+    /// A square with a slash: slash commands.
+    Slash,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -94,6 +98,13 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
         }
         Icon::Folder => {
             line(p, &[at(-7.0, -4.0), at(-7.0, 5.0), at(7.0, 5.0), at(7.0, -2.0), at(0.5, -2.0), at(-1.0, -4.0), at(-7.0, -4.0)], s);
+        }
+        Icon::Attach => {
+            line(p, &[at(4.0, -2.0), at(-2.5, 5.0), at(-5.5, 5.0), at(-6.5, 2.0), at(2.0, -6.5), at(5.5, -5.0), at(6.0, -1.5), at(-1.0, 6.5)], s);
+        }
+        Icon::Slash => {
+            line(p, &[at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0), at(-6.0, -6.0)], s);
+            line(p, &[at(2.5, -3.5), at(-2.5, 3.5)], s);
         }
         Icon::ArrowDown => {
             line(p, &[at(0.0, -6.0), at(0.0, 6.0)], s);

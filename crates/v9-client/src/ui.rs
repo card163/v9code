@@ -587,7 +587,7 @@ impl App {
                 }
             }
         }
-        let shoot = if std::env::var_os("V9_DEMO_MENU").is_some() || std::env::var_os("V9_DEMO_PROJECT").is_some() { 90 } else { 50 };
+        let shoot = if std::env::var_os("V9_DEMO_MENU").is_some() || std::env::var_os("V9_DEMO_PLUS").is_some() || std::env::var_os("V9_DEMO_PROJECT").is_some() { 90 } else { 50 };
         if d.typed && d.frame == shoot && !d.asked {
             let out = d.out.clone();
             ctx.request_screenshot(move |img| {
@@ -1519,6 +1519,38 @@ impl App {
     }
 
     /// The rounded input box with the send/stop button, and a quiet status line under it.
+    /// Files and folders chosen with the + menu: pictures are attached to the message, anything
+    /// inside the project is mentioned as `@path` (the agent reads it from the project).
+    fn add_paths(&mut self, ctx: &egui::Context, id: &str, paths: Vec<std::path::PathBuf>) {
+        let root = self.target_project(id).and_then(|p| self.state.project(&p).map(|p| std::path::PathBuf::from(&p.path))).and_then(|r| r.canonicalize().ok());
+        let no_images = self.state.thread(id).is_some_and(|t| t.takes_images == Some(false));
+        let mut errors = Vec::new();
+        for path in paths {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if path.is_file() {
+                if let Ok(img) = attach::decode_file(&path) {
+                    if no_images {
+                        errors.push(format!("{name}: {}", tr("this agent does not take images")));
+                    } else if let Ok(e) = attach::encode(&img) {
+                        let thumb = ctx.load_texture("added-image", img, egui::TextureOptions::LINEAR);
+                        self.draft.images.push(Pasted { image: e.image, thumb, size: e.size });
+                    }
+                    continue;
+                }
+            }
+            let inside = root.as_ref().and_then(|r| path.canonicalize().ok().and_then(|c| c.strip_prefix(r).ok().map(|rel| rel.to_string_lossy().into_owned())));
+            match inside {
+                Some(rel) if !rel.is_empty() => {
+                    let mention = format!("@{rel}{}", if path.is_dir() { "/" } else { "" });
+                    let sep = if self.draft.text.is_empty() || self.draft.text.ends_with(char::is_whitespace) { "" } else { " " };
+                    self.draft.text = format!("{}{sep}{mention} ", self.draft.text);
+                }
+                _ => errors.push(format!("{name}: {}", tr("only pictures and things inside the project folder can be added"))),
+            }
+        }
+        self.paste_error = (!errors.is_empty()).then(|| errors.join("; "));
+    }
+
     fn composer(&mut self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette) {
         // an empty id is the start page: sending makes a new thread
         let start = id.is_empty();
@@ -1544,6 +1576,9 @@ impl App {
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let stroke = egui::Stroke::new(1.0, if focused { p.accent.gamma_multiply(0.7) } else { p.line });
         let mut go = enter;
+        let mut pick_files = focused && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::U));
+        let mut pick_folder = false;
+        let mut insert: Option<String> = None;
         // an agent that does not take images (known once it is connected) gets none
         let no_images = self.state.thread(id).is_some_and(|t| t.takes_images == Some(false));
         // a screenshot or copied picture: egui reports it as PasteImage when the clipboard has no text
@@ -1633,25 +1668,68 @@ impl App {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if !start {
-                    let plus = icons::button(ui, Icon::Plus, tr("Actions"), false, p);
-                    let live = self.state.thread(id).is_some_and(|t| t.live);
-                    egui::Popup::menu(&plus).show(|ui| {
-                        ui.set_min_width(200.0);
-                        if ui.add_enabled(live, egui::Button::new(tr("Checkpoint")).frame(false)).clicked() {
+                let plus = icons::button(ui, Icon::Plus, tr("Add"), false, p);
+                if std::env::var_os("V9_DEMO_PLUS").is_some() && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_PLUS.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    egui::Popup::open_id(ui.ctx(), plus.id.with("popup"));
+                }
+                let live = self.state.thread(id).is_some_and(|t| t.live);
+                let commands: Vec<(String, String)> = self.state.thread(id).map(|t| t.commands.clone()).unwrap_or_default();
+                let frame = egui::Frame::menu(ui.style()).corner_radius(14).inner_margin(Margin::same(6));
+                egui::Popup::menu(&plus).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
+                    ui.set_width(250.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if menu_row_with(ui, Icon::Attach, tr("Add files or photos"), if cfg!(target_os = "macos") { "⌘U" } else { "Ctrl+U" }, p) {
+                        pick_files = true;
+                        ui.close();
+                    }
+                    if menu_row(ui, Icon::Folder, tr("Add folder"), p) {
+                        pick_folder = true;
+                        ui.close();
+                    }
+                    // the commands the agent offers, as a list to pick from
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                    let enabled = !commands.is_empty();
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.hovered() || resp.has_focus() {
+                        ui.painter().rect_filled(rect, 8.0, p.bubble);
+                    }
+                    let ink = if enabled { p.text } else { p.weak };
+                    icons::paint(ui.painter(), Icon::Slash, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+                    ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, tr("Slash commands"), egui::TextStyle::Body.resolve(ui.style()), ink);
+                    icons::paint(ui.painter(), Icon::ChevronRight, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+                    if enabled {
+                        egui::Popup::menu(&resp).align(egui::RectAlign::RIGHT_START).show(|ui| {
+                            ui.set_width(320.0);
+                            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                for (name, desc) in &commands {
+                                    let row = ui.add(egui::Button::new(RichText::new(format!("/{name}")).strong()).frame(false)).on_hover_text(desc);
+                                    if !desc.is_empty() {
+                                        ui.label(RichText::new(desc).small().color(p.weak));
+                                    }
+                                    if row.clicked() {
+                                        insert = Some(format!("/{name} "));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    if !start {
+                        ui.separator();
+                        if live && menu_row(ui, Icon::Check, tr("Checkpoint"), p) {
                             actions.push(Action::Checkpoint(id.to_string()));
                             ui.close();
                         }
-                        if ui.add(egui::Button::new(tr("Changes")).frame(false)).clicked() {
+                        if menu_row(ui, Icon::Diff, tr("Changes"), p) {
                             actions.push(Action::OpenTab(Pane::Changes));
                             ui.close();
                         }
-                        if ui.add(egui::Button::new(tr("Terminal")).frame(false)).clicked() {
+                        if menu_row(ui, Icon::Terminal, tr("Terminal"), p) {
                             actions.push(Action::OpenTab(Pane::Terminal));
                             ui.close();
                         }
-                    });
-                }
+                    }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
                     let typed = !self.draft.text.trim().is_empty() || !self.draft.images.is_empty();
@@ -1680,6 +1758,17 @@ impl App {
                 });
             });
         });
+        if let Some(c) = insert {
+            self.draft.text = if self.draft.text.trim().is_empty() { c } else { format!("{}{}{}", self.draft.text, if self.draft.text.ends_with(char::is_whitespace) { "" } else { " " }, c) };
+        }
+        if pick_files || pick_folder {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(dir) = self.target_project(id).and_then(|p| self.state.project(&p).map(|p| p.path.clone())).map(std::path::PathBuf::from).or_else(dirs::home_dir) {
+                dialog = dialog.set_directory(dir);
+            }
+            let paths = if pick_folder { dialog.set_title(tr("Add folder")).pick_folder().into_iter().collect() } else { dialog.set_title(tr("Add files or photos")).pick_files().unwrap_or_default() };
+            self.add_paths(ui.ctx(), id, paths);
+        }
         if go {
             if busy {
                 // a turn is running: keep the message for when it ends
@@ -2158,6 +2247,8 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << attempt.saturating_sub(1).min(5)).min(30))
 }
 
+static DEMO_PLUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn palette_of(ctx: &egui::Context) -> theme::Palette {
     theme::palette(ctx.global_style().visuals.dark_mode)
 }
@@ -2364,6 +2455,11 @@ fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, credits: bool, c
 
 /// A roomy menu row with an icon, for actions rather than choices.
 fn menu_row(ui: &mut egui::Ui, icon: Icon, text: &str, p: &theme::Palette) -> bool {
+    menu_row_with(ui, icon, text, "", p)
+}
+
+/// A menu row with a keyboard hint at its right edge.
+fn menu_row_with(ui: &mut egui::Ui, icon: Icon, text: &str, hint: &str, p: &theme::Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
@@ -2371,6 +2467,9 @@ fn menu_row(ui: &mut egui::Ui, icon: Icon, text: &str, p: &theme::Palette) -> bo
     }
     icons::paint(ui.painter(), icon, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
     ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
+    if !hint.is_empty() {
+        ui.painter().text(rect.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, hint, egui::TextStyle::Small.resolve(ui.style()), p.weak);
+    }
     resp.clicked()
 }
 

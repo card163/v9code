@@ -96,6 +96,9 @@ pub struct Thread {
     /// Not persisted: the modes and models the agent offers for this session.
     #[serde(skip)]
     pub choices: Choices,
+    /// Not persisted: the slash commands the agent offers (name, description).
+    #[serde(skip)]
+    pub commands: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -341,6 +344,7 @@ impl State {
                     match update {
                         Update::CurrentMode(id) => t.choices.set_current(ChoiceKind::Mode, &id),
                         Update::ConfigOptions(c) => t.choices = c,
+                        Update::Commands(c) => t.commands = c,
                         other => apply_update(&mut t.items, other),
                     }
                 }
