@@ -1,56 +1,50 @@
 # V9 Code
 
-V9 Code is a GUI for coding agents, built on [T3 Code](https://github.com/pingdotgg/t3code) (MIT).
-It keeps the T3 Code server, web, desktop and mobile clients, and changes one thing:
-**every agent connects through an access token**, the same way the V8 operations client
-attaches agents.
-
-Instead of launching Codex, Claude Code, Cursor, OpenCode and the rest as local CLIs with
-their own sign-in flows, V9 Code talks to an
-[Agent Client Protocol](https://agentclientprotocol.com) (ACP) proxy over WebSocket:
+A GUI for coding agents, written in Rust. Agents are reached through an access token:
+a **V9 proxy** serves them over WebSocket, and the **V9 client** connects with
+`address + token (+ agent name)`. Proxies can chain to one another and agents can
+delegate work to each other.
 
 ```
-ws://HOST:PORT/?token=TOKEN[&agent=NAME]
+ v9-client (egui) ── ws://host:8765/?token=…&agent=Claude ──▶ v9-proxy ──▶ claude-agent-acp (stdio)
+                                                                  │
+                                                                  ├─▶ codex-acp (stdio)
+                                                                  └─▶ ws://other-host:8765/?token=…   (another v9-proxy)
 ```
 
-| Field         | Meaning                                                                                 |
-| ------------- | --------------------------------------------------------------------------------------- |
-| Proxy address | `host:port` of the proxy, or a full `ws://` / `wss://` URL                              |
-| Access token  | Sent as the `token` query parameter; stored as a secret on the host, never in arguments |
-| Agent name    | Optional. Picks one agent on the proxy; blank uses the proxy default                    |
+## Crates
 
-Each provider instance in **Settings → Providers → Add** is one proxy + token + agent name.
-Add several instances to reach several agents or several machines.
+| Crate | What it is |
+|---|---|
+| `v9-core` | ACP types, async JSON-RPC client, line transports (WebSocket, child-process stdio), proxy links |
+| `v9-proxy` | The proxy: token auth, several agents, source allow-list, chaining, agent-to-agent collaboration |
+| `v9-client` | The desktop client (egui) |
 
-The proxy is the V8 `acp-proxy` service (`crates/acp-proxy` in V8). Any server speaking the
-same protocol works: line-delimited JSON-RPC forwarded verbatim over WebSocket, `401` for a bad
-token and `404` for an unknown agent. The proxy runs the agent on its own machine, so that
-machine's agent login and quota are what you use. Traffic is not encrypted by `ws://`; use a VPN,
-an SSH tunnel or a `wss://` reverse proxy across networks, and rotate tokens regularly.
+## Proxy
 
-## How it works
-
-`packages/provider-acp-registry` is the single built-in driver. Its new `proxy` source starts
-`node -e <bridge>` per session ([`proxyBridge.ts`](packages/provider-acp-registry/src/server/proxyBridge.ts)),
-which relays ACP lines between stdio and the WebSocket. The token travels in the child's
-environment (`V9_ACP_TOKEN`), not in its arguments. Node.js 22+ must be on `PATH` of the machine
-running the V9 Code server (it provides the built-in `WebSocket`).
-
-The other built-in drivers (Codex, Claude, Cursor, OpenCode, Antigravity, Kiro, Pi, Muse, fx)
-are no longer registered; their source stays in the tree to keep upstream merges easy.
-
-## Develop
-
-```bash
-pnpm install
-node_modules/.bin/vp run dev
-node_modules/.bin/vp run check
+```sh
+cargo run -p v9-proxy -- --token <at-least-16-chars> \
+  --agent 'Claude=claude-agent-acp' \
+  --agent 'Far=ws://10.0.0.3:8765/?token=<their-token>&agent=Codex'
 ```
 
-See [AGENTS.md](AGENTS.md) and `docs/` for the upstream architecture notes. The original T3 Code
-README is kept at [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md). T3 Code's name and logos
-are covered by [TRADEMARK.md](TRADEMARK.md); V9 Code does not use them.
+Clients connect to `ws://HOST:PORT/?token=TOKEN[&agent=NAME]` (the token may also be sent as
+`Authorization: Bearer`). `401` bad token, `404` unknown agent, `503` no free slot.
+Every option has a `V9_*` environment variable; see `v9-proxy --help`.
 
-## License
+### Collaboration
 
-MIT, as upstream. See [LICENSE](LICENSE).
+Each agent the proxy starts is given an MCP server (`v9-collab`, HTTP, loopback, per-process secret) with
+two tools: `v9_list_agents` and `v9_ask_agent {agent, prompt, cwd?}`. An agent can therefore hand a
+self-contained task to another agent — local or behind a chained proxy — and get the full reply back.
+Delegated agents ask permission as usual; by default their permission requests are **declined**
+(`--collab-approve` lets them run). `--max-depth` bounds how far delegation can nest, and
+`--no-collab` turns the feature off.
+
+## Development
+
+```sh
+cargo test --workspace
+```
+
+`v9-mock-agent` (in `v9-proxy`) is a scripted ACP agent the tests and demos use.

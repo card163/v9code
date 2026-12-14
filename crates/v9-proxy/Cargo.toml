@@ -1,0 +1,25 @@
+[package]
+name = "v9-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "V9 Code ACP proxy: serves local agents over WebSocket behind a token, chains to other proxies, and lets agents delegate to each other"
+
+[dependencies]
+v9-core.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+
+[lib]
+name = "v9_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "v9-proxy"
+path = "src/main.rs"
+
+[[bin]]
+name = "v9-mock-agent"
+path = "src/bin/mock_agent.rs"

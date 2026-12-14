@@ -1,0 +1,107 @@
+//! A transport is a pair of line channels. Everything above it (the proxy's relay,
+//! the ACP client) is written once against that pair, whatever carries the lines.
+
+use std::collections::HashMap;
+use std::process::Stdio;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::link::ProxyLink;
+
+pub struct Lines {
+    pub tx: mpsc::UnboundedSender<String>,
+    pub rx: mpsc::UnboundedReceiver<String>,
+}
+
+/// Connects to a proxy. Fails with the HTTP status when the proxy refuses (401 bad
+/// token, 404 unknown agent).
+pub async fn connect_ws(link: &ProxyLink) -> Result<Lines, String> {
+    let url = link.url()?;
+    let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(|e| match e {
+        tokio_tungstenite::tungstenite::Error::Http(r) => match r.status().as_u16() {
+            401 => "the proxy rejected the access token (401)".to_string(),
+            404 => "the proxy does not know that agent (404)".to_string(),
+            503 => "the proxy has no free session slot (503)".to_string(),
+            c => format!("the proxy answered HTTP {c}"),
+        },
+        e => format!("cannot reach the proxy: {e}"),
+    })?;
+    let (mut sink, mut stream) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(line) = out_rx.recv().await {
+            if sink.send(Message::text(line)).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            match msg {
+                Message::Text(t) => {
+                    if in_tx.send(t.as_str().to_string()).is_err() {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+    Ok(Lines { tx: out_tx, rx: in_rx })
+}
+
+pub struct Spawn<'a> {
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub cwd: Option<&'a str>,
+    pub env: &'a HashMap<String, String>,
+}
+
+/// Starts an agent as a child process speaking ACP on stdio. The child is killed when
+/// the returned handle is dropped.
+pub fn spawn_stdio(spec: Spawn<'_>) -> Result<(Lines, Child), String> {
+    let mut cmd = Command::new(spec.program);
+    cmd.args(spec.args)
+        .envs(spec.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    if let Some(dir) = spec.cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", spec.program))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(line) = out_rx.recv().await {
+            if stdin.write_all(line.as_bytes()).await.is_err()
+                || stdin.write_all(b"\n").await.is_err()
+                || stdin.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if in_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    Ok((Lines { tx: out_tx, rx: in_rx }, child))
+}

@@ -1,0 +1,200 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use v9_core::acp::{self, Update};
+use v9_core::client::{AcpClient, Incoming};
+use v9_core::link::ProxyLink;
+use v9_core::transport::connect_ws;
+use v9_proxy::collab::Collab;
+use v9_proxy::config::parse_args;
+
+const TOKEN: &str = "0123456789abcdef0123";
+const MOCK: &str = env!("CARGO_BIN_EXE_v9-mock-agent");
+
+struct Proxy {
+    addr: SocketAddr,
+    collab: Option<Arc<Collab>>,
+}
+
+async fn start(extra: &[&str]) -> Proxy {
+    let mut args: Vec<String> = ["--token", TOKEN, "--cwd", "/tmp"].map(String::from).into();
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let cfg = Arc::new(parse_args(args, &Default::default()).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let collab = if cfg.collab { Some(Collab::start(cfg.clone()).await.unwrap()) } else { None };
+    tokio::spawn(v9_proxy::serve(listener, cfg, collab.clone()));
+    Proxy { addr, collab }
+}
+
+fn mock_agent() -> String {
+    format!("Mock={MOCK}")
+}
+
+struct Chat {
+    client: AcpClient,
+    incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>,
+    session: String,
+}
+
+async fn open(link: ProxyLink) -> Result<Chat, String> {
+    let (client, incoming) = AcpClient::new(connect_ws(&link).await?);
+    client.request("initialize", acp::initialize_params("test", "0")).await.map_err(|e| e.to_string())?;
+    let s = client.request("session/new", acp::new_session_params("/tmp", vec![])).await.map_err(|e| e.to_string())?;
+    Ok(Chat { client, incoming, session: s["sessionId"].as_str().unwrap().into() })
+}
+
+fn text_of(params: &Value) -> Option<String> {
+    match acp::parse_update(params) {
+        Some((_, Update::AgentText(t))) => Some(t),
+        _ => None,
+    }
+}
+
+impl Chat {
+    /// Sends a prompt and returns the agent text; `permission` is the option id to answer with.
+    async fn say(&mut self, text: &str, permission: Option<&str>) -> String {
+        let client = self.client.clone();
+        let params = acp::prompt_params(&self.session, text);
+        let mut done = tokio::spawn(async move { client.request("session/prompt", params).await });
+        let mut out = String::new();
+        loop {
+            tokio::select! {
+                r = &mut done => { r.unwrap().unwrap(); break; }
+                Some(ev) = self.incoming.recv() => match ev {
+                    Incoming::Notification { params, .. } => out.extend(text_of(&params)),
+                    Incoming::Request { id, params, .. } => {
+                        let req = acp::parse_permission(&params).unwrap();
+                        let pick = permission.unwrap_or("deny");
+                        let opt = req.options.iter().find(|o| o.id == pick).unwrap();
+                        self.client.respond(id, Ok(acp::permission_selected(&opt.id)));
+                    }
+                    Incoming::Closed => break,
+                },
+            }
+        }
+        while let Ok(Incoming::Notification { params, .. }) = self.incoming.try_recv() {
+            out.extend(text_of(&params));
+        }
+        out
+    }
+}
+
+#[tokio::test]
+async fn streams_a_reply_through_the_proxy() {
+    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
+    let mut chat = open(ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap();
+    assert_eq!(chat.say("echo:hello world", None).await, "hello world");
+    assert_eq!(chat.say("plain", None).await, "mock: plain");
+}
+
+#[tokio::test]
+async fn refuses_bad_tokens_and_unknown_agents() {
+    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
+    let bad = open(ProxyLink::new(p.addr.to_string(), "wrong-token-wrong-token")).await.err().unwrap();
+    assert!(bad.contains("401"), "{bad}");
+    let missing = open(ProxyLink::new(p.addr.to_string(), TOKEN).agent("Nope")).await.err().unwrap();
+    assert!(missing.contains("404"), "{missing}");
+    assert!(open(ProxyLink::new(p.addr.to_string(), TOKEN).agent("mock")).await.is_ok(), "names ignore case");
+}
+
+#[tokio::test]
+async fn relays_permission_requests_to_the_client() {
+    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
+    let mut chat = open(ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap();
+    assert_eq!(chat.say("permission", Some("allow")).await, "selected allow");
+    assert_eq!(chat.say("permission", Some("deny")).await, "selected deny");
+}
+
+#[tokio::test]
+async fn rewrites_a_missing_cwd() {
+    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
+    let (client, _rx) = AcpClient::new(connect_ws(&ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap());
+    client.request("initialize", acp::initialize_params("t", "0")).await.unwrap();
+    let s = client.request("session/new", acp::new_session_params("/definitely/not/here", vec![])).await.unwrap();
+    assert_eq!(s["sessionId"], "mock:/tmp");
+}
+
+#[tokio::test]
+async fn agents_are_handed_the_collaboration_server() {
+    let p = start(&["--agent", &mock_agent()]).await;
+    let mut chat = open(ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap();
+    let servers: Value = serde_json::from_str(&chat.say("mcp?", None).await).unwrap();
+    let entry = &servers[0];
+    assert_eq!(entry["name"], "v9-collab");
+    assert_eq!(entry["type"], "http");
+    assert!(entry["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    assert!(entry["headers"].to_string().contains("x-v9-depth"));
+}
+
+#[tokio::test]
+async fn no_collab_flag_hides_the_server() {
+    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
+    let mut chat = open(ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap();
+    assert_eq!(chat.say("mcp?", None).await, "[]");
+}
+
+#[tokio::test]
+async fn an_agent_can_delegate_to_another_agent() {
+    let p = start(&["--agent", &mock_agent(), "--agent", &format!("Second={MOCK}")]).await;
+    let c = p.collab.clone().unwrap();
+    let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+
+    let listed = c.dispatch(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), 1).await.unwrap();
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 2);
+
+    let names = c.dispatch(&call("v9_list_agents", json!({})), 1).await.unwrap();
+    assert_eq!(names["result"]["content"][0]["text"], "Mock (local)\nSecond (local)");
+
+    let answer = c.dispatch(&call("v9_ask_agent", json!({"agent": "second", "prompt": "echo:delegated"})), 1).await.unwrap();
+    assert_eq!(answer["result"]["content"][0]["text"], "delegated");
+    assert!(answer["result"]["isError"].is_null());
+
+    let unknown = c.dispatch(&call("v9_ask_agent", json!({"agent": "ghost", "prompt": "x"})), 1).await.unwrap();
+    assert_eq!(unknown["result"]["isError"], true);
+
+    let deep = c.dispatch(&call("v9_ask_agent", json!({"agent": "Mock", "prompt": "x"})), 3).await.unwrap();
+    assert_eq!(deep["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn delegation_works_over_http_with_the_secret() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let p = start(&["--agent", &mock_agent()]).await;
+    let c = p.collab.clone().unwrap();
+    let body = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"v9_ask_agent","arguments":{"agent":"Mock","prompt":"echo:over http"}}}).to_string();
+    let request = |secret: &str| {
+        format!("POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {secret}\r\nx-v9-depth: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let send = |raw: String| {
+        let addr = c.addr();
+        async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        }
+    };
+    assert!(send(request("wrong")).await.starts_with("HTTP/1.1 401"));
+    let ok = send(request(c.secret())).await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(ok.contains("over http"), "{ok}");
+}
+
+#[tokio::test]
+async fn proxies_chain_and_delegation_depth_grows() {
+    let far = start(&["--agent", &mock_agent()]).await;
+    let near_agent = format!("Far=ws://{}/?token={TOKEN}&agent=Mock", far.addr);
+    let near = start(&["--agent", &near_agent]).await;
+
+    let mut chat = open(ProxyLink::new(near.addr.to_string(), TOKEN).agent("Far")).await.unwrap();
+    assert_eq!(chat.say("echo:through two proxies", None).await, "through two proxies");
+
+    // the far proxy saw a chained connection (depth 1), so its collaboration entry is depth 2
+    let servers: Value = serde_json::from_str(&chat.say("mcp?", None).await).unwrap();
+    let depth = servers[0]["headers"].as_array().unwrap().iter().find(|h| h["name"] == "x-v9-depth").unwrap()["value"].clone();
+    assert_eq!(depth, "2");
+}
