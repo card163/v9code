@@ -127,3 +127,52 @@ fn probing_names_the_agent_and_reports_failures() {
     assert_eq!(results["a"], Ok("v9-mock-agent 0.1.0".to_string()));
     assert!(results["b"].as_ref().unwrap_err().contains("401"));
 }
+
+#[test]
+fn changes_since_a_prompt_can_be_viewed_and_restored() {
+    let dir = std::env::temp_dir().join(format!("v9-client-git-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git").current_dir(&dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .status().unwrap().success();
+        assert!(ok);
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let addr = serve();
+    let (backend, mut state, thread, link) = setup(addr, TOKEN);
+    state.push_user(&thread, "echo:go");
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: Some("echo:go".into()) });
+    pump(&backend, &mut state, |s| {
+        let t = s.thread(&thread).unwrap();
+        !t.busy && t.live && !t.checkpoints.is_empty()
+    });
+    let cp = state.thread(&thread).unwrap().checkpoints[0].clone();
+    assert_eq!(cp.label, "Before: echo:go");
+
+    // the "agent" edits files, then the user looks at the changes
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    backend.send(Cmd::Diff { thread: thread.clone(), from: Some(cp.id.clone()), to: None });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().diff.is_some());
+    let diff = state.thread(&thread).unwrap().diff.clone().unwrap().unwrap();
+    let mut paths: Vec<_> = diff.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["a.txt", "b.txt"]);
+    let a = diff.patch.iter().find(|f| f.path == "a.txt").unwrap();
+    assert!(a.lines.iter().any(|(k, t)| *k == v9_client::diffview::Kind::Add && t == "two"));
+
+    backend.send(Cmd::Restore { thread: thread.clone(), checkpoint: cp.id.clone() });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().restore_note.is_some());
+    assert!(state.thread(&thread).unwrap().restore_note.as_deref().unwrap().starts_with("Restored 1 file(s), removed 1"));
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+    assert!(!dir.join("b.txt").exists());
+    // the safety checkpoint taken before restoring shows up in the refreshed list
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().checkpoints.iter().any(|c| c.label == "Before restore"));
+    let _ = std::fs::remove_dir_all(dir);
+}

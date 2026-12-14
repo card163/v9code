@@ -76,6 +76,13 @@ pub struct Thread {
     pub connecting: bool,
     #[serde(skip)]
     pub busy: bool,
+    /// Not persisted: the proxy holds the checkpoints, per ACP session.
+    #[serde(skip)]
+    pub checkpoints: Vec<CheckpointRow>,
+    #[serde(skip)]
+    pub diff: Option<Result<DiffState, String>>,
+    #[serde(skip)]
+    pub restore_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -84,6 +91,27 @@ pub struct State {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     pub selected: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckpointRow {
+    pub id: String,
+    pub label: String,
+    pub time: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileRow {
+    pub path: String,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DiffState {
+    pub files: Vec<FileRow>,
+    pub patch: Vec<crate::diffview::FileDiff>,
 }
 
 /// Events from the backend, addressed to a thread.
@@ -95,6 +123,10 @@ pub enum Event {
     Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
     Done { thread: String, result: Result<String, String> },
     Closed { thread: String },
+    Checkpoints { thread: String, list: Vec<CheckpointRow> },
+    CheckpointCreated { thread: String, checkpoint: CheckpointRow },
+    Diff { thread: String, result: Result<DiffState, String> },
+    Restored { thread: String, result: Result<String, String> },
 }
 
 pub fn new_id() -> String {
@@ -210,6 +242,33 @@ impl State {
             Event::Update { thread, update } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     apply_update(&mut t.items, update);
+                }
+            }
+            Event::Checkpoints { thread, list } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.checkpoints = list;
+                }
+            }
+            Event::CheckpointCreated { thread, checkpoint } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    if t.checkpoints.iter().all(|c| c.id != checkpoint.id) {
+                        t.checkpoints.push(checkpoint);
+                    }
+                }
+            }
+            Event::Diff { thread, result } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.diff = Some(result);
+                }
+            }
+            Event::Restored { thread, result } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.restore_note = Some(match result {
+                        Ok(m) => m,
+                        Err(e) => format!("Restore failed: {e}"),
+                    });
+                    // a failed restore may have moved nothing, a successful one changed every list
+                    t.diff = None;
                 }
             }
         }
@@ -342,6 +401,22 @@ mod tests {
         assert_eq!(s.selected.as_deref(), Some(id.as_str()));
         s.delete_connection("c");
         assert!(s.threads.is_empty() && s.selected.is_none());
+    }
+
+    #[test]
+    fn checkpoints_dedupe_and_diffs_replace() {
+        let (mut s, id) = state();
+        let cp = CheckpointRow { id: "a".into(), label: "x".into(), time: 1 };
+        for _ in 0..2 {
+            s.apply(Event::CheckpointCreated { thread: id.clone(), checkpoint: cp.clone() });
+        }
+        assert_eq!(s.thread(&id).unwrap().checkpoints.len(), 1);
+        s.apply(Event::Diff { thread: id.clone(), result: Err("not a git repository".into()) });
+        assert!(matches!(s.thread(&id).unwrap().diff, Some(Err(_))));
+        s.apply(Event::Restored { thread: id.clone(), result: Ok("Restored 1 file.".into()) });
+        let t = s.thread(&id).unwrap();
+        assert!(t.diff.is_none());
+        assert_eq!(t.restore_note.as_deref(), Some("Restored 1 file."));
     }
 
     #[test]

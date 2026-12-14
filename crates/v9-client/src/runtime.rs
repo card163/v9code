@@ -13,7 +13,8 @@ use v9_core::link::ProxyLink;
 use v9_core::rpc::RpcError;
 use v9_core::transport::connect_ws;
 
-use crate::model::{Event, OptionRow};
+use crate::diffview::parse_patch;
+use crate::model::{CheckpointRow, DiffState, Event, FileRow, OptionRow};
 
 #[derive(Debug)]
 pub enum Cmd {
@@ -24,6 +25,12 @@ pub enum Cmd {
     /// `None` declines (cancels) the request.
     Answer { thread: String, req: String, option: Option<String> },
     Close { thread: String },
+    /// Refreshes the checkpoint list.
+    Checkpoints { thread: String },
+    CreateCheckpoint { thread: String, label: String },
+    /// `from`/`to` are checkpoint ids; `None` means HEAD / the working tree.
+    Diff { thread: String, from: Option<String>, to: Option<String> },
+    Restore { thread: String, checkpoint: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
 }
@@ -35,6 +42,7 @@ pub enum Out {
 }
 
 enum ThreadCmd {
+    Ext(Cmd),
     Prompt(String),
     Cancel,
     Answer(String, Option<String>),
@@ -89,6 +97,13 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Prompt { thread, text } => forward(&threads, &thread, ThreadCmd::Prompt(text), &emit),
             Cmd::Cancel { thread } => forward(&threads, &thread, ThreadCmd::Cancel, &emit),
             Cmd::Answer { thread, req, option } => forward(&threads, &thread, ThreadCmd::Answer(req, option), &emit),
+            Cmd::Checkpoints { ref thread }
+            | Cmd::CreateCheckpoint { ref thread, .. }
+            | Cmd::Diff { ref thread, .. }
+            | Cmd::Restore { ref thread, .. } => {
+                let thread = thread.clone();
+                forward(&threads, &thread, ThreadCmd::Ext(cmd), &emit)
+            }
             Cmd::Close { thread } => {
                 threads.remove(&thread);
             }
@@ -163,7 +178,11 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                 false
             }
             Some(Incoming::Notification { method, params }) => {
-                if method == "session/update" {
+                if method == "_v9/checkpoint_created" {
+                    if let Some(cp) = checkpoint_row(&params["checkpoint"]) {
+                        emit.event(Event::CheckpointCreated { thread: thread.clone(), checkpoint: cp });
+                    }
+                } else if method == "session/update" {
                     if let Some((_, update)) = acp::parse_update(&params) {
                         if !matches!(update, Update::Other(_)) {
                             emit.event(Event::Update { thread: thread.clone(), update });
@@ -192,6 +211,10 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
             cmd = cmds.recv() => match cmd {
                 None => break,
                 Some(ThreadCmd::Prompt(text)) => prompt(text),
+                Some(ThreadCmd::Ext(cmd)) => {
+                    let (client, emit, thread, session) = (client.clone(), emit.clone(), thread.clone(), session.clone());
+                    tokio::spawn(async move { run_ext(cmd, client, session, thread, emit).await });
+                }
                 Some(ThreadCmd::Cancel) => client.notify("session/cancel", json!({"sessionId": session})),
                 Some(ThreadCmd::Answer(req, option)) => {
                     if let Some(id) = asking.remove(&req) {
@@ -217,5 +240,67 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                 emit.event(Event::Done { thread: thread.clone(), result });
             }
         }
+    }
+}
+
+fn checkpoint_row(v: &Value) -> Option<CheckpointRow> {
+    Some(CheckpointRow { id: v["id"].as_str()?.to_string(), label: v["label"].as_str().unwrap_or("").to_string(), time: v["time"].as_i64().unwrap_or(0) })
+}
+
+/// The `_v9/*` extension requests. Failures become events too, so the UI can show them.
+async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, emit: Emit) {
+    let ask = |method: &'static str, mut params: Value| {
+        let client = client.clone();
+        params["sessionId"] = json!(session);
+        async move { client.request(method, params).await.map_err(|e| e.message) }
+    };
+    match cmd {
+        Cmd::Checkpoints { .. } => {
+            if let Ok(r) = ask("_v9/checkpoints", json!({})).await {
+                let list = r["checkpoints"].as_array().map(|a| a.iter().filter_map(checkpoint_row).collect()).unwrap_or_default();
+                emit.event(Event::Checkpoints { thread, list });
+            }
+        }
+        Cmd::CreateCheckpoint { label, .. } => {
+            if let Ok(r) = ask("_v9/checkpoint/create", json!({"label": label})).await {
+                if let Some(checkpoint) = checkpoint_row(&r["checkpoint"]) {
+                    emit.event(Event::CheckpointCreated { thread, checkpoint });
+                }
+            }
+        }
+        Cmd::Diff { from, to, .. } => {
+            let params = json!({"from": from.unwrap_or_else(|| "head".into()), "to": to});
+            let result = ask("_v9/diff", params).await.map(|r| DiffState {
+                files: r["files"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|f| FileRow {
+                                path: f["path"].as_str().unwrap_or("").into(),
+                                status: f["status"].as_str().unwrap_or("").into(),
+                                additions: f["additions"].as_u64().unwrap_or(0),
+                                deletions: f["deletions"].as_u64().unwrap_or(0),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                patch: parse_patch(r["patch"].as_str().unwrap_or("")),
+            });
+            emit.event(Event::Diff { thread, result });
+        }
+        Cmd::Restore { checkpoint, .. } => {
+            let result = ask("_v9/restore", json!({"checkpoint": checkpoint})).await.map(|r| {
+                format!("Restored {} file(s), removed {}. A safety checkpoint was taken first.", r["restored"].as_u64().unwrap_or(0), r["removed"].as_u64().unwrap_or(0))
+            });
+            let ok = result.is_ok();
+            emit.event(Event::Restored { thread: thread.clone(), result });
+            if ok {
+                if let Ok(r) = ask("_v9/checkpoints", json!({})).await {
+                    let list = r["checkpoints"].as_array().map(|a| a.iter().filter_map(checkpoint_row).collect()).unwrap_or_default();
+                    emit.event(Event::Checkpoints { thread, list });
+                }
+            }
+        }
+        _ => {}
     }
 }

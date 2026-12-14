@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Margin, Modifiers, RichText};
 
+use crate::diffview::Kind;
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
@@ -112,6 +113,23 @@ enum Action {
     Stop(String),
     Answer { thread: String, req: String, option: Option<String>, label: String },
     DeleteThread(String),
+    ToggleChanges,
+    RefreshDiff,
+    Compare(Compare),
+    Checkpoint(String),
+    AskRestore { thread: String, id: String, label: String },
+    ConfirmRestore,
+    CancelRestore,
+}
+
+/// What the Changes panel compares the working tree against.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Compare {
+    /// The checkpoint taken before the latest prompt: "what the agent did this turn".
+    #[default]
+    Latest,
+    Head,
+    Checkpoint(String),
 }
 
 #[derive(Default)]
@@ -133,6 +151,10 @@ pub struct App {
     dirty: bool,
     last_save: Instant,
     scroll_down: bool,
+    changes_open: bool,
+    compare: Compare,
+    want_diff: bool,
+    confirm_restore: Option<(String, String, String)>,
 }
 
 impl App {
@@ -154,6 +176,10 @@ impl App {
             dirty: false,
             last_save: Instant::now(),
             scroll_down: false,
+            changes_open: false,
+            compare: Compare::default(),
+            want_diff: false,
+            confirm_restore: None,
         }
     }
 
@@ -162,7 +188,16 @@ impl App {
             self.dirty = true;
             self.scroll_down = true;
             match out {
-                Out::Event(e) => self.state.apply(e),
+                Out::Event(e) => {
+                    let refresh = match &e {
+                        Event::Done { thread, .. } | Event::CheckpointCreated { thread, .. } | Event::Restored { thread, .. } => {
+                            self.state.selected.as_deref() == Some(thread.as_str())
+                        }
+                        _ => false,
+                    };
+                    self.want_diff |= refresh && self.changes_open;
+                    self.state.apply(e);
+                }
                 Out::Probe { connection, result } => {
                     self.probes.insert(connection, result.map(|r| format!("Connected: {r}")).unwrap_or_else(|e| format!("Failed: {e}")));
                 }
@@ -217,6 +252,42 @@ impl App {
                 self.backend.send(Cmd::Answer { thread, req, option });
             }
             Action::Send(thread) => self.send(&thread),
+            Action::ToggleChanges => {
+                self.changes_open = !self.changes_open;
+                self.want_diff = self.changes_open;
+            }
+            Action::RefreshDiff => self.want_diff = true,
+            Action::Compare(c) => {
+                self.compare = c;
+                self.want_diff = true;
+            }
+            Action::Checkpoint(thread) => self.backend.send(Cmd::CreateCheckpoint { thread, label: "Manual checkpoint".into() }),
+            Action::AskRestore { thread, id, label } => self.confirm_restore = Some((thread, id, label)),
+            Action::CancelRestore => self.confirm_restore = None,
+            Action::ConfirmRestore => {
+                if let Some((thread, checkpoint, _)) = self.confirm_restore.take() {
+                    self.backend.send(Cmd::Restore { thread, checkpoint });
+                }
+            }
+        }
+    }
+
+    /// The checkpoint id to diff from; `None` is HEAD.
+    fn compare_id(&self, thread: &str) -> Option<String> {
+        match &self.compare {
+            Compare::Head => None,
+            Compare::Checkpoint(id) => Some(id.clone()),
+            Compare::Latest => self.state.thread(thread).and_then(|t| t.checkpoints.last()).map(|c| c.id.clone()),
+        }
+    }
+
+    fn request_diff(&mut self) {
+        self.want_diff = false;
+        let Some(id) = self.state.selected.clone() else { return };
+        if self.state.thread(&id).is_some_and(|t| t.live) {
+            self.backend.send(Cmd::Checkpoints { thread: id.clone() });
+            let from = self.compare_id(&id);
+            self.backend.send(Cmd::Diff { thread: id, from, to: None });
         }
     }
 
@@ -249,8 +320,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
         let mut actions = Vec::new();
+        if self.want_diff && self.changes_open {
+            self.request_diff();
+        }
         self.sidebar(ui, &mut actions);
+        self.changes_panel(ui, &mut actions);
         self.main_panel(ui, &mut actions);
+        self.restore_dialog(ui.ctx(), &mut actions);
         self.settings(ui.ctx());
         for a in actions {
             self.apply(a);
@@ -331,6 +407,120 @@ impl App {
         });
     }
 
+
+    fn changes_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(id) = self.state.selected.clone().filter(|_| self.changes_open) else { return };
+        let Some(t) = self.state.thread(&id) else { return };
+        egui::Panel::right("changes").default_size(460.0).size_range(320.0..=900.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading("Changes");
+                if ui.small_button("Refresh").clicked() {
+                    actions.push(Action::RefreshDiff);
+                }
+                if ui.add_enabled(t.live, egui::Button::new("Checkpoint").small()).clicked() {
+                    actions.push(Action::Checkpoint(id.clone()));
+                }
+            });
+            if !t.live {
+                ui.label(RichText::new("Send a message first: changes are read from the machine the agent runs on.").weak());
+                return;
+            }
+            let label_of = |c: &Compare| match c {
+                Compare::Latest => "Since the latest checkpoint".to_string(),
+                Compare::Head => "Since the last commit (HEAD)".to_string(),
+                Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid).map(|c| c.label.clone()).unwrap_or_else(|| "A checkpoint".into()),
+            };
+            egui::ComboBox::from_id_salt("compare").width(ui.available_width()).selected_text(label_of(&self.compare)).show_ui(ui, |ui| {
+                for c in [Compare::Latest, Compare::Head] {
+                    if ui.selectable_label(self.compare == c, label_of(&c)).clicked() {
+                        actions.push(Action::Compare(c));
+                    }
+                }
+                for cp in t.checkpoints.iter().rev() {
+                    let c = Compare::Checkpoint(cp.id.clone());
+                    if ui.selectable_label(self.compare == c, &cp.label).clicked() {
+                        actions.push(Action::Compare(c));
+                    }
+                }
+            });
+            // restoring needs a checkpoint to restore to
+            let target = match &self.compare {
+                Compare::Head => None,
+                Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid),
+                Compare::Latest => t.checkpoints.last(),
+            };
+            if ui.add_enabled(target.is_some(), egui::Button::new("Restore files to this point")).clicked() {
+                if let Some(c) = target {
+                    actions.push(Action::AskRestore { thread: id.clone(), id: c.id.clone(), label: c.label.clone() });
+                }
+            }
+            if let Some(note) = &t.restore_note {
+                ui.label(RichText::new(note).weak());
+            }
+            ui.separator();
+            match &t.diff {
+                None => {
+                    ui.label(RichText::new("Loading…").weak());
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(Color32::from_rgb(210, 110, 90)));
+                }
+                Some(Ok(d)) if d.files.is_empty() => {
+                    ui.label(RichText::new("No changes.").weak());
+                }
+                Some(Ok(d)) => {
+                    let (a, r) = d.files.iter().fold((0, 0), |(a, r), f| (a + f.additions, r + f.deletions));
+                    ui.label(format!("{} file(s)   +{a}  -{r}", d.files.len()));
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        for f in &d.files {
+                            let title = format!("{}  {}   +{} -{}", f.status, f.path, f.additions, f.deletions);
+                            egui::CollapsingHeader::new(title).id_salt(&f.path).default_open(d.files.len() <= 3).show(ui, |ui| {
+                                let Some(patch) = d.patch.iter().find(|p| p.path == f.path) else { return };
+                                if patch.binary {
+                                    ui.label(RichText::new("Binary file").weak());
+                                }
+                                const MAX: usize = 1500;
+                                for (kind, line) in patch.lines.iter().take(MAX) {
+                                    let (prefix, color) = match kind {
+                                        Kind::Add => ("+", Some(Color32::from_rgb(90, 180, 110))),
+                                        Kind::Del => ("-", Some(Color32::from_rgb(210, 100, 90))),
+                                        Kind::Hunk => ("", Some(Color32::from_rgb(110, 150, 210))),
+                                        Kind::Context => (" ", None),
+                                    };
+                                    let mut text = RichText::new(format!("{prefix}{line}")).monospace();
+                                    if let Some(c) = color {
+                                        text = text.color(c);
+                                    }
+                                    ui.label(text);
+                                }
+                                if patch.lines.len() > MAX {
+                                    ui.label(RichText::new(format!("… {} more lines", patch.lines.len() - MAX)).weak());
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn restore_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((_, _, label)) = &self.confirm_restore else { return };
+        egui::Window::new("Restore files?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(format!("Put the working tree back to \u{201c}{label}\u{201d}."));
+            ui.label("Edited files are rewritten and files created since are deleted. A safety checkpoint is taken first, so this can be undone.");
+            ui.horizontal(|ui| {
+                if ui.button("Restore").clicked() {
+                    actions.push(Action::ConfirmRestore);
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CancelRestore);
+                }
+            });
+        });
+    }
+
     fn main_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
         let Some(id) = selected else {
@@ -381,6 +571,11 @@ impl App {
             ui.horizontal(|ui| {
                 ui.heading(&t.title);
                 ui.label(RichText::new(format!("{conn} · {status}")).weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(self.changes_open, "Changes").clicked() {
+                        actions.push(Action::ToggleChanges);
+                    }
+                });
             });
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {

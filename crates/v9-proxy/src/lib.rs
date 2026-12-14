@@ -2,6 +2,8 @@
 
 pub mod collab;
 pub mod config;
+pub mod ext;
+pub mod git;
 pub mod relay;
 
 pub use config::{Agent, Config, Kind};

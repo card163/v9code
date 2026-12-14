@@ -32,6 +32,18 @@ Clients connect to `ws://HOST:PORT/?token=TOKEN[&agent=NAME]` (the token may als
 `Authorization: Bearer`). `401` bad token, `404` unknown agent, `503` no free slot.
 Every option has a `V9_*` environment variable; see `v9-proxy --help`.
 
+### Checkpoints and diffs
+
+Before every prompt the proxy snapshots the session's working directory (tracked and untracked files,
+not ignored ones) as a git commit under `refs/v9/…`, using a private index, so HEAD, the user's index
+and stash are never touched. The client reads and restores them through extension requests the proxy
+answers itself (they never reach the agent):
+`_v9/checkpoints`, `_v9/checkpoint/create`, `_v9/diff {from?, to?}`, `_v9/restore {checkpoint}`, plus a
+`_v9/checkpoint_created` notification. Restoring rewrites edited files and deletes files created since,
+after taking a safety checkpoint so the restore itself can be undone. The working directory must be a git
+repository; `--no-checkpoints` turns the automatic snapshots off. Chained proxies pass these through to the
+proxy that actually owns the directory.
+
 ### Collaboration
 
 Each agent the proxy starts is given an MCP server (`v9-collab`, HTTP, loopback, per-process secret) with
@@ -53,7 +65,11 @@ Add a connection in Settings (proxy address, access token, optional agent name),
 requests are shown inline. Each thread opens its own ACP session; after a restart a thread starts a
 fresh session, so the agent does not remember earlier turns.
 
-Not built yet: git checkpoints and diffs, an embedded terminal, mobile clients.
+The **Changes** panel (button in the thread header) shows what the agent changed since a checkpoint, per file
+with coloured lines, and can restore the files to that point. Checkpoints belong to an ACP session, so they
+are listed only while the thread is connected.
+
+Not built yet: an embedded terminal, mobile clients.
 
 ## Development
 
