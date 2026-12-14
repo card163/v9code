@@ -27,11 +27,16 @@ fn mock_agent() -> &'static str {
 }
 
 fn serve() -> std::net::SocketAddr {
+    serve_with("")
+}
+
+/// `agent_args` are appended to the mock agent's command line.
+fn serve_with(agent_args: &'static str) -> std::net::SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let args = ["--token", TOKEN, "--cwd", "/tmp", "--no-collab", "--agent", &format!("Mock={}", mock_agent())].map(String::from);
+            let args = ["--token", TOKEN, "--cwd", "/tmp", "--no-collab", "--agent", &format!("Mock={} {agent_args}", mock_agent())].map(String::from);
             let cfg = Arc::new(parse_args(args, &Default::default()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send(listener.local_addr().unwrap()).unwrap();
@@ -68,7 +73,7 @@ fn a_thread_streams_replies_tools_and_permissions() {
 
     state.push_user(&thread, "echo:hello from the client");
     state.thread_mut(&thread).unwrap().connecting = true;
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hello from the client".into()) });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hello from the client".into()), resume: None });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy && s.thread(&thread).unwrap().live);
     assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Agent("hello from the client".into())));
 
@@ -97,7 +102,7 @@ fn a_bad_token_is_reported_on_the_thread() {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, "not-the-right-token-at-all");
     state.thread_mut(&thread).unwrap().connecting = true;
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, resume: None });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().connecting);
     let Some(Item::Notice(n)) = state.thread(&thread).unwrap().items.last() else { panic!() };
     assert!(n.contains("401"), "{n}");
@@ -147,7 +152,7 @@ fn changes_since_a_prompt_can_be_viewed_and_restored() {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.push_user(&thread, "echo:go");
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: Some("echo:go".into()) });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: Some("echo:go".into()), resume: None });
     pump(&backend, &mut state, |s| {
         let t = s.thread(&thread).unwrap();
         !t.busy && t.live && !t.checkpoints.is_empty()
@@ -182,7 +187,7 @@ fn a_terminal_runs_on_the_proxy_and_renders_in_the_model() {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.push_user(&thread, "echo:hi");
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hi".into()) });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hi".into()), resume: None });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
 
     backend.send(Cmd::TermOpen { thread: thread.clone(), cols: 80, rows: 24 });
@@ -194,4 +199,74 @@ fn a_terminal_runs_on_the_proxy_and_renders_in_the_model() {
     backend.send(Cmd::TermResize { thread: thread.clone(), id: id.clone(), cols: 60, rows: 12 });
     backend.send(Cmd::TermInput { thread: thread.clone(), id, data: b"exit 4\n".to_vec() });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.as_ref().unwrap().exit == Some(4));
+}
+
+/// Runs one thread to its first reply and returns its state, so a second run can resume it.
+fn first_run(addr: std::net::SocketAddr) -> (State, String, String) {
+    let (backend, mut state, thread, link) = setup(addr, TOKEN);
+    state.push_user(&thread, "echo:remember me");
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:remember me".into()), resume: None });
+    pump(&backend, &mut state, |s| {
+        let t = s.thread(&thread).unwrap();
+        t.live && !t.busy
+    });
+    let session = state.thread(&thread).unwrap().session.clone().expect("the session id is kept");
+    (state, thread, session)
+}
+
+fn second_run(addr: std::net::SocketAddr, state: &mut State, thread: &str, resume: Option<String>) -> Backend {
+    // what a restart does: the thread is on disk, nothing is connected
+    let t = state.thread_mut(thread).unwrap();
+    t.live = false;
+    t.busy = false;
+    let link = state.connection("c").unwrap().link();
+    let backend = Backend::start(Arc::new(|| {}));
+    let _ = addr;
+    state.push_user(thread, "echo:again");
+    backend.send(Cmd::Open { thread: thread.into(), link, cwd: "/tmp".into(), prompt: Some("echo:again".into()), resume });
+    pump(&backend, state, |s| {
+        let t = s.thread(thread).unwrap();
+        t.live && !t.busy
+    });
+    backend
+}
+
+fn texts(state: &State, thread: &str) -> Vec<String> {
+    state.thread(thread).unwrap().items.iter().filter_map(|i| match i {
+        Item::User(t) => Some(format!("you:{t}")),
+        Item::Agent(t) => Some(format!("agent:{t}")),
+        Item::Notice(t) => Some(format!("notice:{t}")),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn a_thread_resumes_its_session_after_a_restart() {
+    let addr = serve();
+    let (mut state, thread, session) = first_run(addr);
+    assert!(session.starts_with("mock:"));
+    second_run(addr, &mut state, &thread, Some(session.clone()));
+    assert_eq!(state.thread(&thread).unwrap().session.as_deref(), Some(session.as_str()), "same session continues");
+    let log = texts(&state, &thread);
+    assert_eq!(log, ["you:echo:remember me", "agent:remember me", "you:echo:again", "agent:again"], "{log:?}");
+}
+
+#[test]
+fn loading_an_old_session_does_not_duplicate_its_replayed_history() {
+    let addr = serve_with("--load-only");
+    let (mut state, thread, session) = first_run(addr);
+    second_run(addr, &mut state, &thread, Some(session));
+    let log = texts(&state, &thread);
+    assert_eq!(log, ["you:echo:remember me", "agent:remember me", "you:echo:again", "agent:again"], "the replay is dropped: {log:?}");
+}
+
+#[test]
+fn an_unknown_session_falls_back_to_a_new_one_with_a_notice() {
+    let addr = serve();
+    let (mut state, thread, _) = first_run(addr);
+    second_run(addr, &mut state, &thread, Some("gone-for-good".into()));
+    let log = texts(&state, &thread);
+    assert!(log.iter().any(|l| l.starts_with("notice:The agent could not restore")), "{log:?}");
+    assert_eq!(log.last().unwrap(), "agent:again");
+    assert!(state.thread(&thread).unwrap().session.as_deref().unwrap().starts_with("mock:"), "the new session id replaces the old");
 }

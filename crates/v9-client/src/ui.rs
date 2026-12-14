@@ -394,7 +394,7 @@ impl App {
         if text.is_empty() || t.busy {
             return;
         }
-        let (live, connecting, connection, project) = (t.live, t.connecting, t.connection.clone(), t.project.clone());
+        let (live, connecting, connection, project, resume) = (t.live, t.connecting, t.connection.clone(), t.project.clone(), t.session.clone());
         self.draft.text.clear();
         self.state.push_user(thread, &text);
         if live {
@@ -408,7 +408,7 @@ impl App {
             if let Some(t) = self.state.thread_mut(thread) {
                 t.connecting = true;
             }
-            self.backend.send(Cmd::Open { thread: thread.into(), link, cwd, prompt: Some(text) });
+            self.backend.send(Cmd::Open { thread: thread.into(), link, cwd, prompt: Some(text), resume });
         }
     }
 }
@@ -778,7 +778,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(t) = self.state.thread(&id) else { return };
             let conn = self.state.connection(&t.connection).map(|c| c.name.clone()).unwrap_or_else(|| "(removed)".into());
-            let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else { "not connected" };
+            let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else if t.session.is_some() { "not connected · resumes on your next message" } else { "not connected" };
             ui.horizontal(|ui| {
                 // buttons keep their place; the title gives way when space is short
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

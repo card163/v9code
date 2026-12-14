@@ -26,6 +26,8 @@ fn main() {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     let mut servers = Value::Null;
+    // `--load-only`: advertise session/load but not session/resume
+    let load_only = std::env::args().any(|a| a == "--load-only");
     let mut next_perm = 1000;
     while let Some(Ok(line)) = lines.next() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -34,12 +36,27 @@ fn main() {
         match method {
             "initialize" => send(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion":1,
-                "agentCapabilities":{"mcpCapabilities":{"http":true,"sse":false},"promptCapabilities":{}},
+                "agentCapabilities":{"loadSession":true,"sessionCapabilities":if load_only { json!({}) } else { json!({"resume":{}}) },
+                    "mcpCapabilities":{"http":true,"sse":false},"promptCapabilities":{}},
                 "agentInfo":{"name":"v9-mock-agent","version":"0.1.0"},"authMethods":[]}})),
             "session/new" => {
                 servers = params["mcpServers"].clone();
                 let cwd = params["cwd"].as_str().unwrap_or("");
                 send(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("mock:{cwd}")}}));
+            }
+            "session/load" | "session/resume" => {
+                let session = params["sessionId"].as_str().unwrap_or("").to_string();
+                if !session.starts_with("mock:") || (load_only && method == "session/resume") {
+                    send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unknown session"}}));
+                    continue;
+                }
+                servers = params["mcpServers"].clone();
+                if method == "session/load" {
+                    // loading replays the conversation as updates before answering
+                    update(&session, json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"old question"}}));
+                    chunk(&session, "old answer");
+                }
+                send(json!({"jsonrpc":"2.0","id":id,"result":if method == "session/load" { Value::Null } else { json!({}) }}));
             }
             "session/prompt" => {
                 let session = params["sessionId"].as_str().unwrap_or("").to_string();

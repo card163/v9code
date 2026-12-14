@@ -20,7 +20,8 @@ use crate::model::{CheckpointRow, DiffState, Event, FileRow, OptionRow};
 #[derive(Debug)]
 pub enum Cmd {
     /// Connects, opens an ACP session and optionally sends the first prompt.
-    Open { thread: String, link: ProxyLink, cwd: String, prompt: Option<String> },
+    /// `resume` is the ACP session id of an earlier run of this thread, if there is one.
+    Open { thread: String, link: ProxyLink, cwd: String, prompt: Option<String>, resume: Option<String> },
     Prompt { thread: String, text: String },
     Cancel { thread: String },
     /// `None` declines (cancels) the request.
@@ -94,10 +95,10 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
     while let Some(cmd) = rx.recv().await {
         threads.retain(|_, t| !t.is_closed());
         match cmd {
-            Cmd::Open { thread, link, cwd, prompt } => {
+            Cmd::Open { thread, link, cwd, prompt, resume } => {
                 let (tx, trx) = tmpsc::unbounded_channel();
                 threads.insert(thread.clone(), tx);
-                tokio::spawn(run_thread(thread, link, cwd, prompt, trx, emit.clone()));
+                tokio::spawn(run_thread(thread, link, cwd, prompt, resume, trx, emit.clone()));
             }
             Cmd::Prompt { thread, text } => forward(&threads, &thread, ThreadCmd::Prompt(text), &emit),
             Cmd::Cancel { thread } => forward(&threads, &thread, ThreadCmd::Cancel, &emit),
@@ -144,21 +145,56 @@ async fn probe(link: &ProxyLink) -> Result<String, String> {
     })
 }
 
-async fn open_session(link: &ProxyLink, cwd: &str) -> Result<(AcpClient, tmpsc::UnboundedReceiver<Incoming>, String), String> {
-    let (client, incoming) = AcpClient::new(connect_ws(link).await?);
-    let rpc = |e: RpcError| e.to_string();
-    client.request("initialize", acp::initialize_params("v9-client", env!("CARGO_PKG_VERSION"))).await.map_err(rpc)?;
-    let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.map_err(rpc)?;
-    let id = s["sessionId"].as_str().ok_or("the agent returned no session id")?.to_string();
-    Ok((client, incoming, id))
+/// How an earlier session can be taken up again, given what the agent advertised.
+#[derive(Debug, PartialEq)]
+enum Restore {
+    /// `session/resume`: continues without replaying the history.
+    Resume,
+    /// `session/load`: replays the whole history as updates, which we already have.
+    Load,
 }
 
-async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
-    let (client, mut incoming, session) = match open_session(&link, &cwd).await {
+fn restore_method(init: &Value) -> Option<Restore> {
+    let caps = &init["agentCapabilities"];
+    if !caps["sessionCapabilities"]["resume"].is_null() {
+        Some(Restore::Resume)
+    } else if caps["loadSession"] == json!(true) {
+        Some(Restore::Load)
+    } else {
+        None
+    }
+}
+
+/// Returns the session id and whether an earlier session came back (`None`: none was tried).
+async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>) -> Result<(AcpClient, tmpsc::UnboundedReceiver<Incoming>, String, Option<bool>), String> {
+    let (client, mut incoming) = AcpClient::new(connect_ws(link).await?);
+    let rpc = |e: RpcError| e.to_string();
+    let init = client.request("initialize", acp::initialize_params("v9-client", env!("CARGO_PKG_VERSION"))).await.map_err(rpc)?;
+    let mut tried = None;
+    if let (Some(old), Some(how)) = (resume, restore_method(&init)) {
+        let method = if how == Restore::Resume { "session/resume" } else { "session/load" };
+        let params = acp::new_session_params(cwd, vec![]);
+        let params = json!({"sessionId": old, "cwd": params["cwd"], "mcpServers": params["mcpServers"]});
+        if client.request(method, params).await.is_ok() {
+            // a load streams the old conversation before it answers; this thread already shows it
+            while let Ok(Incoming::Notification { .. }) = incoming.try_recv() {}
+            return Ok((client, incoming, old.to_string(), Some(true)));
+        }
+        tried = Some(false);
+    } else if resume.is_some() {
+        tried = Some(false);
+    }
+    let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.map_err(rpc)?;
+    let id = s["sessionId"].as_str().ok_or("the agent returned no session id")?.to_string();
+    Ok((client, incoming, id, tried))
+}
+
+async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<String>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
+    let (client, mut incoming, session, restored) = match open_session(&link, &cwd, resume.as_deref()).await {
         Ok(v) => v,
         Err(error) => return emit.event(Event::OpenFailed { thread, error }),
     };
-    emit.event(Event::Opened { thread: thread.clone() });
+    emit.event(Event::Opened { thread: thread.clone(), session: session.clone(), restored });
     let mut asking: HashMap<String, Value> = HashMap::new();
     // A turn's result goes through this loop, not straight to the UI, so that every update
     // the agent sent before it is delivered first.
@@ -329,5 +365,20 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, e
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_is_preferred_over_load() {
+        let both = json!({"agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}}}});
+        let load = json!({"agentCapabilities": {"loadSession": true, "sessionCapabilities": {}}});
+        let none = json!({"agentCapabilities": {"promptCapabilities": {}}});
+        assert_eq!(restore_method(&both), Some(Restore::Resume));
+        assert_eq!(restore_method(&load), Some(Restore::Load));
+        assert_eq!(restore_method(&none), None);
     }
 }

@@ -69,6 +69,9 @@ pub struct Thread {
     pub project: Option<String>,
     pub connection: String,
     pub items: Vec<Item>,
+    /// The ACP session this thread talks to; used to pick the conversation up again after a restart.
+    #[serde(default)]
+    pub session: Option<String>,
     /// Not persisted: whether an ACP session is open, and whether a turn is running.
     #[serde(skip)]
     pub live: bool,
@@ -154,7 +157,9 @@ impl Terminal {
 /// Events from the backend, addressed to a thread.
 #[derive(Debug, Clone)]
 pub enum Event {
-    Opened { thread: String },
+    /// `restored`: `None` if no earlier session was tried, `Some(true)` if it came back,
+    /// `Some(false)` if the agent could not and a new one was started instead.
+    Opened { thread: String, session: String, restored: Option<bool> },
     OpenFailed { thread: String, error: String },
     Update { thread: String, update: Update },
     Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
@@ -241,10 +246,14 @@ impl State {
 
     pub fn apply(&mut self, ev: Event) {
         match ev {
-            Event::Opened { thread } => {
+            Event::Opened { thread, session, restored } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     t.live = true;
                     t.connecting = false;
+                    t.session = Some(session);
+                    if restored == Some(false) {
+                        t.items.push(Item::Notice("The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.".into()));
+                    }
                 }
             }
             Event::OpenFailed { thread, error } => {
@@ -450,7 +459,7 @@ mod tests {
         assert_eq!(s.thread(&id).unwrap().items, vec![Item::Notice("401".into())]);
         s.apply(Event::Closed { thread: id.clone() });
         assert_eq!(s.thread(&id).unwrap().items.len(), 1, "a thread that was never live reports nothing");
-        s.apply(Event::Opened { thread: id.clone() });
+        s.apply(Event::Opened { thread: id.clone(), session: "s".into(), restored: None });
         s.apply(Event::Closed { thread: id.clone() });
         assert_eq!(s.thread(&id).unwrap().items.len(), 2);
     }

@@ -44,6 +44,14 @@ after taking a safety checkpoint so the restore itself can be undone. The workin
 repository; `--no-checkpoints` turns the automatic snapshots off. Chained proxies pass these through to the
 proxy that actually owns the directory.
 
+### Resuming threads
+
+A thread remembers its ACP session id (in `~/.v9/state.json`). After a restart, the next message reconnects and
+asks the agent to pick the session up again: `session/resume` when the agent advertises it, otherwise
+`session/load` (the history it replays is dropped, since the thread already shows it). If the agent cannot
+restore the session, a new one is started and the thread says so. Agents that support neither start fresh
+every time.
+
 ### Terminals
 
 A client can open a shell on the proxy's machine, in the session's working directory (`$SHELL` on a PTY,
@@ -76,8 +84,8 @@ requests are shown inline. Each thread opens its own ACP session; after a restar
 fresh session, so the agent does not remember earlier turns.
 
 The **Changes** panel (button in the thread header) shows what the agent changed since a checkpoint, per file
-with coloured lines, and can restore the files to that point. Checkpoints belong to an ACP session, so they
-are listed only while the thread is connected.
+with coloured lines, and can restore the files to that point. Checkpoints belong to an ACP session and live in the
+repository, so a resumed thread finds them again.
 
 The **Terminal** button opens an emulated terminal (colours, cursor, resize, paste, arrow/Ctrl/Alt keys) in a
 bottom panel.
