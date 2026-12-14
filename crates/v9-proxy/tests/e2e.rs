@@ -330,7 +330,7 @@ async fn terminal_output(chat: &mut Chat, want: &str) -> (String, Option<i64>) {
             "_v9/terminal/exit" => return (text, params["code"].as_i64()),
             _ => {}
         }
-        if !want.is_empty() && text.contains(want) {
+        if (want == "*" && !text.is_empty()) || (want != "*" && !want.is_empty() && text.contains(want)) {
             break;
         }
     }
@@ -344,8 +344,11 @@ async fn a_client_can_open_and_drive_a_terminal() {
     let mut chat = open_in(&p, dir.to_str().unwrap()).await;
     let r = chat.client.request("_v9/terminal/open", json!({"sessionId": chat.session, "cols": 90, "rows": 20})).await.unwrap();
     let tid = r["terminalId"].as_str().unwrap().to_string();
+    // a shell may discard what is typed before it has started: wait for its first output
+    let _ = terminal_output(&mut chat, "*").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     chat.client.notify("_v9/terminal/input", json!({"terminalId": tid, "data": b64("echo hi-$((20+1)); pwd\n")}));
-    let (text, _) = terminal_output(&mut chat, "hi-21").await;
+    let (text, _) = terminal_output(&mut chat, dir.to_str().unwrap()).await;
     assert!(text.contains("hi-21") && text.contains(dir.to_str().unwrap()), "{text}");
     // it keeps working next to the agent
     assert_eq!(chat.say("echo:agent too", None).await, "agent too");
