@@ -16,6 +16,15 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Whether the proxy runs on this computer, so a folder picked here exists for the agent too.
+    pub fn is_local(&self) -> bool {
+        let a = self.address.trim();
+        let rest = a.split_once("://").map_or(a, |(_, r)| r);
+        let host = rest.split('/').next().unwrap_or("");
+        let host = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.rsplit_once(':').map_or(host, |(h, _)| h) };
+        matches!(host, "localhost" | "127.0.0.1" | "::1")
+    }
+
     pub fn link(&self) -> ProxyLink {
         ProxyLink::new(self.address.clone(), self.token.clone()).agent(self.agent.clone())
     }
@@ -486,6 +495,17 @@ mod tests {
         assert_eq!(t.items, vec![Item::User("hello there".into()), Item::Agent("ab".into())]);
         s.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
         assert!(!s.thread(&id).unwrap().busy);
+    }
+
+    #[test]
+    fn local_connections_are_recognised() {
+        let c = |a: &str| Connection { address: a.into(), ..Default::default() };
+        for yes in ["127.0.0.1:8765", "localhost:1", "ws://localhost:9/", "[::1]:8765"] {
+            assert!(c(yes).is_local(), "{yes}");
+        }
+        for no in ["47.84.90.121:9765", "192.168.1.8:8765", "my-localhost.example:1"] {
+            assert!(!c(no).is_local(), "{no}");
+        }
     }
 
     #[test]

@@ -192,6 +192,14 @@ fn zh(text: &str) -> Option<&'static str> {
         "More models" => "更多模型",
         "Effort" => "推理强度",
         "Usage credits" => "用量额度",
+        "Project and connection for new threads" => "新线程的项目和连接",
+        "Project for new threads" => "新线程所在的项目",
+        "Add project…" => "添加项目…",
+        "Choose folder…" => "选择文件夹…",
+        "Choose a project folder" => "选择项目文件夹",
+        "Pick a folder on this computer. Threads in the project run there." => "选择这台电脑上的文件夹，项目里的线程会在那里运行。",
+        "Type the folder on the machine the agent runs on. Threads in the project run there." => "填写智能体所在机器上的文件夹，项目里的线程会在那里运行。",
+        "The folder's name" => "文件夹名称",
         "The address needs a port after the colon, like {}" => "冒号后面需要写端口，例如 {}",
         "Show token" => "显示令牌",
         "Hide token" => "隐藏令牌",
@@ -204,7 +212,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "Model" => "模型",
         "Open a panel" => "打开面板",
         "Side panel: changes and terminal" => "侧边面板：更改和终端",
-        "no project selected (the chevron next to New thread picks one)" => "未选择项目（新建线程旁的箭头可以选择）",
+        "no project selected (the line under New thread picks one)" => "未选择项目（新建线程下面那一行可以选择）",
         _ => return None,
     })
 }

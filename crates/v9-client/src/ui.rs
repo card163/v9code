@@ -293,6 +293,7 @@ pub struct App {
     probes: std::collections::HashMap<String, String>,
     add_connection: Connection,
     add_credit_model: String,
+    adding_project: bool,
     add_project: Project,
     dirty: bool,
     last_save: Instant,
@@ -335,6 +336,7 @@ impl App {
             probes: Default::default(),
             add_connection: Connection::default(),
             add_credit_model: String::new(),
+            adding_project: false,
             add_project: Project::default(),
             dirty: false,
             last_save: Instant::now(),
@@ -463,7 +465,8 @@ impl App {
         d.frame += 1;
         if d.frame == 3 && std::env::var_os("V9_DEMO_SETTINGS").is_some() {
             // look at the settings window instead of a conversation
-            self.settings_open = true;
+            self.settings_open = std::env::var("V9_DEMO_PROJECT").is_err();
+            self.adding_project = std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("add");
             if let Ok(address) = std::env::var("V9_DEMO_ADDRESS") {
                 self.add_connection.address = address;
                 self.add_connection.token = "not-a-real-token".into();
@@ -532,7 +535,7 @@ impl App {
                 }
             }
         }
-        let shoot = if std::env::var_os("V9_DEMO_MENU").is_some() { 90 } else { 50 };
+        let shoot = if std::env::var_os("V9_DEMO_MENU").is_some() || std::env::var_os("V9_DEMO_PROJECT").is_some() { 90 } else { 50 };
         if d.typed && d.frame == shoot && !d.asked {
             let out = d.out.clone();
             ctx.request_screenshot(move |img| {
@@ -697,6 +700,7 @@ impl eframe::App for App {
         self.main_panel(ui, &mut actions);
         self.restore_dialog(ui.ctx(), &mut actions);
         self.settings(ui.ctx());
+        self.add_project_dialog(ui.ctx());
         for a in actions {
             self.apply(a);
         }
@@ -731,30 +735,22 @@ impl App {
                 if enabled && resp.clicked() {
                     actions.push(Action::NewThread);
                 }
-                // where the next thread goes
-                let more = icons::button(ui, Icon::ChevronDown, tr("Connection and project for new threads"), false, &p);
-                egui::Popup::menu(&more).show(|ui| {
-                    ui.set_min_width(220.0);
-                    ui.label(RichText::new(tr("Connection")).small().color(p.weak));
-                    for c in &self.state.connections {
-                        ui.selectable_value(&mut self.draft.new_connection, Some(c.id.clone()), &c.name);
-                    }
-                    ui.separator();
-                    ui.label(RichText::new(tr("Project")).small().color(p.weak));
-                    ui.selectable_value(&mut self.draft.new_project, None, tr("No project"));
-                    for pr in &self.state.projects {
-                        ui.selectable_value(&mut self.draft.new_project, Some(pr.id.clone()), &pr.name);
-                    }
-                });
+                // where the next thread goes: the project, and which connection runs it
+                let more = icons::button(ui, Icon::ChevronDown, tr("Project and connection for new threads"), false, &p);
+                egui::Popup::menu(&more).show(|ui| self.project_menu(ui, &p));
             });
             if conn.is_none() {
                 if ui.link(tr("Add a connection to begin")).clicked() {
                     self.settings_open = true;
                 }
             } else {
-                let name = conn.as_deref().and_then(|c| self.state.connection(c)).map(|c| c.name.clone()).unwrap_or_default();
                 let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone()).unwrap_or_else(|| tr("no project").to_string());
-                ui.label(RichText::new(format!("{name}, {project}")).small().color(p.weak));
+                // the line under the button is itself the project picker
+                let line = ui.add(egui::Button::new(RichText::new(format!("{project}  ⌄")).small().color(p.weak)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Project for new threads"));
+                if std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("menu") && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    egui::Popup::open_id(ui.ctx(), line.id.with("popup"));
+                }
+                egui::Popup::menu(&line).show(|ui| self.project_menu(ui, &p));
             }
             ui.add_space(6.0);
             let search = ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text(tr("Search threads")).desired_width(f32::INFINITY).margin(Margin { left: 32, right: 28, top: 7, bottom: 7 }));
@@ -1080,6 +1076,121 @@ impl App {
         }
     }
 
+    /// Projects (pick one for new threads, add, remove) and the connection, as one menu.
+    fn project_menu(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        ui.set_width(250.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let mut remove = None;
+        let mut pick: Option<Option<String>> = None;
+        for pr in self.state.projects.clone() {
+            let selected = self.draft.new_project.as_deref() == Some(pr.id.as_str());
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&pr.path);
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 8.0, p.bubble);
+            }
+            icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+            ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, &pr.name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+            let right = egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(22.0, 22.0));
+            let over_trash = resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| right.contains(h));
+            if resp.hovered() {
+                icons::paint(ui.painter(), Icon::Trash, right, if over_trash { p.bad } else { p.weak });
+            } else if selected {
+                icons::paint(ui.painter(), Icon::Check, right, p.accent);
+            }
+            if resp.clicked() {
+                if over_trash {
+                    remove = Some(pr.id.clone());
+                } else {
+                    pick = Some(Some(pr.id.clone()));
+                    ui.close();
+                }
+            }
+        }
+        if self.draft.new_project.is_some() && self.state.projects.iter().any(|pr| Some(&pr.id) == self.draft.new_project.as_ref()) && menu_row(ui, Icon::Close, tr("No project"), p) {
+            pick = Some(None);
+            ui.close();
+        }
+        if menu_row(ui, Icon::Plus, tr("Add project…"), p) {
+            self.adding_project = true;
+            ui.close();
+        }
+        if self.state.connections.len() > 1 {
+            ui.separator();
+            ui.label(RichText::new(tr("Connection")).small().color(p.weak));
+            for c in &self.state.connections {
+                ui.selectable_value(&mut self.draft.new_connection, Some(c.id.clone()), &c.name);
+            }
+        }
+        if let Some(pick) = pick {
+            self.draft.new_project = pick;
+        }
+        if let Some(id) = remove {
+            if self.draft.new_project.as_deref() == Some(id.as_str()) {
+                self.draft.new_project = None;
+            }
+            self.state.delete_project(&id);
+            self.dirty = true;
+        }
+    }
+
+    /// "Add a project": a folder picked on this computer (when the proxy runs here), or a path typed
+    /// for a proxy on another machine.
+    fn add_project_dialog(&mut self, ctx: &egui::Context) {
+        if !self.adding_project {
+            return;
+        }
+        let p = palette_of(ctx);
+        let local = self.connection_for_new().and_then(|c| self.state.connection(&c).map(|c| c.is_local())).unwrap_or(false);
+        let mut close = scrim(ctx, "add_project_scrim");
+        egui::Window::new(tr("Add project")).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([440.0, 0.0]).show(ctx, |ui| {
+            ui.label(RichText::new(tr("Add project")).size(20.0).strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new(if local { tr("Pick a folder on this computer. Threads in the project run there.") } else { tr("Type the folder on the machine the agent runs on. Threads in the project run there.") }).small().color(p.weak));
+            ui.add_space(10.0);
+            if local {
+                let pick = ui.add(egui::Button::new(format!("      {}", tr("Choose folder…"))).min_size(egui::vec2(ui.available_width(), 38.0)).corner_radius(10));
+                icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(pick.rect.left_center() + egui::vec2(24.0, 0.0), egui::vec2(18.0, 18.0)), p.text);
+                if pick.clicked() {
+                    let mut dialog = rfd::FileDialog::new().set_title(tr("Choose a project folder"));
+                    if let Some(home) = dirs::home_dir() {
+                        dialog = dialog.set_directory(home);
+                    }
+                    if let Some(dir) = dialog.pick_folder() {
+                        self.add_project.path = dir.to_string_lossy().into_owned();
+                    }
+                }
+                ui.add_space(8.0);
+            }
+            field(ui, &p, tr("Directory"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/to/project").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+            field(ui, &p, tr("Name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text(tr("The folder's name")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let ok = !self.add_project.path.trim().is_empty();
+                if primary_button(ui, tr("Add project"), ok, &p) {
+                    let mut pr = std::mem::take(&mut self.add_project);
+                    pr.id = new_id();
+                    pr.path = pr.path.trim().trim_end_matches('/').to_string();
+                    if pr.name.trim().is_empty() {
+                        pr.name = pr.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
+                    }
+                    // the new project is where the next thread goes
+                    self.draft.new_project = Some(pr.id.clone());
+                    self.state.projects.push(pr);
+                    self.dirty = true;
+                    close = true;
+                }
+                if ui.button(tr("Cancel")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.adding_project = false;
+            self.add_project = Project::default();
+        }
+    }
+
     fn restore_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some((_, _, label)) = &self.confirm_restore else { return };
         if scrim(ctx, "restore_scrim") {
@@ -1118,7 +1229,7 @@ impl App {
                         let col = ui.available_width().min(680.0);
                         ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, "", actions, &p));
                         let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone());
-                        ui.label(RichText::new(match project { Some(n) => trf("in {}", &[&n]), None => tr("no project selected (the chevron next to New thread picks one)").to_string() }).small().color(p.weak));
+                        ui.label(RichText::new(match project { Some(n) => trf("in {}", &[&n]), None => tr("no project selected (the line under New thread picks one)").to_string() }).small().color(p.weak));
                     }
                 });
             });
@@ -1457,44 +1568,6 @@ impl App {
                 });
 
                 ui.add_space(18.0);
-                section(ui, &p, tr("Projects"), tr("A project is a directory on the machine the agent runs on."));
-                let mut remove = None;
-                for pr in &self.state.projects {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&pr.name).strong());
-                            ui.label(RichText::new(&pr.path).small().color(p.weak));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new(tr("Remove")).small().color(p.bad)).frame(false)).clicked() {
-                                remove = Some(pr.id.clone());
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-                if let Some(id) = remove {
-                    self.state.delete_project(&id);
-                    self.dirty = true;
-                }
-                icons::header(RichText::new(tr("Add a project")).strong()).default_open(self.state.projects.is_empty()).show(ui, |ui| {
-                    field(ui, &p, tr("Name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text("v9code").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    field(ui, &p, tr("Directory"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/on/the/agent/machine").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    let ok = !self.add_project.path.trim().is_empty();
-                    ui.add_space(4.0);
-                    if primary_button(ui, tr("Add project"), ok, &p) {
-                        let mut pr = std::mem::take(&mut self.add_project);
-                        pr.id = new_id();
-                        pr.path = pr.path.trim().to_string();
-                        if pr.name.trim().is_empty() {
-                            pr.name = pr.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
-                        }
-                        self.state.projects.push(pr);
-                        self.dirty = true;
-                    }
-                });
-
-                ui.add_space(18.0);
                 section(ui, &p, tr("Usage credits"), tr("Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu."));
                 let mut toggles: Vec<(String, String, bool)> = Vec::new();
                 let mut rows: Vec<(String, String)> = self.state.seen_models.clone();
@@ -1774,6 +1847,18 @@ fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, credits: bool, c
     } else if let Some(n) = number {
         ui.painter().text(right, egui::Align2::RIGHT_CENTER, n.to_string(), font, p.weak);
     }
+    resp.clicked()
+}
+
+/// A roomy menu row with an icon, for actions rather than choices.
+fn menu_row(ui: &mut egui::Ui, icon: Icon, text: &str, p: &theme::Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, p.bubble);
+    }
+    icons::paint(ui.painter(), icon, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+    ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
     resp.clicked()
 }
 
