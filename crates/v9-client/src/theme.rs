@@ -35,7 +35,7 @@ pub fn palette(dark: bool) -> Palette {
             line: rgb(46, 53, 68),
             text: rgb(226, 231, 240),
             weak: rgb(138, 148, 166),
-            accent: rgb(96, 128, 240),
+            accent: rgb(78, 106, 226),
             code: rgb(14, 17, 24),
             ok: rgb(86, 196, 150),
             bad: rgb(240, 112, 120),
