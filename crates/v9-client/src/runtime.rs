@@ -13,6 +13,7 @@ use v9_core::link::ProxyLink;
 use v9_core::rpc::RpcError;
 use v9_core::transport::connect_ws;
 
+use base64::Engine as _;
 use crate::diffview::parse_patch;
 use crate::model::{CheckpointRow, DiffState, Event, FileRow, OptionRow};
 
@@ -31,6 +32,10 @@ pub enum Cmd {
     /// `from`/`to` are checkpoint ids; `None` means HEAD / the working tree.
     Diff { thread: String, from: Option<String>, to: Option<String> },
     Restore { thread: String, checkpoint: String },
+    TermOpen { thread: String, cols: u16, rows: u16 },
+    TermInput { thread: String, id: String, data: Vec<u8> },
+    TermResize { thread: String, id: String, cols: u16, rows: u16 },
+    TermClose { thread: String, id: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
 }
@@ -100,7 +105,11 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Checkpoints { ref thread }
             | Cmd::CreateCheckpoint { ref thread, .. }
             | Cmd::Diff { ref thread, .. }
-            | Cmd::Restore { ref thread, .. } => {
+            | Cmd::Restore { ref thread, .. }
+            | Cmd::TermOpen { ref thread, .. }
+            | Cmd::TermInput { ref thread, .. }
+            | Cmd::TermResize { ref thread, .. }
+            | Cmd::TermClose { ref thread, .. } => {
                 let thread = thread.clone();
                 forward(&threads, &thread, ThreadCmd::Ext(cmd), &emit)
             }
@@ -178,7 +187,14 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                 false
             }
             Some(Incoming::Notification { method, params }) => {
-                if method == "_v9/checkpoint_created" {
+                if method == "_v9/terminal/output" || method == "_v9/terminal/exit" {
+                    let id = params["terminalId"].as_str().unwrap_or("").to_string();
+                    if method.ends_with("exit") {
+                        emit.event(Event::TermExit { thread: thread.clone(), id, code: params["code"].as_i64().unwrap_or(0) });
+                    } else if let Ok(data) = B64.decode(params["data"].as_str().unwrap_or("")) {
+                        emit.event(Event::TermOutput { thread: thread.clone(), id, data });
+                    }
+                } else if method == "_v9/checkpoint_created" {
                     if let Some(cp) = checkpoint_row(&params["checkpoint"]) {
                         emit.event(Event::CheckpointCreated { thread: thread.clone(), checkpoint: cp });
                     }
@@ -243,6 +259,8 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
     }
 }
 
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
 fn checkpoint_row(v: &Value) -> Option<CheckpointRow> {
     Some(CheckpointRow { id: v["id"].as_str()?.to_string(), label: v["label"].as_str().unwrap_or("").to_string(), time: v["time"].as_i64().unwrap_or(0) })
 }
@@ -255,6 +273,15 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, e
         async move { client.request(method, params).await.map_err(|e| e.message) }
     };
     match cmd {
+        Cmd::TermOpen { cols, rows, .. } => match ask("_v9/terminal/open", json!({"cols": cols, "rows": rows})).await {
+            Ok(r) => emit.event(Event::TermOpened { thread, id: r["terminalId"].as_str().unwrap_or("").into(), rows, cols }),
+            Err(error) => emit.event(Event::TermFailed { thread, error }),
+        },
+        Cmd::TermInput { id, data, .. } => client.notify("_v9/terminal/input", json!({"terminalId": id, "data": B64.encode(data)})),
+        Cmd::TermResize { id, cols, rows, .. } => client.notify("_v9/terminal/resize", json!({"terminalId": id, "cols": cols, "rows": rows})),
+        Cmd::TermClose { id, .. } => {
+            let _ = client.request("_v9/terminal/close", json!({"terminalId": id})).await;
+        }
         Cmd::Checkpoints { .. } => {
             if let Ok(r) = ask("_v9/checkpoints", json!({})).await {
                 let list = r["checkpoints"].as_array().map(|a| a.iter().filter_map(checkpoint_row).collect()).unwrap_or_default();

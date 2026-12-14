@@ -21,6 +21,8 @@ serde_json.workspace = true
 eframe = "0.37.0"
 dirs = "7.0.0"
 rfd = "0.18.0"
+vt100 = "0.18.1"
+base64.workspace = true
 
 [dev-dependencies]
 v9-proxy = { path = "../v9-proxy" }

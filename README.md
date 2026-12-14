@@ -44,6 +44,16 @@ after taking a safety checkpoint so the restore itself can be undone. The workin
 repository; `--no-checkpoints` turns the automatic snapshots off. Chained proxies pass these through to the
 proxy that actually owns the directory.
 
+### Terminals
+
+A client can open a shell on the proxy's machine, in the session's working directory (`$SHELL` on a PTY,
+`TERM=xterm-256color`). `_v9/terminal/open` (request), `_v9/terminal/input|resize` (notifications),
+`_v9/terminal/close` (request); the proxy streams `_v9/terminal/output` (base64) and `_v9/terminal/exit`.
+Terminals belong to one client connection and are killed when it drops. `--no-terminal` refuses them.
+**A terminal gives whoever holds the token a shell as the proxy's user** — the token already allows running
+agents, but treat it accordingly and keep the allow-list tight. Chained proxies pass terminal traffic through
+to the proxy that owns the directory.
+
 ### Collaboration
 
 Each agent the proxy starts is given an MCP server (`v9-collab`, HTTP, loopback, per-process secret) with
@@ -69,7 +79,10 @@ The **Changes** panel (button in the thread header) shows what the agent changed
 with coloured lines, and can restore the files to that point. Checkpoints belong to an ACP session, so they
 are listed only while the thread is connected.
 
-Not built yet: an embedded terminal, mobile clients.
+The **Terminal** button opens an emulated terminal (colours, cursor, resize, paste, arrow/Ctrl/Alt keys) in a
+bottom panel.
+
+Not built yet: mobile clients.
 
 ## Development
 

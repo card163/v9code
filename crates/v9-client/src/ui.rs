@@ -11,6 +11,7 @@ use crate::diffview::Kind;
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
+use crate::termview;
 
 // ---------------------------------------------------------------- markdown-lite
 
@@ -114,6 +115,10 @@ enum Action {
     Answer { thread: String, req: String, option: Option<String>, label: String },
     DeleteThread(String),
     ToggleChanges,
+    ToggleTerminal,
+    TermInput { thread: String, id: String, data: Vec<u8> },
+    TermResize { thread: String, id: String, cols: u16, rows: u16 },
+    TermRestart(String),
     RefreshDiff,
     Compare(Compare),
     Checkpoint(String),
@@ -152,6 +157,7 @@ pub struct App {
     last_save: Instant,
     scroll_down: bool,
     changes_open: bool,
+    terminal_open: bool,
     compare: Compare,
     want_diff: bool,
     confirm_restore: Option<(String, String, String)>,
@@ -177,6 +183,7 @@ impl App {
             last_save: Instant::now(),
             scroll_down: false,
             changes_open: false,
+            terminal_open: false,
             compare: Compare::default(),
             want_diff: false,
             confirm_restore: None,
@@ -256,6 +263,22 @@ impl App {
                 self.changes_open = !self.changes_open;
                 self.want_diff = self.changes_open;
             }
+            Action::ToggleTerminal => {
+                self.terminal_open = !self.terminal_open;
+                if self.terminal_open {
+                    if let Some(id) = self.state.selected.clone() {
+                        self.start_terminal(&id);
+                    }
+                }
+            }
+            Action::TermRestart(thread) => {
+                if let Some(old) = self.state.thread_mut(&thread).and_then(|t| t.terminal.take()) {
+                    self.backend.send(Cmd::TermClose { thread: thread.clone(), id: old.id });
+                }
+                self.start_terminal(&thread);
+            }
+            Action::TermInput { thread, id, data } => self.backend.send(Cmd::TermInput { thread, id, data }),
+            Action::TermResize { thread, id, cols, rows } => self.backend.send(Cmd::TermResize { thread, id, cols, rows }),
             Action::RefreshDiff => self.want_diff = true,
             Action::Compare(c) => {
                 self.compare = c;
@@ -269,6 +292,16 @@ impl App {
                     self.backend.send(Cmd::Restore { thread, checkpoint });
                 }
             }
+        }
+    }
+
+    /// Opens a shell for the thread unless it has a running one.
+    fn start_terminal(&mut self, thread: &str) {
+        let Some(t) = self.state.thread_mut(thread) else { return };
+        if t.live && t.terminal.as_ref().is_none_or(|x| x.exit.is_some()) {
+            t.terminal = None;
+            t.terminal_error = None;
+            self.backend.send(Cmd::TermOpen { thread: thread.to_string(), cols: 80, rows: 24 });
         }
     }
 
@@ -325,6 +358,7 @@ impl eframe::App for App {
         }
         self.sidebar(ui, &mut actions);
         self.changes_panel(ui, &mut actions);
+        self.terminal_panel(ui, &mut actions);
         self.main_panel(ui, &mut actions);
         self.restore_dialog(ui.ctx(), &mut actions);
         self.settings(ui.ctx());
@@ -407,6 +441,118 @@ impl App {
         });
     }
 
+
+
+    fn terminal_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(id) = self.state.selected.clone().filter(|_| self.terminal_open) else { return };
+        let Some(t) = self.state.thread(&id) else { return };
+        // a thread that connected after the panel was opened gets its shell now
+        if t.live && t.terminal.is_none() && t.terminal_error.is_none() {
+            let thread = id.clone();
+            self.start_terminal(&thread);
+        }
+        let Some(t) = self.state.thread(&id) else { return };
+        egui::Panel::bottom("terminal").resizable(true).default_size(260.0).size_range(120.0..=700.0).show(ui, |ui| {
+            let Some(term) = &t.terminal else {
+                ui.add_space(8.0);
+                let msg = match (&t.terminal_error, t.live) {
+                    (Some(e), _) => format!("Cannot open a terminal: {e}"),
+                    (None, true) => "Starting a shell…".to_string(),
+                    (None, false) => "Send a message first: the shell runs on the machine the agent runs on.".to_string(),
+                };
+                ui.label(RichText::new(msg).weak());
+                return;
+            };
+            let font = egui::FontId::monospace(13.0);
+            let cell = ui.painter().layout_no_wrap("M".into(), font.clone(), Color32::WHITE).size();
+            let avail = ui.available_size();
+            let (cols, rows) = (((avail.x - 8.0) / cell.x).floor().max(10.0) as u16, ((avail.y - 6.0) / cell.y).floor().max(3.0) as u16);
+            let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click());
+            if resp.clicked() {
+                resp.request_focus();
+            }
+            let bg = Color32::from_rgb(24, 24, 28);
+            let fg = Color32::from_rgb(220, 220, 224);
+            ui.painter().rect_filled(rect, 0.0, bg);
+
+            let mut parser = term.parser.lock().unwrap();
+            let (cur_rows, cur_cols) = parser.screen().size();
+            if (cur_rows.get(), cur_cols.get()) != (rows, cols) && term.exit.is_none() {
+                parser.set_size(std::num::NonZeroU16::new(rows).unwrap(), std::num::NonZeroU16::new(cols).unwrap());
+                actions.push(Action::TermResize { thread: id.clone(), id: term.id.clone(), cols, rows });
+            }
+            let screen = parser.screen();
+            let origin = rect.min + egui::vec2(4.0, 3.0);
+            let color_of = |c: vt100::Color, default: Color32| match c {
+                vt100::Color::Default => default,
+                vt100::Color::Idx(n) => termview::indexed(n),
+                vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+            };
+            let painter = ui.painter_at(rect);
+            for row in 0..rows.min(screen.size().0.get()) {
+                for col in 0..cols.min(screen.size().1.get()) {
+                    let Some(c) = screen.cell(row, col) else { continue };
+                    if c.is_wide_continuation() {
+                        continue;
+                    }
+                    let (mut f, mut b) = (color_of(c.fgcolor(), fg), color_of(c.bgcolor(), bg));
+                    if c.inverse() {
+                        std::mem::swap(&mut f, &mut b);
+                    }
+                    let pos = origin + egui::vec2(col as f32 * cell.x, row as f32 * cell.y);
+                    let width = if c.is_wide() { 2.0 } else { 1.0 };
+                    if b != bg {
+                        painter.rect_filled(egui::Rect::from_min_size(pos, egui::vec2(cell.x * width, cell.y)), 0.0, b);
+                    }
+                    let text = c.contents();
+                    if !text.is_empty() && text != " " {
+                        painter.text(pos, egui::Align2::LEFT_TOP, text, font.clone(), f);
+                        if c.underline() {
+                            painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(cell.x * width, cell.y - 1.0)], (1.0, f));
+                        }
+                    }
+                }
+            }
+            if resp.has_focus() && !screen.hide_cursor() && term.exit.is_none() {
+                let (cr, cc) = screen.cursor_position();
+                let pos = origin + egui::vec2(cc as f32 * cell.x, cr as f32 * cell.y);
+                painter.rect_filled(egui::Rect::from_min_size(pos, cell), 0.0, Color32::from_rgba_unmultiplied(220, 220, 224, 160));
+            }
+            drop(parser);
+
+            if let Some(code) = term.exit {
+                let note = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-230.0, 6.0), egui::vec2(224.0, 26.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(note), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("exited ({code})")).weak());
+                        if ui.small_button("Restart").clicked() {
+                            actions.push(Action::TermRestart(id.clone()));
+                        }
+                    });
+                });
+            } else if resp.has_focus() {
+                // keep Tab and the arrows for the shell instead of moving egui's focus
+                ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+                let events = ui.input_mut(|i| std::mem::take(&mut i.events));
+                let mut keep = Vec::new();
+                let mut send = |data: Vec<u8>| actions.push(Action::TermInput { thread: id.clone(), id: term.id.clone(), data });
+                for e in events {
+                    match &e {
+                        egui::Event::Text(s) => send(s.clone().into_bytes()),
+                        egui::Event::Paste(s) => send(format!("\x1b[200~{s}\x1b[201~").into_bytes()),
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => match termview::key_bytes(*key, *modifiers) {
+                            Some(b) => send(b),
+                            // Cmd-shortcuts and the like stay with the app
+                            None => keep.push(e.clone()),
+                        },
+                        egui::Event::Key { pressed: false, .. } => {}
+                        _ => keep.push(e.clone()),
+                    }
+                }
+                ui.input_mut(|i| i.events = keep);
+            }
+        });
+    }
 
     fn changes_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let Some(id) = self.state.selected.clone().filter(|_| self.changes_open) else { return };
@@ -574,6 +720,9 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.selectable_label(self.changes_open, "Changes").clicked() {
                         actions.push(Action::ToggleChanges);
+                    }
+                    if ui.selectable_label(self.terminal_open, "Terminal").clicked() {
+                        actions.push(Action::ToggleTerminal);
                     }
                 });
             });

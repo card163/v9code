@@ -134,14 +134,17 @@ where
     let to_agent = agent.tx.clone();
     // lines the proxy itself sends to the client (extension replies, notifications)
     let (own_tx, mut own_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let terminals = crate::terminal::Terminals::new(own_tx.clone(), None);
     let from_client = async {
         while let Some(Ok(msg)) = stream.next().await {
             match msg {
                 Message::Text(t) => {
                     let text = t.as_str();
                     if local {
-                        if let Some(reply) = intercept(text, cfg, &state, &own_tx).await {
-                            let _ = own_tx.send(reply);
+                        if let Some(reply) = intercept(text, cfg, &state, &own_tx, &terminals).await {
+                            if !reply.is_empty() {
+                                let _ = own_tx.send(reply);
+                            }
                             continue;
                         }
                     }
@@ -178,9 +181,23 @@ fn cwd_of(state: &Mutex<Negotiated>, params: &Value) -> Option<String> {
 
 /// Answers `_v9/*` requests and checkpoints before each prompt. Returns the reply line when
 /// the message was fully handled here; `None` means "forward it to the agent".
-async fn intercept(line: &str, cfg: &Config, state: &Mutex<Negotiated>, own: &tokio::sync::mpsc::UnboundedSender<String>) -> Option<String> {
+async fn intercept(line: &str, cfg: &Config, state: &Mutex<Negotiated>, own: &tokio::sync::mpsc::UnboundedSender<String>, terminals: &crate::terminal::Terminals) -> Option<String> {
     let v: Value = serde_json::from_str(line).ok()?;
     let method = v["method"].as_str()?;
+    if method.starts_with("_v9/terminal/") {
+        let id = v.get("id").cloned();
+        let result = if cfg.terminals {
+            let cwd = cwd_of(state, &v["params"]);
+            terminals.handle(method, &v["params"], cwd.as_deref(), id.is_some())
+        } else {
+            Some(Err(v9_core::rpc::RpcError::new(-32601, "terminals are disabled on this proxy")))
+        };
+        // notifications get no reply
+        return match (id, result) {
+            (Some(id), Some(result)) => Some(v9_core::rpc::Msg::Response { id, result }.to_line()),
+            _ => Some(String::new()),
+        };
+    }
     if ext::is_ext(method) {
         let id = v.get("id").cloned()?;
         let cwd = cwd_of(state, &v["params"]);

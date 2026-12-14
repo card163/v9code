@@ -176,3 +176,22 @@ fn changes_since_a_prompt_can_be_viewed_and_restored() {
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().checkpoints.iter().any(|c| c.label == "Before restore"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_terminal_runs_on_the_proxy_and_renders_in_the_model() {
+    let addr = serve();
+    let (backend, mut state, thread, link) = setup(addr, TOKEN);
+    state.push_user(&thread, "echo:hi");
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hi".into()) });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
+
+    backend.send(Cmd::TermOpen { thread: thread.clone(), cols: 80, rows: 24 });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.is_some());
+    let id = state.thread(&thread).unwrap().terminal.as_ref().unwrap().id.clone();
+    backend.send(Cmd::TermInput { thread: thread.clone(), id: id.clone(), data: b"echo sum-$((40+2))\n".to_vec() });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.as_ref().unwrap().parser.lock().unwrap().screen().contents().contains("sum-42\n"));
+
+    backend.send(Cmd::TermResize { thread: thread.clone(), id: id.clone(), cols: 60, rows: 12 });
+    backend.send(Cmd::TermInput { thread: thread.clone(), id, data: b"exit 4\n".to_vec() });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.as_ref().unwrap().exit == Some(4));
+}

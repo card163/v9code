@@ -83,6 +83,10 @@ pub struct Thread {
     pub diff: Option<Result<DiffState, String>>,
     #[serde(skip)]
     pub restore_note: Option<String>,
+    #[serde(skip)]
+    pub terminal: Option<Terminal>,
+    #[serde(skip)]
+    pub terminal_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -114,6 +118,39 @@ pub struct DiffState {
     pub patch: Vec<crate::diffview::FileDiff>,
 }
 
+/// A shell running on the proxy's machine, rendered by a terminal emulator.
+#[derive(Clone)]
+pub struct Terminal {
+    pub id: String,
+    /// Shared so the thread stays cloneable; only the UI thread locks it.
+    pub parser: std::sync::Arc<std::sync::Mutex<vt100::Parser>>,
+    pub exit: Option<i64>,
+}
+
+impl std::fmt::Debug for Terminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Terminal({})", self.id)
+    }
+}
+
+impl PartialEq for Terminal {
+    fn eq(&self, o: &Self) -> bool {
+        self.id == o.id && self.exit == o.exit
+    }
+}
+
+impl Terminal {
+    pub fn new(id: String, rows: u16, cols: u16) -> Terminal {
+        let nz = |n: u16| std::num::NonZeroU16::new(n.max(1)).unwrap();
+        Terminal { id, parser: std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 5000))), exit: None }
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let nz = |n: u16| std::num::NonZeroU16::new(n.max(1)).unwrap();
+        self.parser.lock().unwrap().set_size(nz(rows), nz(cols));
+    }
+}
+
 /// Events from the backend, addressed to a thread.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -127,6 +164,10 @@ pub enum Event {
     CheckpointCreated { thread: String, checkpoint: CheckpointRow },
     Diff { thread: String, result: Result<DiffState, String> },
     Restored { thread: String, result: Result<String, String> },
+    TermOpened { thread: String, id: String, rows: u16, cols: u16 },
+    TermFailed { thread: String, error: String },
+    TermOutput { thread: String, id: String, data: Vec<u8> },
+    TermExit { thread: String, id: String, code: i64 },
 }
 
 pub fn new_id() -> String {
@@ -254,6 +295,27 @@ impl State {
                     if t.checkpoints.iter().all(|c| c.id != checkpoint.id) {
                         t.checkpoints.push(checkpoint);
                     }
+                }
+            }
+            Event::TermOpened { thread, id, rows, cols } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.terminal = Some(Terminal::new(id, rows, cols));
+                    t.terminal_error = None;
+                }
+            }
+            Event::TermFailed { thread, error } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.terminal_error = Some(error);
+                }
+            }
+            Event::TermOutput { thread, id, data } => {
+                if let Some(term) = self.thread_mut(&thread).and_then(|t| t.terminal.as_mut()).filter(|t| t.id == id) {
+                    term.parser.lock().unwrap().process(&data);
+                }
+            }
+            Event::TermExit { thread, id, code } => {
+                if let Some(term) = self.thread_mut(&thread).and_then(|t| t.terminal.as_mut()).filter(|t| t.id == id) {
+                    term.exit = Some(code);
                 }
             }
             Event::Diff { thread, result } => {
@@ -417,6 +479,20 @@ mod tests {
         let t = s.thread(&id).unwrap();
         assert!(t.diff.is_none());
         assert_eq!(t.restore_note.as_deref(), Some("Restored 1 file."));
+    }
+
+    #[test]
+    fn terminal_output_is_emulated_and_stale_ids_are_ignored() {
+        let (mut s, id) = state();
+        s.apply(Event::TermOpened { thread: id.clone(), id: "t1".into(), rows: 4, cols: 20 });
+        s.apply(Event::TermOutput { thread: id.clone(), id: "t1".into(), data: b"hello\r\n\x1b[31mred\x1b[0m".to_vec() });
+        s.apply(Event::TermOutput { thread: id.clone(), id: "old".into(), data: b"ignored".to_vec() });
+        let term = s.thread(&id).unwrap().terminal.as_ref().unwrap();
+        assert_eq!(term.parser.lock().unwrap().screen().contents(), "hello\nred");
+        s.apply(Event::TermExit { thread: id.clone(), id: "t1".into(), code: 2 });
+        assert_eq!(s.thread(&id).unwrap().terminal.as_ref().unwrap().exit, Some(2));
+        s.apply(Event::TermFailed { thread: id.clone(), error: "no".into() });
+        assert_eq!(s.thread(&id).unwrap().terminal_error.as_deref(), Some("no"));
     }
 
     #[test]

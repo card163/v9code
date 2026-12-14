@@ -4,4 +4,5 @@ pub mod diffview;
 pub mod model;
 pub mod runtime;
 pub mod store;
+pub mod termview;
 pub mod ui;

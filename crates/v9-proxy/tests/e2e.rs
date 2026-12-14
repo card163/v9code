@@ -311,3 +311,57 @@ async fn a_chained_proxy_leaves_the_extensions_to_the_far_proxy() {
     drop(rx.try_recv());
     let _ = std::fs::remove_dir_all(repo);
 }
+
+// ---------------------------------------------------------------- terminals
+
+fn b64(s: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+async fn terminal_output(chat: &mut Chat, want: &str) -> (String, Option<i64>) {
+    use base64::Engine as _;
+    let mut text = String::new();
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < end {
+        let Ok(Some(Incoming::Notification { method, params })) = tokio::time::timeout(std::time::Duration::from_millis(200), chat.incoming.recv()).await else { continue };
+        match method.as_str() {
+            "_v9/terminal/output" => text.push_str(&String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(params["data"].as_str().unwrap()).unwrap())),
+            "_v9/terminal/exit" => return (text, params["code"].as_i64()),
+            _ => {}
+        }
+        if !want.is_empty() && text.contains(want) {
+            break;
+        }
+    }
+    (text, None)
+}
+
+#[tokio::test]
+async fn a_client_can_open_and_drive_a_terminal() {
+    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
+    let dir = std::env::temp_dir().canonicalize().unwrap();
+    let mut chat = open_in(&p, dir.to_str().unwrap()).await;
+    let r = chat.client.request("_v9/terminal/open", json!({"sessionId": chat.session, "cols": 90, "rows": 20})).await.unwrap();
+    let tid = r["terminalId"].as_str().unwrap().to_string();
+    chat.client.notify("_v9/terminal/input", json!({"terminalId": tid, "data": b64("echo hi-$((20+1)); pwd\n")}));
+    let (text, _) = terminal_output(&mut chat, "hi-21").await;
+    assert!(text.contains("hi-21") && text.contains(dir.to_str().unwrap()), "{text}");
+    // it keeps working next to the agent
+    assert_eq!(chat.say("echo:agent too", None).await, "agent too");
+    chat.client.notify("_v9/terminal/input", json!({"terminalId": tid, "data": b64("exit 5\n")}));
+    let (_, code) = terminal_output(&mut chat, "").await;
+    assert_eq!(code, Some(5));
+}
+
+#[tokio::test]
+async fn terminals_can_be_refused_and_need_a_known_session() {
+    let p = start(&["--agent", &mock_agent(), "--no-collab", "--no-terminal"]).await;
+    let chat = open_in(&p, "/tmp").await;
+    let err = chat.client.request("_v9/terminal/open", json!({"sessionId": chat.session})).await.unwrap_err();
+    assert!(err.message.contains("disabled"), "{err}");
+    let q = start(&["--agent", &mock_agent(), "--no-collab"]).await;
+    let chat = open_in(&q, "/tmp").await;
+    let err = chat.client.request("_v9/terminal/open", json!({"sessionId": "nope"})).await.unwrap_err();
+    assert!(err.message.contains("unknown session"), "{err}");
+}

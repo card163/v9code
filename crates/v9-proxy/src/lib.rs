@@ -5,6 +5,7 @@ pub mod config;
 pub mod ext;
 pub mod git;
 pub mod relay;
+pub mod terminal;
 
 pub use config::{Agent, Config, Kind};
 pub use relay::serve;
