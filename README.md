@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo-512.png" width="96" alt="V9 Code"></p>
+
 # V9 Code
 
 A GUI for coding agents, written in Rust. Agents are reached through an access token:
@@ -126,3 +128,7 @@ cargo test --workspace
 ## Language
 
 The client speaks English and Chinese. With no choice saved it follows the system language (any `zh` locale gives Chinese, everything else English); Settings > Language pins one. Strings are looked up by their English text in `crates/v9-client/src/i18n.rs`, so adding a language means adding a table there.
+
+## App icon
+
+`assets/` holds the mark (`logo.svg`) and the app icon (`icon.svg`, PNG sizes, `v9.icns`, `v9.ico`). The window uses it on every platform; on macOS run `./assets/make-app.sh` after `cargo build --release -p v9-client` to get `target/V9 Code.app` with the icon in the Dock.

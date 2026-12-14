@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- the V9 mark alone, no tile: for light backgrounds -->
+  <path d="M110 140 L256 400 L402 140" fill="none" stroke="#2a3190" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="110" cy="140" r="56" fill="#5568f0"/>
+  <circle cx="402" cy="140" r="56" fill="#5568f0"/>
+  <circle cx="256" cy="400" r="38" fill="#ffffff" stroke="#2a3190" stroke-width="22"/>
+</svg>
