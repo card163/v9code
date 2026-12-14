@@ -526,7 +526,8 @@ impl App {
                 }
             }
         }
-        if d.typed && d.frame == 50 && !d.asked {
+        let shoot = if std::env::var_os("V9_DEMO_MENU").is_some() { 90 } else { 50 };
+        if d.typed && d.frame == shoot && !d.asked {
             let out = d.out.clone();
             ctx.request_screenshot(move |img| {
                 let mut bytes = format!("P6\n{} {}\n255\n", img.width(), img.height()).into_bytes();
@@ -1299,7 +1300,8 @@ impl App {
                     // right to left: the mode sits next to the agent, the model left of it
                     for (kind, label) in [(ChoiceKind::Mode, tr("Mode")), (ChoiceKind::Model, tr("Model"))] {
                         if let Some(c) = t.choices.get(kind) {
-                            choice_menu(ui, id, kind, label, c, actions, p);
+                            let effort = if kind == ChoiceKind::Model { t.choices.effort.as_ref() } else { None };
+                            choice_menu(ui, id, kind, label, c, effort, actions, p);
                         }
                     }
                 }
@@ -1620,7 +1622,7 @@ static DEMO_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// A quiet "Sonnet 5.5" button that opens, above it, the options the agent offers for `kind`:
 /// the first four with their number keys, the rest under a submenu.
-fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, actions: &mut Vec<Action>, p: &theme::Palette) {
+fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, effort: Option<&v9_core::acp::Choice>, actions: &mut Vec<Action>, p: &theme::Palette) {
     let current = c.current_name();
     let current = if current.chars().count() > 28 { format!("{}…", current.chars().take(27).collect::<String>()) } else { current.to_string() };
     let resp = ui
@@ -1633,6 +1635,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
     const SHOWN: usize = 4;
     const KEYS: [Key; SHOWN] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
     let mut pick: Option<usize> = None;
+    let mut pick_effort: Option<usize> = None;
     let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
     egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
         ui.set_width(250.0);
@@ -1643,9 +1646,22 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
                 ui.close();
             }
         }
+        if let Some(e) = effort {
+            ui.separator();
+            let button = egui::Button::new(format!("  {}", tr("Effort"))).right_text(RichText::new(format!("{}   ›", e.current_name())).color(p.weak));
+            egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
+                ui.set_width(200.0);
+                for (n, o) in e.options.iter().enumerate() {
+                    if choice_row(ui, &o.name, &o.description, o.value == e.current, None, p) {
+                        pick_effort = Some(n);
+                        ui.close();
+                    }
+                }
+            });
+        }
         if c.options.len() > SHOWN {
             ui.separator();
-            ui.menu_button(tr("More"), |ui| {
+            ui.menu_button(format!("  {}", tr("More models")), |ui| {
                 ui.set_width(230.0);
                 for (n, o) in c.options.iter().enumerate().skip(SHOWN) {
                     if choice_row(ui, &o.name, &o.description, o.value == c.current, None, p) {
@@ -1656,6 +1672,12 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             });
         }
     });
+    if let (Some(n), Some(e)) = (pick_effort, effort) {
+        let o = &e.options[n];
+        if o.value != e.current {
+            actions.push(Action::SetChoice { thread: thread.to_string(), kind: ChoiceKind::Effort, via: e.via.clone(), value: o.value.clone() });
+        }
+    }
     if let Some(n) = pick {
         let o = &c.options[n];
         if o.value != c.current {

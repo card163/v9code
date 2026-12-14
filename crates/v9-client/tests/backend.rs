@@ -288,14 +288,19 @@ fn switch_choices(args: &'static str, expect_config: bool) {
 
     backend.send(Cmd::SetChoice { thread: thread.clone(), kind: ChoiceKind::Mode, via: mode.via, value: "plan".into() });
     backend.send(Cmd::SetChoice { thread: thread.clone(), kind: ChoiceKind::Model, via: model.via, value: "mock-large".into() });
+    if expect_config {
+        let effort = state.thread(&thread).unwrap().choices.effort.clone().expect("effort offered");
+        assert_eq!(effort.current, "medium");
+        backend.send(Cmd::SetChoice { thread: thread.clone(), kind: ChoiceKind::Effort, via: effort.via, value: "high".into() });
+    }
     pump(&backend, &mut state, |s| {
         let c = &s.thread(&thread).unwrap().choices;
-        c.mode.as_ref().is_some_and(|m| m.current == "plan") && c.model.as_ref().is_some_and(|m| m.current == "mock-large")
+        c.mode.as_ref().is_some_and(|m| m.current == "plan") && c.model.as_ref().is_some_and(|m| m.current == "mock-large") && (!expect_config || c.effort.as_ref().is_some_and(|e| e.current == "high"))
     });
     state.push_user(&thread, "state?");
     backend.send(Cmd::Prompt { thread: thread.clone(), text: "state?".into() });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
-    assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Agent("mode=plan model=mock-large".into())));
+    assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Agent(format!("mode=plan model=mock-large effort={}", if expect_config { "high" } else { "medium" }))));
 }
 
 #[test]

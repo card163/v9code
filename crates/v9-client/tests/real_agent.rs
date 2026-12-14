@@ -96,7 +96,7 @@ fn a_real_agent_switches_model_and_mode() {
     backend.send(Cmd::Open { thread: thread.clone(), link, cwd: std::env::temp_dir().to_str().unwrap().into(), prompt: None, resume: None });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().choices.is_empty());
     // no prompt is sent: switching costs no quota
-    for kind in [ChoiceKind::Model, ChoiceKind::Mode] {
+    for kind in [ChoiceKind::Model, ChoiceKind::Effort, ChoiceKind::Mode] {
         let c = state.thread(&thread).unwrap().choices.get(kind).cloned();
         let Some(c) = c else {
             println!("{kind:?}: not offered");

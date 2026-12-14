@@ -23,7 +23,7 @@ fn update(session: &str, u: Value) {
 }
 
 /// The mode and model the mock offers, in whichever shape it was started with.
-fn choices(config_options: bool, mode: &str, model: &str) -> Value {
+fn choices(config_options: bool, mode: &str, model: &str, effort: &str) -> Value {
     let modes = [("ask", "Ask before edits"), ("code", "Edit automatically"), ("plan", "Plan only")];
     let models = [("mock-small", "Mock Small"), ("mock-large", "Mock Large")];
     if config_options {
@@ -31,7 +31,9 @@ fn choices(config_options: bool, mode: &str, model: &str) -> Value {
             {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode,
              "options": modes.iter().map(|(v, n)| json!({"value": v, "name": n})).collect::<Vec<_>>()},
             {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
-             "options": [{"group": "mock", "name": "Mock", "options": models.iter().map(|(v, n)| json!({"value": v, "name": n})).collect::<Vec<_>>()}]}
+             "options": [{"group": "mock", "name": "Mock", "options": models.iter().map(|(v, n)| json!({"value": v, "name": n})).collect::<Vec<_>>()}]},
+            {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": effort,
+             "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]}
         ]})
     } else {
         json!({
@@ -56,6 +58,7 @@ fn main() {
     let no_choices = std::env::args().any(|a| a == "--no-choices");
     let mut mode = "ask".to_string();
     let mut model = "mock-small".to_string();
+    let mut effort = "medium".to_string();
     while let Some(Ok(line)) = lines.next() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         let (Some(id), Some(method)) = (msg.get("id").cloned(), msg["method"].as_str()) else { continue };
@@ -69,7 +72,7 @@ fn main() {
             "session/new" => {
                 servers = params["mcpServers"].clone();
                 let cwd = params["cwd"].as_str().unwrap_or("");
-                let mut result = if no_choices { json!({}) } else { choices(config_options, &mode, &model) };
+                let mut result = if no_choices { json!({}) } else { choices(config_options, &mode, &model, &effort) };
                 result["sessionId"] = json!(format!("mock:{cwd}"));
                 send(json!({"jsonrpc":"2.0","id":id,"result":result}));
             }
@@ -85,7 +88,7 @@ fn main() {
                     update(&session, json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"old question"}}));
                     chunk(&session, "old answer");
                 }
-                let result = if no_choices { json!({}) } else { choices(config_options, &mode, &model) };
+                let result = if no_choices { json!({}) } else { choices(config_options, &mode, &model, &effort) };
                 send(json!({"jsonrpc":"2.0","id":id,"result":if method == "session/load" { Value::Null } else { result }}));
             }
             "session/set_mode" if !no_choices => {
@@ -101,9 +104,10 @@ fn main() {
                 match params["configId"].as_str() {
                     Some("mode") => mode = value,
                     Some("model") => model = value,
+                    Some("effort") => effort = value,
                     _ => {}
                 }
-                send(json!({"jsonrpc":"2.0","id":id,"result":choices(true, &mode, &model)}));
+                send(json!({"jsonrpc":"2.0","id":id,"result":choices(true, &mode, &model, &effort)}));
             }
             "session/prompt" => {
                 let session = params["sessionId"].as_str().unwrap_or("").to_string();
@@ -114,7 +118,7 @@ fn main() {
                     chunk(&session, &rest[..mid]);
                     chunk(&session, &rest[mid..]);
                 } else if text == "state?" {
-                    chunk(&session, &format!("mode={mode} model={model}"));
+                    chunk(&session, &format!("mode={mode} model={model} effort={effort}"));
                 } else if text == "mcp?" {
                     chunk(&session, &servers.to_string());
                 } else if text == "tools" {

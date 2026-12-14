@@ -225,6 +225,8 @@ mod tests {
 pub enum ChoiceKind {
     Mode,
     Model,
+    /// How hard the model thinks (`thought_level`); config options only.
+    Effort,
 }
 
 /// How a choice is changed: through a session config option, or through the older
@@ -260,6 +262,7 @@ impl Choice {
 pub struct Choices {
     pub mode: Option<Choice>,
     pub model: Option<Choice>,
+    pub effort: Option<Choice>,
 }
 
 impl Choices {
@@ -267,6 +270,7 @@ impl Choices {
         match kind {
             ChoiceKind::Mode => self.mode.as_ref(),
             ChoiceKind::Model => self.model.as_ref(),
+            ChoiceKind::Effort => self.effort.as_ref(),
         }
     }
 
@@ -274,6 +278,7 @@ impl Choices {
         let slot = match kind {
             ChoiceKind::Mode => &mut self.mode,
             ChoiceKind::Model => &mut self.model,
+            ChoiceKind::Effort => &mut self.effort,
         };
         if let Some(c) = slot {
             c.current = value.to_string();
@@ -281,7 +286,7 @@ impl Choices {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.mode.is_none() && self.model.is_none()
+        self.mode.is_none() && self.model.is_none() && self.effort.is_none()
     }
 }
 
@@ -296,6 +301,7 @@ pub fn parse_choices(result: &Value) -> Choices {
         let kind = match (category.as_str(), id.as_str()) {
             ("mode", _) | (_, "mode") => ChoiceKind::Mode,
             ("model", _) | (_, "model") => ChoiceKind::Model,
+            ("thought_level", _) | (_, "effort") => ChoiceKind::Effort,
             _ => continue,
         };
         let mut options = Vec::new();
@@ -319,6 +325,7 @@ pub fn parse_choices(result: &Value) -> Choices {
         match kind {
             ChoiceKind::Mode => out.mode.get_or_insert(choice),
             ChoiceKind::Model => out.model.get_or_insert(choice),
+            ChoiceKind::Effort => out.effort.get_or_insert(choice),
         };
     }
     if out.mode.is_none() {
@@ -347,6 +354,7 @@ pub fn set_choice_request(session: &str, kind: ChoiceKind, via: &Via, value: &st
     match (via, kind) {
         (Via::Config(id), _) => ("session/set_config_option", serde_json::json!({"sessionId": session, "configId": id, "value": value})),
         (Via::Method, ChoiceKind::Mode) => ("session/set_mode", serde_json::json!({"sessionId": session, "modeId": value})),
+        (Via::Method, ChoiceKind::Effort) => ("session/set_config_option", serde_json::json!({"sessionId": session, "configId": "effort", "value": value})),
         (Via::Method, ChoiceKind::Model) => ("session/set_model", serde_json::json!({"sessionId": session, "modelId": value})),
     }
 }
@@ -364,13 +372,14 @@ mod choice_tests {
                  "options": [{"value": "ask", "name": "Ask"}, {"value": "code", "name": "Code", "description": "edits"}]},
                 {"id": "m", "name": "Model", "category": "model", "type": "select", "currentValue": "b",
                  "options": [{"group": "g", "name": "G", "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]}]},
-                {"id": "thought", "category": "thought_level", "currentValue": "x", "options": [{"value": "x", "name": "X"}]}
+                {"id": "effort", "category": "thought_level", "currentValue": "x", "options": [{"value": "x", "name": "X"}]}
             ],
             "modes": {"currentModeId": "ignored", "availableModes": [{"id": "ignored", "name": "I"}]}
         }));
         let mode = c.mode.unwrap();
         assert_eq!((mode.via.clone(), mode.current.as_str(), mode.options.len()), (Via::Config("mode".into()), "ask", 2));
         assert_eq!(mode.options[1].description, "edits");
+        assert_eq!(c.effort.as_ref().unwrap().via, Via::Config("effort".into()));
         let model = c.model.unwrap();
         assert_eq!((model.via.clone(), model.current_name().to_string(), model.options.len()), (Via::Config("m".into()), "B".to_string(), 2));
     }
