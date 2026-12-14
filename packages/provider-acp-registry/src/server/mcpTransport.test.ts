@@ -35,4 +35,11 @@ describe("prefersHttpMcpTransport", () => {
     expect(prefersHttpMcpTransport(local("C:\\tools\\claude-agent-acp.exe"))).toBe(false);
     expect(prefersHttpMcpTransport(local("C:\\tools\\command-code\\runner.mjs"))).toBe(false);
   });
+
+  it("uses HTTP for token proxy agents, which run on the proxy's machine", () => {
+    expect(prefersHttpMcpTransport(decodeSettings({ proxyUrl: "10.0.0.2:8765" }))).toBe(true);
+    expect(prefersHttpMcpTransport(decodeSettings({ source: "registry", agentId: "x" }))).toBe(
+      false,
+    );
+  });
 });

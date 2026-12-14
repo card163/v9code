@@ -2415,11 +2415,13 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     const mcpCapabilities = initializeResult.agentCapabilities?.mcpCapabilities;
     const acpServers = activationOptions?.acpMcpServers ?? options.acpMcpServers ?? [];
     const httpServers = activationOptions?.httpMcpServers ?? options.httpMcpServers ?? [];
+    // httpServers is only populated for agents that asked for HTTP, so it wins over ACP when both
+    // are advertised (claude-agent-acp speaks a different mcp/message shape than the T3 bridge).
     const selected =
-      mcpCapabilities?.acp === true && acpServers.length > 0
-        ? acpServers
-        : mcpCapabilities?.http === true && httpServers.length > 0
-          ? httpServers
+      mcpCapabilities?.http === true && httpServers.length > 0
+        ? httpServers
+        : mcpCapabilities?.acp === true && acpServers.length > 0
+          ? acpServers
           : (activationOptions?.mcpServers ?? options.mcpServers ?? []);
     // Stdio is the only transport every agent must accept; an agent that
     // does not advertise http rejects the whole session over one entry.
