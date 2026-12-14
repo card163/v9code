@@ -1227,7 +1227,7 @@ impl App {
                     });
                     ui.separator();
                     if let Some(e) = &b.error {
-                        ui.label(RichText::new(e).small().color(p.bad));
+                        ui.label(RichText::new(tr(e)).small().color(p.bad));
                     }
                     egui::ScrollArea::vertical().min_scrolled_height(190.0).max_height(190.0).auto_shrink([false, false]).show(ui, |ui| {
                         if b.listing.dirs.is_empty() && b.error.is_none() && !b.loading {

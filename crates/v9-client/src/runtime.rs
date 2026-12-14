@@ -160,6 +160,18 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
     }
 }
 
+/// Proxies from before folder listing existed answer `_v9/fs/list` with "unknown session" (they
+/// treat every `_v9/*` request as a session one) or "method not found". Say what that means.
+pub const BROWSE_UNSUPPORTED: &str = "This proxy is too old to list folders. Type the folder path instead, or update the proxy.";
+
+fn browse_error(e: RpcError) -> String {
+    if e.message == "unknown session" || e.message.starts_with("method not found") {
+        BROWSE_UNSUPPORTED.to_string()
+    } else {
+        e.message
+    }
+}
+
 /// One connection that answers folder listings for the folder picker, until its sender is dropped.
 async fn run_browser(browser: String, link: ProxyLink, mut paths: tmpsc::UnboundedReceiver<(String, bool)>, emit: Emit) {
     let (client, _incoming) = match connect_ws(&link).await {
@@ -169,7 +181,7 @@ async fn run_browser(browser: String, link: ProxyLink, mut paths: tmpsc::Unbound
     // the receiver stays alive for as long as the connection is used
     while let Some((path, hidden)) = paths.recv().await {
         let params = if path.trim().is_empty() { json!({"hidden": hidden}) } else { json!({"path": path, "hidden": hidden}) };
-        let result = client.request("_v9/fs/list", params).await.map_err(|e| e.message).map(|r| DirListing {
+        let result = client.request("_v9/fs/list", params).await.map_err(browse_error).map(|r| DirListing {
             path: r["path"].as_str().unwrap_or("").into(),
             parent: r["parent"].as_str().map(String::from),
             home: r["home"].as_str().unwrap_or("").into(),
@@ -442,6 +454,13 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_proxy_is_told_apart_from_a_bad_folder() {
+        assert_eq!(browse_error(RpcError::new(-32602, "unknown session")), BROWSE_UNSUPPORTED);
+        assert_eq!(browse_error(RpcError::method_not_found("_v9/fs/list")), BROWSE_UNSUPPORTED);
+        assert_eq!(browse_error(RpcError::new(-32602, "/x: No such file or directory")), "/x: No such file or directory");
+    }
 
     #[test]
     fn resume_is_preferred_over_load() {

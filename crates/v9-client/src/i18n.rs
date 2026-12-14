@@ -196,6 +196,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "Project for new threads" => "新线程所在的项目",
         "Add project…" => "添加项目…",
         "Browse…" => "浏览…",
+        "This proxy is too old to list folders. Type the folder path instead, or update the proxy." => "这个代理版本太旧，不能列出文件夹。请手写文件夹路径，或更新代理。",
         "Choose in Finder…" => "用访达选择…",
         "Parent folder" => "上一级",
         "Home folder" => "主目录",
