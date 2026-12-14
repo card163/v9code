@@ -13,6 +13,7 @@
 //!
 //! It offers a permission mode and a model; `--config-options` offers them as session config
 //! options instead of the older `modes` / `models` fields, `--no-choices` offers neither.
+//! `--no-images` does not advertise `promptCapabilities.image`.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -103,6 +104,7 @@ fn main() {
     let mut meta = Value::Null;
     let config_options = std::env::args().any(|a| a == "--config-options");
     let no_choices = std::env::args().any(|a| a == "--no-choices");
+    let no_images = std::env::args().any(|a| a == "--no-images");
     let mut mode = "ask".to_string();
     let mut model = "mock-small".to_string();
     let mut effort = "medium".to_string();
@@ -114,7 +116,7 @@ fn main() {
             "initialize" => send(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion":1,
                 "agentCapabilities":{"loadSession":true,"sessionCapabilities":if load_only { json!({}) } else { json!({"resume":{}}) },
-                    "mcpCapabilities":{"http":true,"sse":false},"promptCapabilities":{}},
+                    "mcpCapabilities":{"http":true,"sse":false},"promptCapabilities":{"image":!no_images}},
                 "agentInfo":{"name":"v9-mock-agent","version":"0.1.0"},"authMethods":[]}})),
             "session/new" => {
                 servers = params["mcpServers"].clone();

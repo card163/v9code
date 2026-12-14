@@ -710,6 +710,13 @@ impl App {
             return;
         }
         let (live, connecting, connection, project, resume) = (t.live, t.connecting, t.connection.clone(), t.project.clone(), t.session.clone());
+        // pictures the agent would refuse stay behind
+        if t.takes_images == Some(false) {
+            self.draft.images.clear();
+            if text.is_empty() {
+                return;
+            }
+        }
         self.draft.text.clear();
         let images: Vec<acp::Image> = std::mem::take(&mut self.draft.images).into_iter().map(|p| p.image).collect();
         // the thread shows "[Image #1]" where an image went, as Claude Code does
@@ -1159,6 +1166,7 @@ impl App {
         let was_open = t.live || t.connecting;
         t.live = false;
         t.connecting = false;
+        t.takes_images = None;
         t.session = None;
         t.choices = Default::default();
         if was_open {
@@ -1466,6 +1474,8 @@ impl App {
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let stroke = egui::Stroke::new(1.0, if focused { p.accent.gamma_multiply(0.7) } else { p.line });
         let mut go = enter;
+        // an agent that does not take images (known once it is connected) gets none
+        let no_images = self.state.thread(id).is_some_and(|t| t.takes_images == Some(false));
         // a screenshot or copied picture: egui reports it as PasteImage when the clipboard has no text
         if focused {
             let pasted: Vec<Arc<egui::ColorImage>> = ui.input_mut(|i| {
@@ -1480,9 +1490,9 @@ impl App {
                 got
             });
             if !pasted.is_empty() {
-                self.paste_error = None;
+                self.paste_error = no_images.then(|| tr("this agent does not take images").to_string());
             }
-            for img in pasted {
+            for img in pasted.into_iter().filter(|_| !no_images) {
                 match attach::encode(&img) {
                     Ok(e) => {
                         let thumb = ui.ctx().load_texture("pasted-image", img.as_ref().clone(), egui::TextureOptions::LINEAR);
@@ -1495,9 +1505,9 @@ impl App {
         // picture files dropped on the window
         let dropped: Vec<egui::DroppedFileHandle> = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         if !dropped.is_empty() {
-            self.paste_error = None;
+            self.paste_error = no_images.then(|| tr("this agent does not take images").to_string());
         }
-        for f in dropped {
+        for f in dropped.into_iter().filter(|_| !no_images) {
             let decoded = attach::decode_file(f.path());
             match decoded.and_then(|img| attach::encode(&img).map(|e| (img, e))) {
                 Ok((img, e)) => {
@@ -1507,7 +1517,7 @@ impl App {
                 Err(err) => self.paste_error = Some(err),
             }
         }
-        let dragging = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let dragging = !no_images && ui.input(|i| !i.raw.hovered_files.is_empty());
         let stroke = if dragging { egui::Stroke::new(2.0, p.accent) } else { stroke };
         let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
         egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 10 }).show(ui, |ui| {

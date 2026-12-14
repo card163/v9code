@@ -430,3 +430,16 @@ fn an_agent_on_the_proxy_reaches_the_project_on_this_computer_through_the_bridge
     let r = say(&backend, &mut state, &thread, r#"mcpcall:run_command:{"command":"pwd","cwd":"/"}"#);
     assert!(r.starts_with("error:") && r.contains("outside the project folder"), "{r}");
 }
+
+#[test]
+fn a_thread_knows_whether_its_agent_takes_images() {
+    for (args, expect) in [("", true), ("--no-images", false)] {
+        let addr = serve_with(args);
+        let (backend, mut state, thread, link) = setup(addr, TOKEN);
+        assert_eq!(state.thread(&thread).unwrap().takes_images, None, "unknown before it connects");
+        state.thread_mut(&thread).unwrap().connecting = true;
+        backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, images: vec![], resume: None });
+        pump(&backend, &mut state, |s| s.thread(&thread).unwrap().takes_images.is_some());
+        assert_eq!(state.thread(&thread).unwrap().takes_images, Some(expect), "args {args:?}");
+    }
+}

@@ -75,6 +75,9 @@ pub struct Thread {
     /// Not persisted: whether an ACP session is open, and whether a turn is running.
     #[serde(skip)]
     pub live: bool,
+    /// Not persisted: whether the connected agent takes images; unknown until it is connected.
+    #[serde(skip)]
+    pub takes_images: Option<bool>,
     #[serde(skip)]
     pub connecting: bool,
     #[serde(skip)]
@@ -175,6 +178,8 @@ pub enum Event {
     /// `restored`: `None` if no earlier session was tried, `Some(true)` if it came back,
     /// `Some(false)` if the agent could not and a new one was started instead.
     Opened { thread: String, session: String, restored: Option<bool> },
+    /// Whether the agent accepts images in a prompt (`promptCapabilities.image`).
+    TakesImages { thread: String, yes: bool },
     OpenFailed { thread: String, error: String },
     Update { thread: String, update: Update },
     Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
@@ -283,6 +288,11 @@ impl State {
 
     pub fn apply(&mut self, ev: Event) {
         match ev {
+            Event::TakesImages { thread, yes } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.takes_images = Some(yes);
+                }
+            }
             Event::Opened { thread, session, restored } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     t.live = true;

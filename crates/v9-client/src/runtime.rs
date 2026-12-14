@@ -171,12 +171,15 @@ fn restore_method(init: &Value) -> Option<Restore> {
 }
 
 /// Returns the session id and whether an earlier session came back (`None`: none was tried).
-type Opened = (AcpClient, tmpsc::UnboundedReceiver<Incoming>, String, Option<bool>, acp::Choices);
+/// Client, incoming messages, session id, whether a restore was tried (and worked), choices, and whether the agent takes images.
+type Opened = (AcpClient, tmpsc::UnboundedReceiver<Incoming>, String, Option<bool>, acp::Choices, bool);
 
 async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>, workspace: bool) -> Result<Opened, String> {
     let (client, mut incoming) = AcpClient::new(connect_ws(link).await?);
     let rpc = |e: RpcError| e.to_string();
     let init = client.request("initialize", acp::initialize_params_with("v9-client", env!("CARGO_PKG_VERSION"), workspace)).await.map_err(rpc)?;
+    // ACP: an agent takes images only when it says so
+    let images = init["agentCapabilities"]["promptCapabilities"]["image"] == json!(true);
     let mut tried = None;
     if let (Some(old), Some(how)) = (resume, restore_method(&init)) {
         let method = if how == Restore::Resume { "session/resume" } else { "session/load" };
@@ -185,7 +188,7 @@ async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>, workspa
         if let Ok(result) = client.request(method, params).await {
             // a load streams the old conversation before it answers; this thread already shows it
             while let Ok(Incoming::Notification { .. }) = incoming.try_recv() {}
-            return Ok((client, incoming, old.to_string(), Some(true), acp::parse_choices(&result)));
+            return Ok((client, incoming, old.to_string(), Some(true), acp::parse_choices(&result), images));
         }
         tried = Some(false);
     } else if resume.is_some() {
@@ -193,16 +196,17 @@ async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>, workspa
     }
     let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.map_err(rpc)?;
     let id = s["sessionId"].as_str().ok_or("the agent returned no session id")?.to_string();
-    Ok((client, incoming, id, tried, acp::parse_choices(&s)))
+    Ok((client, incoming, id, tried, acp::parse_choices(&s), images))
 }
 
 async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<(String, Vec<acp::Image>)>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
     let root = local::workspace(&cwd);
-    let (client, mut incoming, session, restored, choices) = match open_session(&link, &cwd, resume.as_deref(), root.is_some()).await {
+    let (client, mut incoming, session, restored, choices, images) = match open_session(&link, &cwd, resume.as_deref(), root.is_some()).await {
         Ok(v) => v,
         Err(error) => return emit.event(Event::OpenFailed { thread, error }),
     };
     emit.event(Event::Opened { thread: thread.clone(), session: session.clone(), restored });
+    emit.event(Event::TakesImages { thread: thread.clone(), yes: images });
     if !choices.is_empty() {
         emit.event(Event::Choices { thread: thread.clone(), choices });
     }
