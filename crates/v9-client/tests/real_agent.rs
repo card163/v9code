@@ -114,3 +114,58 @@ fn a_real_agent_switches_model_and_mode() {
         }
     }
 }
+
+/// Opt-in: a real proxy on another machine. Sends no prompt, so it costs no quota.
+///
+///     V9_REMOTE=host:port V9_REMOTE_TOKEN=... [V9_REMOTE_AGENT=Claude] cargo test -p v9-client --test real_agent remote -- --ignored --nocapture
+#[test]
+#[ignore = "talks to a remote proxy"]
+fn a_remote_proxy_opens_a_session_switches_choices_and_runs_a_shell() {
+    use v9_client::runtime::Out;
+    use v9_core::acp::ChoiceKind;
+    use v9_core::link::ProxyLink;
+    let address = std::env::var("V9_REMOTE").expect("set V9_REMOTE=host:port");
+    let token = std::env::var("V9_REMOTE_TOKEN").expect("set V9_REMOTE_TOKEN");
+    let agent = std::env::var("V9_REMOTE_AGENT").unwrap_or_else(|_| "Claude".into());
+
+    let backend = Backend::start(Arc::new(|| {}));
+    backend.send(Cmd::Probe { connection: "r".into(), link: ProxyLink::new(address.clone(), token.clone()).agent(&agent) });
+    match backend.out.recv_timeout(Duration::from_secs(30)).expect("probe answered") {
+        Out::Probe { result, .. } => println!("probe: {result:?}"),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let mut state = State::default();
+    state.connections.push(Connection { id: "c".into(), name: "remote".into(), address, token, agent });
+    let thread = state.new_thread("c", None);
+    let link = state.connection("c").unwrap().link();
+    let started = std::time::Instant::now();
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, resume: None });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
+    println!("session open after {:?}: {:?}", started.elapsed(), state.thread(&thread).unwrap().session);
+    pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().choices.is_empty());
+    for kind in [ChoiceKind::Model, ChoiceKind::Effort, ChoiceKind::Mode] {
+        let c = state.thread(&thread).unwrap().choices.get(kind).cloned();
+        let Some(c) = c else { println!("{kind:?}: not offered"); continue };
+        println!("{kind:?}: now {:?}, {} options", c.current_name(), c.options.len());
+        let Some(other) = c.options.iter().find(|o| o.value != c.current).cloned() else { continue };
+        backend.send(Cmd::SetChoice { thread: thread.clone(), kind, via: c.via.clone(), value: other.value.clone() });
+        pump(&backend, &mut state, |s| s.thread(&thread).unwrap().choices.get(kind).is_some_and(|c| c.current == other.value));
+        println!("{kind:?}: switched to {:?}", other.name);
+    }
+
+    backend.send(Cmd::TermOpen { thread: thread.clone(), cols: 80, rows: 24 });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.is_some());
+    let id = state.thread(&thread).unwrap().terminal.as_ref().unwrap().id.clone();
+    backend.send(Cmd::TermInput { thread: thread.clone(), id, data: b"echo remote-$(hostname)-ok\n".to_vec() });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.as_ref().unwrap().parser.lock().unwrap().screen().contents().contains("-ok\n"));
+    let screen = state.thread(&thread).unwrap().terminal.as_ref().unwrap().parser.lock().unwrap().screen().contents();
+    println!("shell: {}", screen.lines().filter(|l| l.contains("remote-")).last().unwrap_or(""));
+
+    backend.send(Cmd::Checkpoints { thread: thread.clone() });
+    for i in &state.thread(&thread).unwrap().items {
+        if let Item::Notice(n) = i {
+            panic!("notice: {n}");
+        }
+    }
+}
