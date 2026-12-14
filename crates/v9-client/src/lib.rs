@@ -1,0 +1,6 @@
+//! V9 Code desktop client: state and logic live here so they can be tested without a window.
+
+pub mod model;
+pub mod runtime;
+pub mod store;
+pub mod ui;

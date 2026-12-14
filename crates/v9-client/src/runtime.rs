@@ -1,0 +1,221 @@
+//! The side of the client that talks to proxies. It owns a tokio runtime; the UI sends
+//! [`Cmd`]s and drains [`Out`]s each frame, so no UI code ever awaits.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tokio::sync::mpsc as tmpsc;
+use v9_core::acp::{self, Update};
+use v9_core::client::{AcpClient, Incoming};
+use v9_core::link::ProxyLink;
+use v9_core::rpc::RpcError;
+use v9_core::transport::connect_ws;
+
+use crate::model::{Event, OptionRow};
+
+#[derive(Debug)]
+pub enum Cmd {
+    /// Connects, opens an ACP session and optionally sends the first prompt.
+    Open { thread: String, link: ProxyLink, cwd: String, prompt: Option<String> },
+    Prompt { thread: String, text: String },
+    Cancel { thread: String },
+    /// `None` declines (cancels) the request.
+    Answer { thread: String, req: String, option: Option<String> },
+    Close { thread: String },
+    /// Connects, initializes and reports who answered, without opening a session.
+    Probe { connection: String, link: ProxyLink },
+}
+
+#[derive(Debug)]
+pub enum Out {
+    Event(Event),
+    Probe { connection: String, result: Result<String, String> },
+}
+
+enum ThreadCmd {
+    Prompt(String),
+    Cancel,
+    Answer(String, Option<String>),
+}
+
+pub struct Backend {
+    cmds: tmpsc::UnboundedSender<Cmd>,
+    pub out: mpsc::Receiver<Out>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Backend {
+    pub fn start(repaint: Arc<dyn Fn() + Send + Sync>) -> Backend {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
+        let (cmds, rx) = tmpsc::unbounded_channel();
+        let (out_tx, out) = mpsc::channel();
+        runtime.spawn(dispatch(rx, Emit { tx: out_tx, repaint }));
+        Backend { cmds, out, _runtime: runtime }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.cmds.send(cmd);
+    }
+}
+
+#[derive(Clone)]
+struct Emit {
+    tx: mpsc::Sender<Out>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Emit {
+    fn out(&self, o: Out) {
+        let _ = self.tx.send(o);
+        (self.repaint)();
+    }
+    fn event(&self, e: Event) {
+        self.out(Out::Event(e));
+    }
+}
+
+async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
+    let mut threads: HashMap<String, tmpsc::UnboundedSender<ThreadCmd>> = HashMap::new();
+    while let Some(cmd) = rx.recv().await {
+        threads.retain(|_, t| !t.is_closed());
+        match cmd {
+            Cmd::Open { thread, link, cwd, prompt } => {
+                let (tx, trx) = tmpsc::unbounded_channel();
+                threads.insert(thread.clone(), tx);
+                tokio::spawn(run_thread(thread, link, cwd, prompt, trx, emit.clone()));
+            }
+            Cmd::Prompt { thread, text } => forward(&threads, &thread, ThreadCmd::Prompt(text), &emit),
+            Cmd::Cancel { thread } => forward(&threads, &thread, ThreadCmd::Cancel, &emit),
+            Cmd::Answer { thread, req, option } => forward(&threads, &thread, ThreadCmd::Answer(req, option), &emit),
+            Cmd::Close { thread } => {
+                threads.remove(&thread);
+            }
+            Cmd::Probe { connection, link } => {
+                let emit = emit.clone();
+                tokio::spawn(async move {
+                    let result = probe(&link).await;
+                    emit.out(Out::Probe { connection, result });
+                });
+            }
+        }
+    }
+}
+
+fn forward(threads: &HashMap<String, tmpsc::UnboundedSender<ThreadCmd>>, thread: &str, cmd: ThreadCmd, emit: &Emit) {
+    if threads.get(thread).is_none_or(|t| t.send(cmd).is_err()) {
+        emit.event(Event::Done { thread: thread.into(), result: Err("Not connected.".into()) });
+    }
+}
+
+async fn probe(link: &ProxyLink) -> Result<String, String> {
+    let (client, _incoming) = AcpClient::new(connect_ws(link).await?);
+    let init = client.request("initialize", acp::initialize_params("v9-client", env!("CARGO_PKG_VERSION"))).await.map_err(|e| e.to_string())?;
+    let info = &init["agentInfo"];
+    let name = info["title"].as_str().or(info["name"].as_str()).unwrap_or("agent");
+    Ok(match info["version"].as_str() {
+        Some(v) => format!("{name} {v}"),
+        None => name.to_string(),
+    })
+}
+
+async fn open_session(link: &ProxyLink, cwd: &str) -> Result<(AcpClient, tmpsc::UnboundedReceiver<Incoming>, String), String> {
+    let (client, incoming) = AcpClient::new(connect_ws(link).await?);
+    let rpc = |e: RpcError| e.to_string();
+    client.request("initialize", acp::initialize_params("v9-client", env!("CARGO_PKG_VERSION"))).await.map_err(rpc)?;
+    let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.map_err(rpc)?;
+    let id = s["sessionId"].as_str().ok_or("the agent returned no session id")?.to_string();
+    Ok((client, incoming, id))
+}
+
+async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
+    let (client, mut incoming, session) = match open_session(&link, &cwd).await {
+        Ok(v) => v,
+        Err(error) => return emit.event(Event::OpenFailed { thread, error }),
+    };
+    emit.event(Event::Opened { thread: thread.clone() });
+    let mut asking: HashMap<String, Value> = HashMap::new();
+    // A turn's result goes through this loop, not straight to the UI, so that every update
+    // the agent sent before it is delivered first.
+    let (done_tx, mut done_rx) = tmpsc::unbounded_channel::<Result<String, String>>();
+
+    let prompt = |text: String| {
+        let (client, done_tx, session) = (client.clone(), done_tx.clone(), session.clone());
+        tokio::spawn(async move {
+            let result = client
+                .request("session/prompt", acp::prompt_params(&session, &text))
+                .await
+                .map(|r| r["stopReason"].as_str().unwrap_or("end_turn").to_string())
+                .map_err(|e| e.to_string());
+            let _ = done_tx.send(result);
+        });
+    };
+    if let Some(text) = first {
+        prompt(text);
+    }
+
+    // Returns false when the connection is gone.
+    let handle = |ev: Option<Incoming>, asking: &mut HashMap<String, Value>| -> bool {
+        match ev {
+            None | Some(Incoming::Closed) => {
+                emit.event(Event::Closed { thread: thread.clone() });
+                false
+            }
+            Some(Incoming::Notification { method, params }) => {
+                if method == "session/update" {
+                    if let Some((_, update)) = acp::parse_update(&params) {
+                        if !matches!(update, Update::Other(_)) {
+                            emit.event(Event::Update { thread: thread.clone(), update });
+                        }
+                    }
+                }
+                true
+            }
+            Some(Incoming::Request { id, method, params }) => {
+                match (method.as_str(), acp::parse_permission(&params)) {
+                    ("session/request_permission", Some(p)) => {
+                        let req = id.to_string();
+                        asking.insert(req.clone(), id);
+                        let options = p.options.into_iter().map(|o| OptionRow { id: o.id, name: o.name, kind: o.kind }).collect();
+                        emit.event(Event::Permission { thread: thread.clone(), req, title: p.tool.title, options });
+                    }
+                    _ => client.respond(id, Err(RpcError::method_not_found(&method))),
+                }
+                true
+            }
+        }
+    };
+
+    loop {
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                None => break,
+                Some(ThreadCmd::Prompt(text)) => prompt(text),
+                Some(ThreadCmd::Cancel) => client.notify("session/cancel", json!({"sessionId": session})),
+                Some(ThreadCmd::Answer(req, option)) => {
+                    if let Some(id) = asking.remove(&req) {
+                        let outcome = match option {
+                            Some(o) => acp::permission_selected(&o),
+                            None => acp::permission_cancelled(),
+                        };
+                        client.respond(id, Ok(outcome));
+                    }
+                }
+            },
+            ev = incoming.recv() => {
+                if !handle(ev, &mut asking) {
+                    break;
+                }
+            }
+            Some(result) = done_rx.recv() => {
+                while let Ok(ev) = incoming.try_recv() {
+                    if !handle(Some(ev), &mut asking) {
+                        return;
+                    }
+                }
+                emit.event(Event::Done { thread: thread.clone(), result });
+            }
+        }
+    }
+}

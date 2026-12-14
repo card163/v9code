@@ -41,6 +41,20 @@ Delegated agents ask permission as usual; by default their permission requests a
 (`--collab-approve` lets them run). `--max-depth` bounds how far delegation can nest, and
 `--no-collab` turns the feature off.
 
+## Client
+
+```sh
+cargo run -p v9-client
+```
+
+Add a connection in Settings (proxy address, access token, optional agent name), optionally add projects
+(a directory on the machine the agent runs on), then start a thread. State is kept in `~/.v9/state.json`
+(owner-readable only; it contains the tokens). Streamed replies, tool calls, plans and permission
+requests are shown inline. Each thread opens its own ACP session; after a restart a thread starts a
+fresh session, so the agent does not remember earlier turns.
+
+Not built yet: git checkpoints and diffs, an embedded terminal, mobile clients.
+
 ## Development
 
 ```sh

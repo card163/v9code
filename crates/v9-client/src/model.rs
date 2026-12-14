@@ -1,0 +1,352 @@
+//! What the client remembers and how agent events change it.
+
+use serde::{Deserialize, Serialize};
+use v9_core::acp::Update;
+use v9_core::link::ProxyLink;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Connection {
+    pub id: String,
+    pub name: String,
+    /// `host:port` or a `ws://` URL.
+    pub address: String,
+    pub token: String,
+    /// Agent name on the proxy; empty uses the proxy's default.
+    pub agent: String,
+}
+
+impl Connection {
+    pub fn link(&self) -> ProxyLink {
+        ProxyLink::new(self.address.clone(), self.token.clone()).agent(self.agent.clone())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// Directory on the machine the agent runs on.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlanRow {
+    pub content: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolItem {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OptionRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Item {
+    User(String),
+    Agent(String),
+    Thought(String),
+    Tool(ToolItem),
+    Permission { req: String, title: String, options: Vec<OptionRow>, answer: Option<String> },
+    Plan(Vec<PlanRow>),
+    Notice(String),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    pub project: Option<String>,
+    pub connection: String,
+    pub items: Vec<Item>,
+    /// Not persisted: whether an ACP session is open, and whether a turn is running.
+    #[serde(skip)]
+    pub live: bool,
+    #[serde(skip)]
+    pub connecting: bool,
+    #[serde(skip)]
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct State {
+    pub connections: Vec<Connection>,
+    pub projects: Vec<Project>,
+    pub threads: Vec<Thread>,
+    pub selected: Option<String>,
+}
+
+/// Events from the backend, addressed to a thread.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Opened { thread: String },
+    OpenFailed { thread: String, error: String },
+    Update { thread: String, update: Update },
+    Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
+    Done { thread: String, result: Result<String, String> },
+    Closed { thread: String },
+}
+
+pub fn new_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    format!("{t:x}-{:x}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+impl State {
+    pub fn thread(&self, id: &str) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.id == id)
+    }
+
+    pub fn thread_mut(&mut self, id: &str) -> Option<&mut Thread> {
+        self.threads.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn connection(&self, id: &str) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    pub fn new_thread(&mut self, connection: &str, project: Option<&str>) -> String {
+        let id = new_id();
+        self.threads.push(Thread {
+            id: id.clone(),
+            title: "New thread".into(),
+            project: project.map(String::from),
+            connection: connection.into(),
+            ..Default::default()
+        });
+        self.selected = Some(id.clone());
+        id
+    }
+
+    pub fn delete_thread(&mut self, id: &str) {
+        self.threads.retain(|t| t.id != id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = self.threads.last().map(|t| t.id.clone());
+        }
+    }
+
+    pub fn delete_connection(&mut self, id: &str) {
+        self.connections.retain(|c| c.id != id);
+        self.threads.retain(|t| t.connection != id);
+        if self.selected.as_ref().is_some_and(|s| self.thread(s).is_none()) {
+            self.selected = self.threads.last().map(|t| t.id.clone());
+        }
+    }
+
+    pub fn delete_project(&mut self, id: &str) {
+        self.projects.retain(|p| p.id != id);
+        for t in self.threads.iter_mut().filter(|t| t.project.as_deref() == Some(id)) {
+            t.project = None;
+        }
+    }
+
+    /// Adds the user's message; the first one names the thread.
+    pub fn push_user(&mut self, thread: &str, text: &str) {
+        let Some(t) = self.thread_mut(thread) else { return };
+        if t.items.iter().all(|i| !matches!(i, Item::User(_))) {
+            t.title = title_from(text);
+        }
+        t.items.push(Item::User(text.to_string()));
+        t.busy = true;
+    }
+
+    pub fn apply(&mut self, ev: Event) {
+        match ev {
+            Event::Opened { thread } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.live = true;
+                    t.connecting = false;
+                }
+            }
+            Event::OpenFailed { thread, error } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.live = false;
+                    t.connecting = false;
+                    t.busy = false;
+                    t.items.push(Item::Notice(error));
+                }
+            }
+            Event::Closed { thread } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    if t.live || t.connecting {
+                        t.items.push(Item::Notice("The connection closed.".into()));
+                    }
+                    t.live = false;
+                    t.connecting = false;
+                    t.busy = false;
+                }
+            }
+            Event::Done { thread, result } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.busy = false;
+                    match result {
+                        Ok(reason) if reason == "cancelled" => t.items.push(Item::Notice("Stopped.".into())),
+                        Ok(_) => {}
+                        Err(e) => t.items.push(Item::Notice(e)),
+                    }
+                }
+            }
+            Event::Permission { thread, req, title, options } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.items.push(Item::Permission { req, title, options, answer: None });
+                }
+            }
+            Event::Update { thread, update } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    apply_update(&mut t.items, update);
+                }
+            }
+        }
+    }
+}
+
+fn title_from(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut out: String = line.chars().take(48).collect();
+    if line.chars().count() > 48 {
+        out.push('…');
+    }
+    if out.is_empty() { "New thread".into() } else { out }
+}
+
+fn apply_update(items: &mut Vec<Item>, update: Update) {
+    match update {
+        Update::AgentText(t) => match items.last_mut() {
+            Some(Item::Agent(s)) => s.push_str(&t),
+            _ => items.push(Item::Agent(t)),
+        },
+        Update::AgentThought(t) => match items.last_mut() {
+            Some(Item::Thought(s)) => s.push_str(&t),
+            _ => items.push(Item::Thought(t)),
+        },
+        Update::UserText(_) | Update::Commands(_) | Update::Other(_) => {}
+        Update::ToolCall(c) => items.push(Item::Tool(ToolItem {
+            id: c.id,
+            title: c.title,
+            kind: c.kind,
+            status: if c.status.is_empty() { "pending".into() } else { c.status },
+            text: c.text,
+        })),
+        Update::ToolCallUpdate { id, title, status, text } => {
+            let found = items.iter_mut().rev().find_map(|i| match i {
+                Item::Tool(t) if t.id == id => Some(t),
+                _ => None,
+            });
+            if let Some(t) = found {
+                if let Some(v) = title {
+                    t.title = v;
+                }
+                if let Some(v) = status {
+                    t.status = v;
+                }
+                if let Some(v) = text {
+                    t.text = v;
+                }
+            }
+        }
+        Update::Plan(rows) => {
+            let rows: Vec<PlanRow> = rows.into_iter().map(|r| PlanRow { content: r.content, status: r.status }).collect();
+            match items.iter_mut().rev().find(|i| matches!(i, Item::Plan(_))) {
+                Some(slot) => *slot = Item::Plan(rows),
+                None => items.push(Item::Plan(rows)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use v9_core::acp::{PlanEntry, ToolCall};
+
+    fn state() -> (State, String) {
+        let mut s = State::default();
+        s.connections.push(Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: "A".into() });
+        let id = s.new_thread("c", None);
+        (s, id)
+    }
+
+    #[test]
+    fn streamed_text_merges_into_one_message() {
+        let (mut s, id) = state();
+        s.push_user(&id, "hello there");
+        for t in ["a", "b"] {
+            s.apply(Event::Update { thread: id.clone(), update: Update::AgentText(t.into()) });
+        }
+        let t = s.thread(&id).unwrap();
+        assert_eq!(t.title, "hello there");
+        assert!(t.busy);
+        assert_eq!(t.items, vec![Item::User("hello there".into()), Item::Agent("ab".into())]);
+        s.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
+        assert!(!s.thread(&id).unwrap().busy);
+    }
+
+    #[test]
+    fn tool_calls_update_in_place() {
+        let (mut s, id) = state();
+        let call = ToolCall { id: "t1".into(), title: "Read".into(), kind: "read".into(), status: "in_progress".into(), text: String::new() };
+        s.apply(Event::Update { thread: id.clone(), update: Update::ToolCall(call) });
+        s.apply(Event::Update { thread: id.clone(), update: Update::AgentText("between".into()) });
+        s.apply(Event::Update { thread: id.clone(), update: Update::ToolCallUpdate { id: "t1".into(), title: None, status: Some("completed".into()), text: Some("ok".into()) } });
+        let items = &s.thread(&id).unwrap().items;
+        assert_eq!(items.len(), 2);
+        let Item::Tool(t) = &items[0] else { panic!() };
+        assert_eq!((t.status.as_str(), t.text.as_str(), t.title.as_str()), ("completed", "ok", "Read"));
+    }
+
+    #[test]
+    fn plans_replace_each_other() {
+        let (mut s, id) = state();
+        for status in ["pending", "completed"] {
+            let p = Update::Plan(vec![PlanEntry { content: "x".into(), status: status.into() }]);
+            s.apply(Event::Update { thread: id.clone(), update: p });
+        }
+        let plans: Vec<_> = s.thread(&id).unwrap().items.iter().filter(|i| matches!(i, Item::Plan(_))).collect();
+        assert_eq!(plans.len(), 1);
+    }
+
+    #[test]
+    fn failures_and_closes_leave_a_notice() {
+        let (mut s, id) = state();
+        s.thread_mut(&id).unwrap().connecting = true;
+        s.apply(Event::OpenFailed { thread: id.clone(), error: "401".into() });
+        assert_eq!(s.thread(&id).unwrap().items, vec![Item::Notice("401".into())]);
+        s.apply(Event::Closed { thread: id.clone() });
+        assert_eq!(s.thread(&id).unwrap().items.len(), 1, "a thread that was never live reports nothing");
+        s.apply(Event::Opened { thread: id.clone() });
+        s.apply(Event::Closed { thread: id.clone() });
+        assert_eq!(s.thread(&id).unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn deleting_things_cleans_up() {
+        let (mut s, id) = state();
+        let other = s.new_thread("c", None);
+        s.delete_thread(&other);
+        assert_eq!(s.selected.as_deref(), Some(id.as_str()));
+        s.delete_connection("c");
+        assert!(s.threads.is_empty() && s.selected.is_none());
+    }
+
+    #[test]
+    fn long_titles_are_cut() {
+        assert_eq!(title_from("   "), "New thread");
+        assert!(title_from(&"x".repeat(100)).ends_with('…'));
+    }
+}
