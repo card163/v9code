@@ -3,7 +3,11 @@
 //!   `mcp?`             replies with the MCP servers it was given at session/new
 //!   `tool`             reports a tool call that completes
 //!   `permission`       asks permission and says what the client answered
+//!   `state?`           replies with the current mode and model
 //!   anything else      "mock: <prompt>"
+//!
+//! It offers a permission mode and a model; `--config-options` offers them as session config
+//! options instead of the older `modes` / `models` fields, `--no-choices` offers neither.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -18,6 +22,25 @@ fn update(session: &str, u: Value) {
     send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":u}}));
 }
 
+/// The mode and model the mock offers, in whichever shape it was started with.
+fn choices(config_options: bool, mode: &str, model: &str) -> Value {
+    let modes = [("ask", "Ask before edits"), ("code", "Edit automatically"), ("plan", "Plan only")];
+    let models = [("mock-small", "Mock Small"), ("mock-large", "Mock Large")];
+    if config_options {
+        json!({"configOptions": [
+            {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode,
+             "options": modes.iter().map(|(v, n)| json!({"value": v, "name": n})).collect::<Vec<_>>()},
+            {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+             "options": [{"group": "mock", "name": "Mock", "options": models.iter().map(|(v, n)| json!({"value": v, "name": n})).collect::<Vec<_>>()}]}
+        ]})
+    } else {
+        json!({
+            "modes": {"currentModeId": mode, "availableModes": modes.iter().map(|(v, n)| json!({"id": v, "name": n})).collect::<Vec<_>>()},
+            "models": {"currentModelId": model, "availableModels": models.iter().map(|(v, n)| json!({"modelId": v, "name": n})).collect::<Vec<_>>()}
+        })
+    }
+}
+
 fn chunk(session: &str, text: &str) {
     update(session, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}));
 }
@@ -29,6 +52,10 @@ fn main() {
     // `--load-only`: advertise session/load but not session/resume
     let load_only = std::env::args().any(|a| a == "--load-only");
     let mut next_perm = 1000;
+    let config_options = std::env::args().any(|a| a == "--config-options");
+    let no_choices = std::env::args().any(|a| a == "--no-choices");
+    let mut mode = "ask".to_string();
+    let mut model = "mock-small".to_string();
     while let Some(Ok(line)) = lines.next() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         let (Some(id), Some(method)) = (msg.get("id").cloned(), msg["method"].as_str()) else { continue };
@@ -42,7 +69,9 @@ fn main() {
             "session/new" => {
                 servers = params["mcpServers"].clone();
                 let cwd = params["cwd"].as_str().unwrap_or("");
-                send(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("mock:{cwd}")}}));
+                let mut result = if no_choices { json!({}) } else { choices(config_options, &mode, &model) };
+                result["sessionId"] = json!(format!("mock:{cwd}"));
+                send(json!({"jsonrpc":"2.0","id":id,"result":result}));
             }
             "session/load" | "session/resume" => {
                 let session = params["sessionId"].as_str().unwrap_or("").to_string();
@@ -56,7 +85,25 @@ fn main() {
                     update(&session, json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"old question"}}));
                     chunk(&session, "old answer");
                 }
-                send(json!({"jsonrpc":"2.0","id":id,"result":if method == "session/load" { Value::Null } else { json!({}) }}));
+                let result = if no_choices { json!({}) } else { choices(config_options, &mode, &model) };
+                send(json!({"jsonrpc":"2.0","id":id,"result":if method == "session/load" { Value::Null } else { result }}));
+            }
+            "session/set_mode" if !no_choices => {
+                mode = params["modeId"].as_str().unwrap_or("").to_string();
+                send(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            }
+            "session/set_model" if !no_choices => {
+                model = params["modelId"].as_str().unwrap_or("").to_string();
+                send(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            }
+            "session/set_config_option" if !no_choices => {
+                let value = params["value"].as_str().unwrap_or("").to_string();
+                match params["configId"].as_str() {
+                    Some("mode") => mode = value,
+                    Some("model") => model = value,
+                    _ => {}
+                }
+                send(json!({"jsonrpc":"2.0","id":id,"result":choices(true, &mode, &model)}));
             }
             "session/prompt" => {
                 let session = params["sessionId"].as_str().unwrap_or("").to_string();
@@ -66,6 +113,8 @@ fn main() {
                     let mid = (0..=mid).rev().find(|i| rest.is_char_boundary(*i)).unwrap_or(0);
                     chunk(&session, &rest[..mid]);
                     chunk(&session, &rest[mid..]);
+                } else if text == "state?" {
+                    chunk(&session, &format!("mode={mode} model={model}"));
                 } else if text == "mcp?" {
                     chunk(&session, &servers.to_string());
                 } else if text == "tools" {

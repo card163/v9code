@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Margin, Modifiers, RichText};
 
 use crate::i18n::{self, tr, trf};
+use v9_core::acp::ChoiceKind;
 use crate::icons::{self, Icon};
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
@@ -224,6 +225,8 @@ enum Action {
     Select(String),
     Send(String),
     Stop(String),
+    /// Changes the permission mode or the model of a thread's session.
+    SetChoice { thread: String, kind: v9_core::acp::ChoiceKind, via: v9_core::acp::Via, value: String },
     Answer { thread: String, req: String, option: Option<String>, label: String },
     DeleteThread(String),
     ToggleChanges,
@@ -404,6 +407,7 @@ impl App {
                 self.state.delete_thread(&id);
             }
             Action::Stop(thread) => self.backend.send(Cmd::Cancel { thread }),
+            Action::SetChoice { thread, kind, via, value } => self.backend.send(Cmd::SetChoice { thread, kind, via, value }),
             Action::Answer { thread, req, option, label } => {
                 if let Some(t) = self.state.thread_mut(&thread) {
                     for i in &mut t.items {
@@ -1291,6 +1295,14 @@ impl App {
                 if let Some(a) = agent {
                     ui.label(RichText::new(a).small().color(p.weak));
                 }
+                if let Some(t) = self.state.thread(id) {
+                    // right to left: the mode sits next to the agent, the model left of it
+                    for (kind, label) in [(ChoiceKind::Mode, tr("Mode")), (ChoiceKind::Model, tr("Model"))] {
+                        if let Some(c) = t.choices.get(kind) {
+                            choice_menu(ui, id, kind, label, c, actions, p);
+                        }
+                    }
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let Some(t) = self.state.thread(id) else { return };
                     let status = if t.connecting { tr("connecting…") } else if t.busy { tr("working…") } else if t.live { tr("connected") } else if t.session.is_some() { tr("not connected. Resumes on your next message") } else { tr("not connected") };
@@ -1593,6 +1605,33 @@ fn probe_text(r: &str) -> String {
     } else {
         tr(r).to_string()
     }
+}
+
+/// A quiet "Sonnet 5.5 ⌄" button that opens the options the agent offers for `kind`.
+fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, actions: &mut Vec<Action>, p: &theme::Palette) {
+    let current = c.current_name();
+    let current = if current.chars().count() > 28 { format!("{}…", current.chars().take(27).collect::<String>()) } else { current.to_string() };
+    let resp = ui
+        .add(egui::Button::new(RichText::new(format!("{current}  ⌄")).small().color(p.weak)).frame(false))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label);
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(220.0);
+        for o in &c.options {
+            let selected = o.value == c.current;
+            let text = if selected { format!("✓  {}", o.name) } else { format!("    {}", o.name) };
+            let mut r = ui.add(egui::Button::new(text).frame(false));
+            if !o.description.is_empty() {
+                r = r.on_hover_text(&o.description);
+            }
+            if r.clicked() {
+                if !selected {
+                    actions.push(Action::SetChoice { thread: thread.to_string(), kind, via: c.via.clone(), value: o.value.clone() });
+                }
+                ui.close();
+            }
+        }
+    });
 }
 
 /// 47 -> "47s", 167 -> "2m 47s", 3700 -> "1h 1m".

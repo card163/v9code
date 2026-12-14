@@ -181,6 +181,8 @@ fn zh(text: &str) -> Option<&'static str> {
         "{} queued" => "{} 条排队中",
         "Enter to queue the next message" => "按 Enter 排队下一条消息",
         "Actions" => "操作",
+        "Mode" => "权限模式",
+        "Model" => "模型",
         "Open a panel" => "打开面板",
         "Side panel: changes and terminal" => "侧边面板：更改和终端",
         "no project selected (the chevron next to New thread picks one)" => "未选择项目（新建线程旁的箭头可以选择）",

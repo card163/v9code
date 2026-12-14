@@ -45,6 +45,10 @@ pub enum Update {
     ToolCallUpdate { id: String, title: Option<String>, status: Option<String>, text: Option<String> },
     Plan(Vec<PlanEntry>),
     Commands(Vec<(String, String)>),
+    /// The agent switched mode by itself (or confirmed a switch).
+    CurrentMode(String),
+    /// The full set of session options, after any of them changed.
+    ConfigOptions(Choices),
     Other(String),
 }
 
@@ -87,6 +91,8 @@ pub fn parse_update(params: &Value) -> Option<(String, Update)> {
                 .map(|a| a.iter().map(|c| (str_field(c, "name"), str_field(c, "description"))).collect())
                 .unwrap_or_default(),
         ),
+        "current_mode_update" => Update::CurrentMode(str_field(u, "currentModeId")),
+        "config_option_update" => Update::ConfigOptions(parse_choices(&serde_json::json!({"configOptions": u.get("configOptions").cloned().unwrap_or(Value::Null)}))),
         other => Update::Other(other.to_string()),
     };
     Some((session, update))
@@ -209,5 +215,189 @@ mod tests {
         assert_eq!(pick_option(&req.options, &["reject_always", "reject_once"]).unwrap().id, "r");
         assert_eq!(permission_selected("a")["outcome"]["optionId"], "a");
         assert_eq!(permission_cancelled()["outcome"]["outcome"], "cancelled");
+    }
+}
+
+
+// ---------------------------------------------------------------- mode and model choices
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceKind {
+    Mode,
+    Model,
+}
+
+/// How a choice is changed: through a session config option, or through the older
+/// `session/set_mode` / `session/set_model` methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Via {
+    Config(String),
+    Method,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceOption {
+    pub value: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub via: Via,
+    pub current: String,
+    pub options: Vec<ChoiceOption>,
+}
+
+impl Choice {
+    pub fn current_name(&self) -> &str {
+        self.options.iter().find(|o| o.value == self.current).map(|o| o.name.as_str()).unwrap_or(&self.current)
+    }
+}
+
+/// What the agent lets the user pick for a session: a permission mode and a model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Choices {
+    pub mode: Option<Choice>,
+    pub model: Option<Choice>,
+}
+
+impl Choices {
+    pub fn get(&self, kind: ChoiceKind) -> Option<&Choice> {
+        match kind {
+            ChoiceKind::Mode => self.mode.as_ref(),
+            ChoiceKind::Model => self.model.as_ref(),
+        }
+    }
+
+    pub fn set_current(&mut self, kind: ChoiceKind, value: &str) {
+        let slot = match kind {
+            ChoiceKind::Mode => &mut self.mode,
+            ChoiceKind::Model => &mut self.model,
+        };
+        if let Some(c) = slot {
+            c.current = value.to_string();
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none() && self.model.is_none()
+    }
+}
+
+/// Reads the mode and model an agent offers from a `session/new`, `session/load` or
+/// `session/resume` result (or a `{"configOptions": [...]}` wrapper). Session config options
+/// win; the older `modes` / `models` fields fill what they leave out.
+pub fn parse_choices(result: &Value) -> Choices {
+    let mut out = Choices::default();
+    for opt in result.get("configOptions").and_then(Value::as_array).into_iter().flatten() {
+        let id = str_field(opt, "id");
+        let category = str_field(opt, "category");
+        let kind = match (category.as_str(), id.as_str()) {
+            ("mode", _) | (_, "mode") => ChoiceKind::Mode,
+            ("model", _) | (_, "model") => ChoiceKind::Model,
+            _ => continue,
+        };
+        let mut options = Vec::new();
+        for o in opt.get("options").and_then(Value::as_array).into_iter().flatten() {
+            // an option is {value, name}; a group is {group, name, options: [..]}
+            let items: Vec<&Value> = match o.get("options").and_then(Value::as_array) {
+                Some(group) => group.iter().collect(),
+                None => vec![o],
+            };
+            for i in items {
+                let value = str_field(i, "value");
+                if !value.is_empty() {
+                    options.push(ChoiceOption { name: opt_str(i, "name").unwrap_or_else(|| value.clone()), description: str_field(i, "description"), value });
+                }
+            }
+        }
+        if options.is_empty() {
+            continue;
+        }
+        let choice = Choice { via: Via::Config(id), current: str_field(opt, "currentValue"), options };
+        match kind {
+            ChoiceKind::Mode => out.mode.get_or_insert(choice),
+            ChoiceKind::Model => out.model.get_or_insert(choice),
+        };
+    }
+    if out.mode.is_none() {
+        out.mode = legacy(result.get("modes"), "currentModeId", "availableModes", "id");
+    }
+    if out.model.is_none() {
+        out.model = legacy(result.get("models"), "currentModelId", "availableModels", "modelId");
+    }
+    out
+}
+
+fn legacy(v: Option<&Value>, current: &str, list: &str, id_key: &str) -> Option<Choice> {
+    let v = v?;
+    let options: Vec<ChoiceOption> = v
+        .get(list)?
+        .as_array()?
+        .iter()
+        .map(|o| ChoiceOption { value: str_field(o, id_key), name: opt_str(o, "name").unwrap_or_else(|| str_field(o, id_key)), description: str_field(o, "description") })
+        .filter(|o| !o.value.is_empty())
+        .collect();
+    (!options.is_empty()).then(|| Choice { via: Via::Method, current: str_field(v, current), options })
+}
+
+/// The request that changes `choice` to `value`.
+pub fn set_choice_request(session: &str, kind: ChoiceKind, via: &Via, value: &str) -> (&'static str, Value) {
+    match (via, kind) {
+        (Via::Config(id), _) => ("session/set_config_option", serde_json::json!({"sessionId": session, "configId": id, "value": value})),
+        (Via::Method, ChoiceKind::Mode) => ("session/set_mode", serde_json::json!({"sessionId": session, "modeId": value})),
+        (Via::Method, ChoiceKind::Model) => ("session/set_model", serde_json::json!({"sessionId": session, "modelId": value})),
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn config_options_win_and_groups_flatten() {
+        let c = parse_choices(&json!({
+            "configOptions": [
+                {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "ask",
+                 "options": [{"value": "ask", "name": "Ask"}, {"value": "code", "name": "Code", "description": "edits"}]},
+                {"id": "m", "name": "Model", "category": "model", "type": "select", "currentValue": "b",
+                 "options": [{"group": "g", "name": "G", "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]}]},
+                {"id": "thought", "category": "thought_level", "currentValue": "x", "options": [{"value": "x", "name": "X"}]}
+            ],
+            "modes": {"currentModeId": "ignored", "availableModes": [{"id": "ignored", "name": "I"}]}
+        }));
+        let mode = c.mode.unwrap();
+        assert_eq!((mode.via.clone(), mode.current.as_str(), mode.options.len()), (Via::Config("mode".into()), "ask", 2));
+        assert_eq!(mode.options[1].description, "edits");
+        let model = c.model.unwrap();
+        assert_eq!((model.via.clone(), model.current_name().to_string(), model.options.len()), (Via::Config("m".into()), "B".to_string(), 2));
+    }
+
+    #[test]
+    fn legacy_modes_and_models() {
+        let c = parse_choices(&json!({
+            "modes": {"currentModeId": "plan", "availableModes": [{"id": "plan", "name": "Plan"}, {"id": "default", "name": "Default"}]},
+            "models": {"currentModelId": "s", "availableModels": [{"modelId": "s", "name": "Sonnet"}]}
+        }));
+        assert_eq!(c.mode.as_ref().unwrap().via, Via::Method);
+        assert_eq!(c.mode.as_ref().unwrap().current_name(), "Plan");
+        assert_eq!(c.model.as_ref().unwrap().options[0].value, "s");
+        assert!(parse_choices(&json!({})).is_empty());
+        assert!(parse_choices(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn requests() {
+        assert_eq!(set_choice_request("s", ChoiceKind::Mode, &Via::Method, "plan"), ("session/set_mode", json!({"sessionId": "s", "modeId": "plan"})));
+        assert_eq!(set_choice_request("s", ChoiceKind::Model, &Via::Method, "m"), ("session/set_model", json!({"sessionId": "s", "modelId": "m"})));
+        assert_eq!(set_choice_request("s", ChoiceKind::Model, &Via::Config("model".into()), "m"), ("session/set_config_option", json!({"sessionId": "s", "configId": "model", "value": "m"})));
+    }
+
+    #[test]
+    fn mode_updates_parse() {
+        let u = parse_update(&json!({"sessionId": "s", "update": {"sessionUpdate": "current_mode_update", "currentModeId": "code"}})).unwrap();
+        assert_eq!(u.1, Update::CurrentMode("code".into()));
     }
 }

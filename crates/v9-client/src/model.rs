@@ -1,7 +1,7 @@
 //! What the client remembers and how agent events change it.
 
 use serde::{Deserialize, Serialize};
-use v9_core::acp::Update;
+use v9_core::acp::{ChoiceKind, Choices, Update};
 use v9_core::link::ProxyLink;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -90,6 +90,9 @@ pub struct Thread {
     pub terminal: Option<Terminal>,
     #[serde(skip)]
     pub terminal_error: Option<String>,
+    /// Not persisted: the modes and models the agent offers for this session.
+    #[serde(skip)]
+    pub choices: Choices,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -171,6 +174,11 @@ pub enum Event {
     Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
     Done { thread: String, result: Result<String, String> },
     Closed { thread: String },
+    /// What the agent offers to pick (permission mode, model), as it opened the session.
+    Choices { thread: String, choices: Choices },
+    /// A choice took effect.
+    ChoiceSet { thread: String, kind: ChoiceKind, value: String },
+    ChoiceFailed { thread: String, error: String },
     Checkpoints { thread: String, list: Vec<CheckpointRow> },
     CheckpointCreated { thread: String, checkpoint: CheckpointRow },
     Diff { thread: String, result: Result<DiffState, String> },
@@ -297,7 +305,26 @@ impl State {
             }
             Event::Update { thread, update } => {
                 if let Some(t) = self.thread_mut(&thread) {
-                    apply_update(&mut t.items, update);
+                    match update {
+                        Update::CurrentMode(id) => t.choices.set_current(ChoiceKind::Mode, &id),
+                        Update::ConfigOptions(c) => t.choices = c,
+                        other => apply_update(&mut t.items, other),
+                    }
+                }
+            }
+            Event::Choices { thread, choices } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.choices = choices;
+                }
+            }
+            Event::ChoiceSet { thread, kind, value } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.choices.set_current(kind, &value);
+                }
+            }
+            Event::ChoiceFailed { thread, error } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.items.push(Item::Notice(error));
                 }
             }
             Event::Checkpoints { thread, list } => {
@@ -371,7 +398,7 @@ fn apply_update(items: &mut Vec<Item>, update: Update) {
             Some(Item::Thought(s)) => s.push_str(&t),
             _ => items.push(Item::Thought(t)),
         },
-        Update::UserText(_) | Update::Commands(_) | Update::Other(_) => {}
+        Update::UserText(_) | Update::Commands(_) | Update::CurrentMode(_) | Update::ConfigOptions(_) | Update::Other(_) => {}
         Update::ToolCall(c) => items.push(Item::Tool(ToolItem {
             id: c.id,
             title: c.title,
@@ -431,6 +458,21 @@ mod tests {
         assert_eq!(t.items, vec![Item::User("hello there".into()), Item::Agent("ab".into())]);
         s.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
         assert!(!s.thread(&id).unwrap().busy);
+    }
+
+    #[test]
+    fn choices_follow_the_agent() {
+        use v9_core::acp::{parse_choices, Update};
+        let (mut s, id) = state();
+        let offered = parse_choices(&serde_json::json!({"modes": {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "Ask"}, {"id": "code", "name": "Code"}]}}));
+        s.apply(Event::Choices { thread: id.clone(), choices: offered });
+        s.apply(Event::ChoiceSet { thread: id.clone(), kind: ChoiceKind::Mode, value: "code".into() });
+        assert_eq!(s.thread(&id).unwrap().choices.mode.as_ref().unwrap().current, "code");
+        s.apply(Event::Update { thread: id.clone(), update: Update::CurrentMode("ask".into()) });
+        assert_eq!(s.thread(&id).unwrap().choices.mode.as_ref().unwrap().current, "ask");
+        assert!(s.thread(&id).unwrap().items.is_empty(), "a mode switch is not a message");
+        s.apply(Event::ChoiceFailed { thread: id.clone(), error: "nope".into() });
+        assert_eq!(s.thread(&id).unwrap().items, vec![Item::Notice("nope".into())]);
     }
 
     #[test]

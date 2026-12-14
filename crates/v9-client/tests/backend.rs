@@ -270,3 +270,50 @@ fn an_unknown_session_falls_back_to_a_new_one_with_a_notice() {
     assert_eq!(log.last().unwrap(), "agent:again");
     assert!(state.thread(&thread).unwrap().session.as_deref().unwrap().starts_with("mock:"), "the new session id replaces the old");
 }
+
+/// Opens a thread on a mock agent started with `args`, switches the mode and the model, and
+/// asks the agent what it now believes.
+fn switch_choices(args: &'static str, expect_config: bool) {
+    use v9_core::acp::{ChoiceKind, Via};
+    let addr = serve_with(args);
+    let (backend, mut state, thread, link) = setup(addr, TOKEN);
+    state.thread_mut(&thread).unwrap().connecting = true;
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, resume: None });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().choices.mode.is_some());
+    let choices = state.thread(&thread).unwrap().choices.clone();
+    let (mode, model) = (choices.mode.unwrap(), choices.model.unwrap());
+    assert_eq!((mode.current.as_str(), model.current.as_str()), ("ask", "mock-small"));
+    assert_eq!(matches!(mode.via, Via::Config(_)), expect_config);
+    assert_eq!(model.options.len(), 2);
+
+    backend.send(Cmd::SetChoice { thread: thread.clone(), kind: ChoiceKind::Mode, via: mode.via, value: "plan".into() });
+    backend.send(Cmd::SetChoice { thread: thread.clone(), kind: ChoiceKind::Model, via: model.via, value: "mock-large".into() });
+    pump(&backend, &mut state, |s| {
+        let c = &s.thread(&thread).unwrap().choices;
+        c.mode.as_ref().is_some_and(|m| m.current == "plan") && c.model.as_ref().is_some_and(|m| m.current == "mock-large")
+    });
+    state.push_user(&thread, "state?");
+    backend.send(Cmd::Prompt { thread: thread.clone(), text: "state?".into() });
+    pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
+    assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Agent("mode=plan model=mock-large".into())));
+}
+
+#[test]
+fn mode_and_model_can_be_switched_with_the_older_methods() {
+    switch_choices("", false);
+}
+
+#[test]
+fn mode_and_model_can_be_switched_with_config_options() {
+    switch_choices("--config-options", true);
+}
+
+#[test]
+fn an_agent_that_offers_no_choices_shows_none() {
+    let addr = serve_with("--no-choices");
+    let (backend, mut state, thread, link) = setup(addr, TOKEN);
+    state.thread_mut(&thread).unwrap().connecting = true;
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:x".into()), resume: None });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live && !s.thread(&thread).unwrap().busy && s.thread(&thread).unwrap().items.len() > 0);
+    assert!(state.thread(&thread).unwrap().choices.is_empty());
+}

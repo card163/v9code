@@ -96,6 +96,14 @@ For development, `V9_SNAPSHOT=out.ppm V9_DEMO_PROMPT='first|second|…'` (prompt
 (opens both panels, types into the shell) and writes a screenshot of the window, then exits. It saves state
 like a normal run, so point `V9_STATE` at a scratch file.
 
+## Mode and model
+
+Under the message box, the client shows the permission mode and the model the agent offers for the
+session and lets you change them. It reads session config options (`configOptions`, categories `mode`
+and `model`) and falls back to the older `modes` / `models` fields; changes go out as
+`session/set_config_option`, `session/set_mode` or `session/set_model`. Agents that offer neither
+show no selector.
+
 Not built yet: mobile clients.
 
 ## Development

@@ -39,6 +39,8 @@ pub enum Cmd {
     TermClose { thread: String, id: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
+    /// Changes the permission mode or the model of the session.
+    SetChoice { thread: String, kind: acp::ChoiceKind, via: acp::Via, value: String },
 }
 
 #[derive(Debug)]
@@ -110,6 +112,7 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             | Cmd::TermOpen { ref thread, .. }
             | Cmd::TermInput { ref thread, .. }
             | Cmd::TermResize { ref thread, .. }
+            | Cmd::SetChoice { ref thread, .. }
             | Cmd::TermClose { ref thread, .. } => {
                 let thread = thread.clone();
                 forward(&threads, &thread, ThreadCmd::Ext(cmd), &emit)
@@ -166,7 +169,9 @@ fn restore_method(init: &Value) -> Option<Restore> {
 }
 
 /// Returns the session id and whether an earlier session came back (`None`: none was tried).
-async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>) -> Result<(AcpClient, tmpsc::UnboundedReceiver<Incoming>, String, Option<bool>), String> {
+type Opened = (AcpClient, tmpsc::UnboundedReceiver<Incoming>, String, Option<bool>, acp::Choices);
+
+async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>) -> Result<Opened, String> {
     let (client, mut incoming) = AcpClient::new(connect_ws(link).await?);
     let rpc = |e: RpcError| e.to_string();
     let init = client.request("initialize", acp::initialize_params("v9-client", env!("CARGO_PKG_VERSION"))).await.map_err(rpc)?;
@@ -175,10 +180,10 @@ async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>) -> Resu
         let method = if how == Restore::Resume { "session/resume" } else { "session/load" };
         let params = acp::new_session_params(cwd, vec![]);
         let params = json!({"sessionId": old, "cwd": params["cwd"], "mcpServers": params["mcpServers"]});
-        if client.request(method, params).await.is_ok() {
+        if let Ok(result) = client.request(method, params).await {
             // a load streams the old conversation before it answers; this thread already shows it
             while let Ok(Incoming::Notification { .. }) = incoming.try_recv() {}
-            return Ok((client, incoming, old.to_string(), Some(true)));
+            return Ok((client, incoming, old.to_string(), Some(true), acp::parse_choices(&result)));
         }
         tried = Some(false);
     } else if resume.is_some() {
@@ -186,15 +191,18 @@ async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>) -> Resu
     }
     let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.map_err(rpc)?;
     let id = s["sessionId"].as_str().ok_or("the agent returned no session id")?.to_string();
-    Ok((client, incoming, id, tried))
+    Ok((client, incoming, id, tried, acp::parse_choices(&s)))
 }
 
 async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<String>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
-    let (client, mut incoming, session, restored) = match open_session(&link, &cwd, resume.as_deref()).await {
+    let (client, mut incoming, session, restored, choices) = match open_session(&link, &cwd, resume.as_deref()).await {
         Ok(v) => v,
         Err(error) => return emit.event(Event::OpenFailed { thread, error }),
     };
     emit.event(Event::Opened { thread: thread.clone(), session: session.clone(), restored });
+    if !choices.is_empty() {
+        emit.event(Event::Choices { thread: thread.clone(), choices });
+    }
     let mut asking: HashMap<String, Value> = HashMap::new();
     // A turn's result goes through this loop, not straight to the UI, so that every update
     // the agent sent before it is delivered first.
@@ -313,6 +321,21 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, e
             Ok(r) => emit.event(Event::TermOpened { thread, id: r["terminalId"].as_str().unwrap_or("").into(), rows, cols }),
             Err(error) => emit.event(Event::TermFailed { thread, error }),
         },
+        Cmd::SetChoice { kind, via, value, .. } => {
+            let (method, params) = acp::set_choice_request(&session, kind, &via, &value);
+            match client.request(method, params).await {
+                Ok(result) => {
+                    // a config option answers with the whole new state; the older methods answer nothing
+                    let choices = acp::parse_choices(&result);
+                    if choices.is_empty() {
+                        emit.event(Event::ChoiceSet { thread, kind, value });
+                    } else {
+                        emit.event(Event::Choices { thread, choices });
+                    }
+                }
+                Err(e) => emit.event(Event::ChoiceFailed { thread, error: format!("Could not change that setting: {}", e.message) }),
+            }
+        }
         Cmd::TermInput { id, data, .. } => client.notify("_v9/terminal/input", json!({"terminalId": id, "data": B64.encode(data)})),
         Cmd::TermResize { id, cols, rows, .. } => client.notify("_v9/terminal/resize", json!({"terminalId": id, "cols": cols, "rows": rows})),
         Cmd::TermClose { id, .. } => {
