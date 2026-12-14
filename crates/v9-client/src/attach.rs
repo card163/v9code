@@ -17,6 +17,29 @@ pub struct Encoded {
     pub size: [usize; 2],
 }
 
+/// The largest file taken from a drop.
+const MAX_FILE: u64 = 30 << 20;
+
+/// Reads an image file (PNG, JPEG, GIF, WebP, BMP; an animation gives its first frame) into pixels.
+pub fn decode_bytes(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let img = image::load_from_memory(bytes).map_err(|_| "not a picture this app can read".to_string())?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+pub fn decode_file(path: &std::path::Path) -> Result<egui::ColorImage, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{name}: not a file"));
+    }
+    if meta.len() > MAX_FILE {
+        return Err(format!("{name}: larger than {} MB", MAX_FILE >> 20));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    decode_bytes(&bytes).map_err(|e| format!("{name}: {e}"))
+}
+
 /// Encodes a clipboard image (egui's premultiplied pixels) as a base64 PNG.
 pub fn encode(img: &egui::ColorImage) -> Result<Encoded, String> {
     let [w, h] = img.size;
@@ -53,6 +76,22 @@ mod tests {
         assert_eq!(e.size, [4, 2]);
         let bytes = STANDARD.decode(&e.image.data).unwrap();
         assert_eq!(&bytes[1..4], b"PNG");
+
+        // a file round-trips: what encode wrote can be dropped back in
+        let back = decode_bytes(&bytes).unwrap();
+        assert_eq!(back.size, [4, 2]);
+        assert!(decode_bytes(b"plain text").is_err());
+
+        // dropped files: a real picture, a text file, a missing file and a folder
+        let dir = std::env::temp_dir().join(format!("v9-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pic.png"), &bytes).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+        assert_eq!(decode_file(&dir.join("pic.png")).unwrap().size, [4, 2]);
+        assert!(decode_file(&dir.join("notes.txt")).unwrap_err().starts_with("notes.txt:"));
+        assert!(decode_file(&dir.join("missing.png")).is_err());
+        assert!(decode_file(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
 
         let big = egui::ColorImage::filled([4000, 1000], egui::Color32::WHITE);
         assert_eq!(encode(&big).unwrap().size, [2000, 500]);

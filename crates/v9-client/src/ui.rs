@@ -1492,7 +1492,24 @@ impl App {
                 }
             }
         }
-        let hint = if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
+        // picture files dropped on the window
+        let dropped: Vec<egui::DroppedFileHandle> = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        if !dropped.is_empty() {
+            self.paste_error = None;
+        }
+        for f in dropped {
+            let decoded = attach::decode_file(f.path());
+            match decoded.and_then(|img| attach::encode(&img).map(|e| (img, e))) {
+                Ok((img, e)) => {
+                    let thumb = ui.ctx().load_texture("dropped-image", img, egui::TextureOptions::LINEAR);
+                    self.draft.images.push(Pasted { image: e.image, thumb, size: e.size });
+                }
+                Err(err) => self.paste_error = Some(err),
+            }
+        }
+        let dragging = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let stroke = if dragging { egui::Stroke::new(2.0, p.accent) } else { stroke };
+        let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
         egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 10 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !self.draft.images.is_empty() {
