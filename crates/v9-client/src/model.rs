@@ -102,6 +102,9 @@ pub struct Thread {
     /// Not persisted: what the proxy attached to the session (name, description).
     #[serde(skip)]
     pub plugins: Vec<(String, String)>,
+    /// Not persisted: context window used and its size, as the agent last reported.
+    #[serde(skip)]
+    pub usage: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -355,6 +358,7 @@ impl State {
                         Update::CurrentMode(id) => t.choices.set_current(ChoiceKind::Mode, &id),
                         Update::ConfigOptions(c) => t.choices = c,
                         Update::Commands(c) => t.commands = c,
+                        Update::Usage { used, size } => t.usage = (size > 0).then_some((used, size)),
                         other => apply_update(&mut t.items, other),
                     }
                 }
@@ -450,7 +454,7 @@ fn apply_update(items: &mut Vec<Item>, update: Update) {
             Some(Item::Thought(s)) => s.push_str(&t),
             _ => items.push(Item::Thought(t)),
         },
-        Update::UserText(_) | Update::Commands(_) | Update::CurrentMode(_) | Update::ConfigOptions(_) | Update::Other(_) => {}
+        Update::UserText(_) | Update::Usage { .. } | Update::Commands(_) | Update::CurrentMode(_) | Update::ConfigOptions(_) | Update::Other(_) => {}
         Update::ToolCall(c) => items.push(Item::Tool(ToolItem {
             id: c.id,
             title: c.title,

@@ -335,6 +335,8 @@ enum Action {
     AskRestore { thread: String, id: String, label: String },
     ConfirmRestore,
     CancelRestore,
+    /// Marks (or unmarks) a model as drawing on paid usage credits.
+    SetCreditModel { value: String, name: String, on: bool },
 }
 
 /// Developer aid: `V9_SNAPSHOT=out.ppm` drives a scripted session (open the first thread, send
@@ -409,7 +411,6 @@ pub struct App {
     settings_search: String,
     probes: std::collections::HashMap<String, String>,
     add_connection: Connection,
-    add_credit_model: String,
     adding_project: bool,
     add_project: Project,
     dirty: bool,
@@ -464,7 +465,6 @@ impl App {
             draft: Draft::default(),
             probes: Default::default(),
             add_connection: Connection::default(),
-            add_credit_model: String::new(),
             adding_project: false,
             add_project: Project::default(),
             dirty: false,
@@ -565,6 +565,10 @@ impl App {
                 self.state.delete_thread(&id);
             }
             Action::Stop(thread) => self.backend.send(Cmd::Cancel { thread }),
+            Action::SetCreditModel { value, name, on } => {
+                self.state.set_credit_model(&value, &name, on);
+                self.dirty = true;
+            }
             Action::SetChoice { thread, kind, via, value } => self.backend.send(Cmd::SetChoice { thread, kind, via, value }),
             Action::Answer { thread, req, option, label } => {
                 if let Some(t) = self.state.thread_mut(&thread) {
@@ -692,7 +696,7 @@ impl App {
                 }
             }
         }
-        let shoot = if std::env::var_os("V9_DEMO_MENU").is_some() || std::env::var_os("V9_DEMO_PLUS").is_some() || std::env::var_os("V9_DEMO_PROJECT").is_some() { 90 } else { 50 };
+        let shoot = if std::env::var_os("V9_DEMO_MENU").is_some() || std::env::var_os("V9_DEMO_PLUS").is_some() || std::env::var_os("V9_DEMO_USAGE").is_some() || std::env::var_os("V9_DEMO_PROJECT").is_some() { 90 } else { 50 };
         if d.typed && d.frame == shoot && !d.asked {
             let out = d.out.clone();
             ctx.request_screenshot(move |img| {
@@ -1992,6 +1996,9 @@ impl App {
                     ui.painter().circle_filled(dot, 3.0, color);
                     resp.on_hover_text(if agent.is_empty() { status.to_string() } else { format!("{agent}: {status}") });
                 }
+                if let Some((used, size)) = self.state.thread(id).and_then(|t| t.usage) {
+                    usage_ring(ui, used, size, p);
+                }
                 if let Some(t) = self.state.thread(id) {
                     // right to left: the mode sits next to the agent mark, the model left of it
                     for (kind, label) in [(ChoiceKind::Mode, tr("Mode")), (ChoiceKind::Model, tr("Model"))] {
@@ -2167,7 +2174,6 @@ impl App {
                             ui.add_space(8.0);
                             match page.title {
                                 "Connections" => self.settings_connections(ui, &p, &mut probe),
-                                "Usage credits" => self.settings_credits(ui, &p),
                                 "Appearance" => {
                                     let mut theme = self.state.theme.clone();
                                     setting_row(ui, &p, tr("Theme"), tr("Light, dark, or follow the system."), |ui| {
@@ -2297,46 +2303,6 @@ impl App {
             self.dirty = true;
         }
     }
-
-    fn settings_credits(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let mut toggles: Vec<(String, String, bool)> = Vec::new();
-        let mut rows: Vec<(String, String)> = self.state.seen_models.clone();
-        for m in &self.state.credit_models {
-            // marks for models no agent has offered yet (typed by hand) stay listed
-            if !rows.iter().any(|(v, n)| m.eq_ignore_ascii_case(v) || m.eq_ignore_ascii_case(n)) {
-                rows.push((m.clone(), m.clone()));
-            }
-        }
-        if rows.is_empty() {
-            ui.add_space(8.0);
-            ui.label(RichText::new(tr("Models appear here once a connection has offered them.")).color(p.weak));
-        }
-        for (value, name) in &rows {
-            let marked = self.state.credit_models.iter().any(|m| m.eq_ignore_ascii_case(value) || m.eq_ignore_ascii_case(name));
-            let mut on = marked;
-            let desc = if name != value { value.clone() } else { String::new() };
-            setting_row(ui, p, name, &desc, |ui| {
-                toggle(ui, p, &mut on);
-            });
-            if on != marked {
-                toggles.push((value.clone(), name.clone(), on));
-            }
-        }
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            let w = ui.available_width() - 90.0;
-            let r = ui.add(egui::TextEdit::singleline(&mut self.add_credit_model).hint_text(tr("Model id or name")).desired_width(w).margin(Margin::symmetric(8, 6)));
-            let add = ui.add_enabled(!self.add_credit_model.trim().is_empty(), egui::Button::new(tr("Add"))).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.add_credit_model.trim().is_empty());
-            if add {
-                let m = std::mem::take(&mut self.add_credit_model).trim().to_string();
-                toggles.push((m.clone(), m, true));
-            }
-        });
-        for (value, name, on) in toggles {
-            self.state.set_credit_model(&value, &name, on);
-            self.dirty = true;
-        }
-    }
 }
 
 struct SettingsPage {
@@ -2346,9 +2312,8 @@ struct SettingsPage {
     group: u8,
 }
 
-const SETTINGS_PAGES: [SettingsPage; 4] = [
+const SETTINGS_PAGES: [SettingsPage; 3] = [
     SettingsPage { title: "Connections", hint: "", icon: Icon::Terminal, group: 1 },
-    SettingsPage { title: "Usage credits", hint: "Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu.", icon: Icon::Diff, group: 1 },
     SettingsPage { title: "Appearance", hint: "", icon: Icon::Sidebar, group: 2 },
     SettingsPage { title: "Language", hint: "", icon: Icon::Gear, group: 2 },
 ];
@@ -2390,22 +2355,6 @@ fn row_frame(ui: &mut egui::Ui, p: &theme::Palette, content: impl FnOnce(&mut eg
     ui.painter().hline(r.x_range(), y, egui::Stroke::new(1.0, p.line));
 }
 
-/// A switch: accent when on.
-fn toggle(ui: &mut egui::Ui, p: &theme::Palette, on: &mut bool) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), egui::Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let off = if ui.visuals().dark_mode { Color32::from_gray(70) } else { Color32::from_gray(205) };
-    let fill = off.lerp_to_gamma(p.accent, t);
-    ui.painter().rect_filled(rect, 12, fill);
-    let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// A row of exclusive choices in one rounded track; the chosen one is raised.
 fn segmented(ui: &mut egui::Ui, p: &theme::Palette, current: &mut String, options: &[(&str, &str)]) {
     egui::Frame::new().fill(p.card).corner_radius(10).inner_margin(Margin::same(3)).show(ui, |ui| {
@@ -2434,6 +2383,7 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << attempt.saturating_sub(1).min(5)).min(30))
 }
 
+static DEMO_USAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DEMO_PLUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn palette_of(ctx: &egui::Context) -> theme::Palette {
@@ -2554,12 +2504,17 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
     const KEYS: [Key; SHOWN] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
     let mut pick: Option<usize> = None;
     let mut pick_effort: Option<usize> = None;
+    let mut mark: Option<usize> = None;
     let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
     egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
         ui.set_width(310.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         for (n, o) in c.options.iter().take(SHOWN).enumerate() {
-            if choice_row(ui, &o.name, &o.description, state.needs_credits(o), o.value == c.current, Some(n + 1), p) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, KEYS[n])) {
+            let (clicked, toggled) = choice_row(ui, &o.name, &o.description, state.needs_credits(o), kind == ChoiceKind::Model && !o.credits, o.value == c.current, Some(n + 1), p);
+            if toggled {
+                mark = Some(n);
+            }
+            if clicked || ui.input_mut(|i| i.consume_key(Modifiers::NONE, KEYS[n])) {
                 pick = Some(n);
                 ui.close();
             }
@@ -2570,7 +2525,7 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
                 ui.set_width(200.0);
                 for (n, o) in e.options.iter().enumerate() {
-                    if choice_row(ui, &o.name, &o.description, state.needs_credits(o), o.value == e.current, None, p) {
+                    if choice_row(ui, &o.name, &o.description, state.needs_credits(o), false, o.value == e.current, None, p).0 {
                         pick_effort = Some(n);
                         ui.close();
                     }
@@ -2582,7 +2537,11 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             ui.menu_button(format!("  {}", tr("More models")), |ui| {
                 ui.set_width(230.0);
                 for (n, o) in c.options.iter().enumerate().skip(SHOWN) {
-                    if choice_row(ui, &o.name, &o.description, state.needs_credits(o), o.value == c.current, None, p) {
+                    let (clicked, toggled) = choice_row(ui, &o.name, &o.description, state.needs_credits(o), kind == ChoiceKind::Model && !o.credits, o.value == c.current, None, p);
+                    if toggled {
+                        mark = Some(n);
+                    }
+                    if clicked {
                         pick = Some(n);
                         ui.close();
                     }
@@ -2590,6 +2549,10 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             });
         }
     });
+    if let Some(n) = mark {
+        let o = &c.options[n];
+        actions.push(Action::SetCreditModel { value: o.value.clone(), name: o.name.clone(), on: !state.needs_credits(o) });
+    }
     if let (Some(n), Some(e)) = (pick_effort, effort) {
         let o = &e.options[n];
         if o.value != e.current {
@@ -2604,8 +2567,62 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
     }
 }
 
+/// 53_000 -> "53k", 1_200_000 -> "1.2M".
+fn tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{}k", (n as f64 / 1000.0).round() as u64),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0).replace(".0M", "M"),
+    }
+}
+
+/// A small ring showing how full the context window is; click it for the numbers.
+fn usage_ring(ui: &mut egui::Ui, used: u64, size: u64, p: &theme::Palette) {
+    let frac = (used as f32 / size.max(1) as f32).clamp(0.0, 1.0);
+    let color = if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.accent };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("Context window: {}% used", &[&format!("{}", (frac * 100.0).round() as u32)]));
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, p.bubble);
+    }
+    let (c, r) = (rect.center(), 8.0);
+    ui.painter().circle_stroke(c, r, egui::Stroke::new(2.5, p.line));
+    if frac > 0.0 {
+        let steps = ((frac * 48.0).ceil() as usize).max(2);
+        let pts: Vec<egui::Pos2> = (0..=steps)
+            .map(|k| {
+                let a = -std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::TAU * k as f32 / steps as f32;
+                c + egui::vec2(a.cos(), a.sin()) * r
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(2.5, color)));
+    }
+    if std::env::var_os("V9_DEMO_USAGE").is_some() && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_USAGE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
+    }
+    let frame = egui::Frame::popup(ui.style()).corner_radius(16).inner_margin(Margin::symmetric(18, 14));
+    egui::Popup::menu(&resp).align(egui::RectAlign::TOP_END).gap(8.0).frame(frame).show(|ui| {
+        ui.set_width(300.0);
+        ui.label(RichText::new(tr("Context window")).color(p.weak));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Used in this conversation")).size(15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{}%", (frac * 100.0).round() as u32)).size(15.0));
+                ui.label(RichText::new(format!("{} / {}", tokens(used), tokens(size))).color(p.weak));
+            });
+        });
+        ui.add_space(6.0);
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+        ui.painter().rect_filled(bar, 3.0, p.line);
+        ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())), 3.0, color);
+    });
+}
+
 /// One roomy menu row: the name on the left, a blue check (current) or its number key on the right.
-fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, credits: bool, current: bool, number: Option<usize>, p: &theme::Palette) -> bool {
+/// Returns (the row was picked, its credits mark was toggled). `markable` rows show a small button
+/// on hover to mark the model as drawing on paid usage credits (or take the mark off).
+fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, credits: bool, markable: bool, current: bool, number: Option<usize>, p: &theme::Palette) -> (bool, bool) {
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(400.0), 32.0), egui::Sense::click());
     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !description.is_empty() {
@@ -2632,12 +2649,31 @@ fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, credits: bool, c
         ui.painter().galley(egui::pos2(pill.left() + 22.0, pill.center().y - galley.size().y / 2.0), galley, p.weak);
     }
     let right = rect.right_center() - egui::vec2(12.0, 0.0);
+    let mut toggled = false;
+    if markable && (resp.hovered() || resp.contains_pointer()) {
+        let spot = egui::Rect::from_center_size(right - egui::vec2(34.0, 0.0), egui::vec2(24.0, 24.0));
+        let tip = if credits { tr("Remove the usage credits mark") } else { tr("Mark as requiring usage credits") };
+        let mark = ui.interact(spot, resp.id.with("credit-mark"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        let ink = if mark.hovered() { p.text } else { p.weak };
+        if mark.hovered() {
+            ui.painter().rect_filled(spot, 6.0, p.line);
+        }
+        let ic = spot.center();
+        ui.painter().circle_stroke(ic, 6.5, egui::Stroke::new(1.3, ink));
+        if credits {
+            ui.painter().line_segment([ic + egui::vec2(-3.0, 0.0), ic + egui::vec2(3.0, 0.0)], egui::Stroke::new(1.3, ink));
+        } else {
+            ui.painter().line_segment([ic + egui::vec2(0.0, -3.0), ic + egui::vec2(0.0, 3.0)], egui::Stroke::new(1.3, ink));
+            ui.painter().line_segment([ic + egui::vec2(-3.0, 0.0), ic + egui::vec2(3.0, 0.0)], egui::Stroke::new(1.3, ink));
+        }
+        toggled = mark.clicked();
+    }
     if current {
         icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(right - egui::vec2(4.0, 0.0), egui::vec2(16.0, 16.0)), p.accent);
     } else if let Some(n) = number {
         ui.painter().text(right, egui::Align2::RIGHT_CENTER, n.to_string(), font, p.weak);
     }
-    resp.clicked()
+    (resp.clicked() && !toggled, toggled)
 }
 
 /// A roomy menu row with an icon, for actions rather than choices.

@@ -446,3 +446,14 @@ fn a_thread_knows_whether_its_agent_takes_images() {
         assert_eq!(state.thread(&thread).unwrap().takes_images, Some(expect), "args {args:?}");
     }
 }
+
+#[test]
+fn the_context_usage_an_agent_reports_is_kept() {
+    let addr = serve_with("");
+    let (backend, mut state, thread, link) = setup(addr, TOKEN);
+    assert_eq!(state.thread(&thread).unwrap().usage, None);
+    state.thread_mut(&thread).unwrap().connecting = true;
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hi".into()), images: vec![], resume: None });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().usage.is_some());
+    assert_eq!(state.thread(&thread).unwrap().usage, Some((53000, 200000)));
+}

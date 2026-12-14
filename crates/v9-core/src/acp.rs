@@ -75,6 +75,8 @@ pub enum Update {
     CurrentMode(String),
     /// The full set of session options, after any of them changed.
     ConfigOptions(Choices),
+    /// How much of the context window the session uses (`usage_update`).
+    Usage { used: u64, size: u64 },
     Other(String),
 }
 
@@ -117,6 +119,7 @@ pub fn parse_update(params: &Value) -> Option<(String, Update)> {
                 .map(|a| a.iter().map(|c| (str_field(c, "name"), str_field(c, "description"))).collect())
                 .unwrap_or_default(),
         ),
+        "usage_update" => Update::Usage { used: u.get("used").and_then(Value::as_u64).unwrap_or(0), size: u.get("size").and_then(Value::as_u64).unwrap_or(0) },
         "current_mode_update" => Update::CurrentMode(str_field(u, "currentModeId")),
         "config_option_update" => Update::ConfigOptions(parse_choices(&serde_json::json!({"configOptions": u.get("configOptions").cloned().unwrap_or(Value::Null)}))),
         other => Update::Other(other.to_string()),
@@ -210,6 +213,12 @@ pub fn pick_option<'a>(options: &'a [PermOption], kinds: &[&str]) -> Option<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_context_usage() {
+        let u = json!({"sessionId":"s","update":{"sessionUpdate":"usage_update","used":53000,"size":200000}});
+        assert!(matches!(parse_update(&u), Some((_, Update::Usage { used: 53000, size: 200000 }))));
+    }
 
     #[test]
     fn reads_the_plugins_a_proxy_attached() {

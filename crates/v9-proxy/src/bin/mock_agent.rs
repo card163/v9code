@@ -167,6 +167,7 @@ fn main() {
                     let mid = (0..=mid).rev().find(|i| rest.is_char_boundary(*i)).unwrap_or(0);
                     chunk(&session, &rest[..mid]);
                     chunk(&session, &rest[mid..]);
+                    update(&session, json!({"sessionUpdate":"usage_update","used":53000,"size":200000}));
                 } else if let Some(path) = text.strip_prefix("fs:read:") {
                     let said = match ask_client(&mut lines, &mut next_client, "fs/read_text_file", json!({"sessionId": session, "path": path})) {
                         Ok(r) => format!("read: {}", r["content"].as_str().unwrap_or("")),
