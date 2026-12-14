@@ -1,6 +1,7 @@
 //! The egui front end. Drawing code only collects [`Action`]s; they are applied after the
 //! frame so state is never mutated while it is being iterated.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -294,6 +295,10 @@ pub struct App {
     scroll_down: bool,
     /// Set by the jump-to-latest button: scroll to the end on the next frame.
     jump_bottom: bool,
+    /// When each running thread started its turn, for the elapsed-time line.
+    busy_since: HashMap<String, Instant>,
+    /// Messages typed while a thread is busy; each is sent when the turn ends.
+    queue: HashMap<String, Vec<String>>,
     demo: Option<Demo>,
     /// The right-hand pane is shown (its tabs keep their state while it is hidden).
     pane_open: bool,
@@ -330,6 +335,8 @@ impl App {
             last_save: Instant::now(),
             scroll_down: false,
             jump_bottom: false,
+            busy_since: HashMap::new(),
+            queue: HashMap::new(),
             demo: Demo::from_env(),
             pane_open: false,
             changes_open: false,
@@ -612,6 +619,22 @@ impl App {
         }
     }
 
+    /// Sends the next queued message of every thread whose turn has ended.
+    fn send_queued(&mut self) {
+        let ids: Vec<String> = self.queue.iter().filter(|(_, q)| !q.is_empty()).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            let idle = self.state.thread(&id).is_some_and(|t| t.live && !t.busy && !t.connecting);
+            if !idle {
+                continue;
+            }
+            let Some(text) = self.queue.get_mut(&id).filter(|q| !q.is_empty()).map(|q| q.remove(0)) else { continue };
+            let saved = std::mem::replace(&mut self.draft.text, text);
+            self.send(&id);
+            self.draft.text = saved;
+        }
+        self.queue.retain(|_, q| !q.is_empty());
+    }
+
     fn send(&mut self, thread: &str) {
         let text = self.draft.text.trim().to_string();
         let Some(t) = self.state.thread(thread) else { return };
@@ -640,6 +663,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
+        self.send_queued();
         self.run_demo(ui.ctx());
         let mut actions = Vec::new();
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
@@ -1172,40 +1196,67 @@ impl App {
         // an empty id is the start page: sending makes a new thread
         let start = id.is_empty();
         let busy = !start && self.state.thread(id).is_some_and(|t| t.busy);
+        if busy {
+            self.busy_since.entry(id.to_string()).or_insert_with(Instant::now);
+        } else {
+            self.busy_since.remove(id);
+        }
+        if busy {
+            self.activity_line(ui, id, p);
+        }
         let box_id = ui.make_persistent_id(("composer", id));
         let focused = ui.ctx().memory(|m| m.has_focus(box_id));
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let stroke = egui::Stroke::new(1.0, if focused { p.accent.gamma_multiply(0.7) } else { p.line });
         let mut go = enter;
-        egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(18).inner_margin(Margin { left: 16, right: 10, top: 12, bottom: 8 }).show(ui, |ui| {
+        let hint = if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
+        egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 10 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(
-                egui::TextEdit::multiline(&mut self.draft.text)
-                    .id(box_id)
-                    .frame(egui::Frame::NONE)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(tr("Ask anything. Shift+Enter for a new line.")),
-            );
+            egui::ScrollArea::vertical().max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.draft.text)
+                        .id(box_id)
+                        .frame(egui::Frame::NONE)
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(hint),
+                );
+            });
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let conn_id = if start { self.connection_for_new() } else { self.state.thread(id).map(|t| t.connection.clone()) };
-                if let Some(c) = conn_id.as_deref().and_then(|c| self.state.connection(c)) {
-                    let agent = if c.agent.is_empty() { c.name.clone() } else { format!("{}, {}", c.name, c.agent) };
-                    ui.label(RichText::new(agent).small().color(p.weak));
+                if !start {
+                    let plus = icons::button(ui, Icon::Plus, tr("Actions"), false, p);
+                    let live = self.state.thread(id).is_some_and(|t| t.live);
+                    egui::Popup::menu(&plus).show(|ui| {
+                        ui.set_min_width(200.0);
+                        if ui.add_enabled(live, egui::Button::new(tr("Checkpoint")).frame(false)).clicked() {
+                            actions.push(Action::Checkpoint(id.to_string()));
+                            ui.close();
+                        }
+                        if ui.add(egui::Button::new(tr("Changes")).frame(false)).clicked() {
+                            actions.push(Action::OpenTab(Pane::Changes));
+                            ui.close();
+                        }
+                        if ui.add(egui::Button::new(tr("Terminal")).frame(false)).clicked() {
+                            actions.push(Action::OpenTab(Pane::Terminal));
+                            ui.close();
+                        }
+                    });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-                    let can = busy || (!self.draft.text.trim().is_empty() && (!start || self.connection_for_new().is_some()));
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+                    let typed = !self.draft.text.trim().is_empty();
+                    let can = busy || (typed && (!start || self.connection_for_new().is_some()));
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy { tr("Stop") } else { tr("Send (Enter)") });
-                    let fill = if can { p.accent } else { p.line };
+                    let fill = if can { p.accent } else { p.bubble };
                     let fill = if resp.hovered() && can { fill.gamma_multiply(0.85) } else { fill };
                     let c = rect.center();
-                    ui.painter().circle_filled(c, 16.0, fill);
-                    let white = Color32::WHITE;
+                    ui.painter().circle_filled(c, 17.0, fill);
+                    let mark = if can { Color32::WHITE } else { p.weak };
                     if busy {
-                        ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)), 2.0, white);
+                        ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)), 2.5, mark);
                     } else {
-                        let st = egui::Stroke::new(2.0, white);
+                        let st = egui::Stroke::new(2.0, mark);
                         ui.painter().line_segment([c + egui::vec2(0.0, 7.0), c + egui::vec2(0.0, -7.0)], st);
                         ui.painter().line_segment([c + egui::vec2(-6.0, -1.0), c + egui::vec2(0.0, -7.0)], st);
                         ui.painter().line_segment([c + egui::vec2(6.0, -1.0), c + egui::vec2(0.0, -7.0)], st);
@@ -1220,20 +1271,58 @@ impl App {
                 });
             });
         });
-        if go && !busy {
-            actions.push(if start { Action::StartThread } else { Action::Send(id.to_string()) });
+        if go {
+            if busy {
+                // a turn is running: keep the message for when it ends
+                let text = std::mem::take(&mut self.draft.text);
+                if !text.trim().is_empty() {
+                    self.queue.entry(id.to_string()).or_default().push(text.trim().to_string());
+                }
+            } else {
+                actions.push(if start { Action::StartThread } else { Action::Send(id.to_string()) });
+            }
         }
-        if let Some(t) = self.state.thread(id) {
-            let status = if t.connecting { tr("connecting…") } else if t.busy { tr("working…") } else if t.live { tr("connected") } else if t.session.is_some() { tr("not connected. Resumes on your next message") } else { tr("not connected") };
-            let color = if t.live { p.ok } else { p.weak };
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, color);
-                let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| format!("   {}", p.path)).unwrap_or_default();
-                ui.add(egui::Label::new(RichText::new(format!("{status}{project}")).small().color(p.weak)).truncate());
+        // status on the left, the agent on the right, as a quiet line under the box
+        let conn_id = if start { self.connection_for_new() } else { self.state.thread(id).map(|t| t.connection.clone()) };
+        let agent = conn_id.as_deref().and_then(|c| self.state.connection(c)).map(|c| if c.agent.is_empty() { c.name.clone() } else { format!("{}, {}", c.name, c.agent) });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(a) = agent {
+                    ui.label(RichText::new(a).small().color(p.weak));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let Some(t) = self.state.thread(id) else { return };
+                    let status = if t.connecting { tr("connecting…") } else if t.busy { tr("working…") } else if t.live { tr("connected") } else if t.session.is_some() { tr("not connected. Resumes on your next message") } else { tr("not connected") };
+                    let color = if t.live { p.ok } else { p.weak };
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, color);
+                    let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| format!("   {}", p.path)).unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(format!("{status}{project}")).small().color(p.weak)).truncate());
+                });
             });
-        }
+        });
+    }
+
+    /// "Working… 2m 47s" with what is running and how many messages wait, above the box.
+    fn activity_line(&mut self, ui: &mut egui::Ui, id: &str, p: &theme::Palette) {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let secs = self.busy_since.get(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let doing = self.state.thread(id).and_then(|t| t.items.iter().rev().find_map(|i| if let Item::Tool(tool) = i { Some(tool.title.clone()) } else { None }));
+        let queued = self.queue.get(id).map_or(0, Vec::len);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+            let mut text = format!("{} {}", tr("Working…"), elapsed(secs));
+            if let Some(d) = doing {
+                text.push_str(&format!("   {d}"));
+            }
+            if queued > 0 {
+                text.push_str(&format!("   {}", trf("{} queued", &[&queued.to_string()])));
+            }
+            ui.add(egui::Label::new(RichText::new(text).color(p.weak)).truncate());
+        });
+        ui.add_space(6.0);
     }
 
     fn settings(&mut self, ctx: &egui::Context) {
@@ -1503,6 +1592,15 @@ fn probe_text(r: &str) -> String {
         trf("Failed: {}", &[rest])
     } else {
         tr(r).to_string()
+    }
+}
+
+/// 47 -> "47s", 167 -> "2m 47s", 3700 -> "1h 1m".
+fn elapsed(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
     }
 }
 
@@ -1795,6 +1893,14 @@ mod tests {
         assert_eq!(inline("2 ** 3 ** 4"), vec![(Style::Plain, "2 ** 3 ** 4".into())]);
         assert_eq!(inline(""), vec![]);
         assert_eq!(inline("héllo `ü`"), vec![(Style::Plain, "héllo ".into()), (Style::Code, "ü".into())]);
+    }
+
+    #[test]
+    fn elapsed_time() {
+        assert_eq!(elapsed(0), "0s");
+        assert_eq!(elapsed(47), "47s");
+        assert_eq!(elapsed(167), "2m 47s");
+        assert_eq!(elapsed(3700), "1h 1m");
     }
 
     #[test]
