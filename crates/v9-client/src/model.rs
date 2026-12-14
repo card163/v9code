@@ -98,6 +98,9 @@ pub struct State {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     pub selected: Option<String>,
+    /// "" follows the system, otherwise "light" or "dark".
+    #[serde(default)]
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

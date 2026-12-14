@@ -71,7 +71,7 @@ fn visuals(dark: bool) -> Visuals {
     v.window_stroke = Stroke::new(1.0, p.line);
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
-    v.extreme_bg_color = p.card;
+    v.extreme_bg_color = p.bg;
     v.faint_bg_color = p.bubble;
     v.code_bg_color = p.code;
     v.override_text_color = Some(p.text);

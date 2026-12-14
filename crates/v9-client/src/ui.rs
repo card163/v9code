@@ -189,6 +189,9 @@ impl App {
             Arc::new(move || ctx.request_repaint())
         };
         let state = store::load(&path);
+        if !state.theme.is_empty() {
+            apply_theme(&ctx, &state.theme);
+        }
         App {
             settings_open: state.connections.is_empty(),
             state,
@@ -318,6 +321,17 @@ impl App {
     fn run_demo(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.demo.take() else { return };
         d.frame += 1;
+        if d.frame == 3 && std::env::var_os("V9_DEMO_SETTINGS").is_some() {
+            // look at the settings window instead of a conversation
+            self.settings_open = true;
+            d.sent = d.prompts.len();
+            d.typed = true;
+            d.frame = 40;
+            for c in self.state.connections.clone() {
+                self.probes.insert(c.id.clone(), "Testing…".into());
+                self.backend.send(Cmd::Probe { connection: c.id.clone(), link: c.link() });
+            }
+        }
         ctx.request_repaint_after(Duration::from_millis(100));
         let thread = self.state.threads.first().map(|t| t.id.clone());
         if let Some(id) = thread {
@@ -930,92 +944,142 @@ impl App {
         if !self.settings_open {
             return;
         }
+        let p = palette_of(ctx);
         let mut open = true;
         let mut probe: Option<String> = None;
-        egui::Window::new("Settings").open(&mut open).default_width(520.0).show(ctx, |ui| {
-            ui.heading("Connections");
-            ui.label(RichText::new("Each connection is a V9 proxy address plus its access token.").weak());
-            let mut remove = None;
-            for c in &mut self.state.connections {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&c.name).strong());
-                        if ui.small_button("Test").clicked() {
-                            probe = Some(c.id.clone());
-                        }
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(c.id.clone());
-                        }
-                    });
-                    ui.label(format!("{}{}", c.address, if c.agent.is_empty() { String::new() } else { format!("  ·  agent {}", c.agent) }));
-                    if let Some(r) = self.probes.get(&c.id) {
-                        ui.label(r.as_str());
-                    }
-                });
-            }
-            if let Some(id) = remove {
-                self.state.delete_connection(&id);
-                self.dirty = true;
-            }
-            ui.add_space(6.0);
-            ui.label("Add a connection");
-            egui::Grid::new("add_conn").num_columns(2).show(ui, |ui| {
-                ui.label("Name");
-                ui.text_edit_singleline(&mut self.add_connection.name);
-                ui.end_row();
-                ui.label("Address");
-                ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765"));
-                ui.end_row();
-                ui.label("Access token");
-                ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(true).hint_text("Token"));
-                ui.end_row();
-                ui.label("Agent name");
-                ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text("Default"));
-                ui.end_row();
-            });
-            let c = &self.add_connection;
-            let ok = !c.address.trim().is_empty() && !c.token.is_empty();
-            if ui.add_enabled(ok, egui::Button::new("Add connection")).clicked() {
-                let mut c = std::mem::take(&mut self.add_connection);
-                c.id = new_id();
-                c.address = c.address.trim().to_string();
-                if c.name.trim().is_empty() {
-                    c.name = c.address.clone();
-                }
-                self.state.connections.push(c);
-                self.dirty = true;
-            }
-
-            ui.separator();
-            ui.heading("Projects");
-            ui.label(RichText::new("A project is a directory on the machine the agent runs on.").weak());
-            let mut remove = None;
-            for p in &self.state.projects {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}  ·  {}", p.name, p.path));
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(p.id.clone());
-                    }
-                });
-            }
-            if let Some(id) = remove {
-                self.state.delete_project(&id);
-                self.dirty = true;
-            }
+        let frame = egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20)).shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(60) });
+        let height = (ctx.content_rect().height() - 120.0).clamp(240.0, 700.0);
+        egui::Window::new("Settings").title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([560.0, height]).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text("Name").desired_width(120.0));
-                ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/on/the/agent/machine").desired_width(240.0));
-                let ok = !self.add_project.path.trim().is_empty();
-                if ui.add_enabled(ok, egui::Button::new("Add project")).clicked() {
-                    let mut p = std::mem::take(&mut self.add_project);
-                    p.id = new_id();
-                    p.path = p.path.trim().to_string();
-                    if p.name.trim().is_empty() {
-                        p.name = p.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
+                ui.label(RichText::new("Settings").size(22.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Done").clicked() {
+                        open = false;
                     }
-                    self.state.projects.push(p);
+                });
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section(ui, &p, "Connections", "Each connection is a V9 proxy address plus its access token.");
+                let mut remove = None;
+                for c in &self.state.connections {
+                    egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let result = self.probes.get(&c.id);
+                            let color = match result.map(String::as_str) {
+                                Some(r) if r.starts_with("Connected") => p.ok,
+                                Some(r) if r.starts_with("Failed") => p.bad,
+                                Some(_) => p.accent,
+                                None => p.weak,
+                            };
+                            dot(ui, color, result.is_some());
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&c.name).strong());
+                                let agent = if c.agent.is_empty() { String::new() } else { format!("  ·  agent {}", c.agent) };
+                                ui.label(RichText::new(format!("{}{agent}", c.address)).small().color(p.weak));
+                                if let Some(r) = result {
+                                    ui.label(RichText::new(r.as_str()).small().color(color));
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new(RichText::new("Remove").small().color(p.bad)).frame(false)).clicked() {
+                                    remove = Some(c.id.clone());
+                                }
+                                if ui.button("Test").clicked() {
+                                    probe = Some(c.id.clone());
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                if let Some(id) = remove {
+                    self.state.delete_connection(&id);
                     self.dirty = true;
                 }
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(RichText::new("Add a connection").strong()).default_open(self.state.connections.is_empty()).show(ui, |ui| {
+                    field(ui, &p, "Name", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text("Home server").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    field(ui, &p, "Address", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    field(ui, &p, "Access token", |ui| {
+                        let shown = ui.ctx().data(|d| d.get_temp::<bool>(ui.make_persistent_id("show_token"))).unwrap_or(false);
+                        ui.horizontal(|ui| {
+                            let w = ui.available_width() - 58.0;
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text("Token").desired_width(w).margin(Margin::symmetric(8, 6)));
+                            if ui.add(egui::Button::new(RichText::new(if shown { "Hide" } else { "Show" }).small()).frame(false)).clicked() {
+                                ui.ctx().data_mut(|d| d.insert_temp(ui.make_persistent_id("show_token"), !shown));
+                            }
+                            r
+                        })
+                        .inner
+                    });
+                    field(ui, &p, "Agent name (optional)", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text("The proxy's default agent").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    let c = &self.add_connection;
+                    let ok = !c.address.trim().is_empty() && !c.token.is_empty();
+                    ui.add_space(4.0);
+                    if ui.add_enabled(ok, egui::Button::new(RichText::new("Add connection").color(Color32::WHITE)).fill(if ok { p.accent } else { p.line })).clicked() {
+                        let mut c = std::mem::take(&mut self.add_connection);
+                        c.id = new_id();
+                        c.address = c.address.trim().to_string();
+                        if c.name.trim().is_empty() {
+                            c.name = c.address.clone();
+                        }
+                        self.state.connections.push(c);
+                        self.dirty = true;
+                    }
+                });
+
+                ui.add_space(18.0);
+                section(ui, &p, "Projects", "A project is a directory on the machine the agent runs on.");
+                let mut remove = None;
+                for pr in &self.state.projects {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&pr.name).strong());
+                            ui.label(RichText::new(&pr.path).small().color(p.weak));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("Remove").small().color(p.bad)).frame(false)).clicked() {
+                                remove = Some(pr.id.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some(id) = remove {
+                    self.state.delete_project(&id);
+                    self.dirty = true;
+                }
+                egui::CollapsingHeader::new(RichText::new("Add a project").strong()).default_open(self.state.projects.is_empty()).show(ui, |ui| {
+                    field(ui, &p, "Name (optional)", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text("v9code").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    field(ui, &p, "Directory", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/on/the/agent/machine").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    let ok = !self.add_project.path.trim().is_empty();
+                    ui.add_space(4.0);
+                    if ui.add_enabled(ok, egui::Button::new(RichText::new("Add project").color(Color32::WHITE)).fill(if ok { p.accent } else { p.line })).clicked() {
+                        let mut pr = std::mem::take(&mut self.add_project);
+                        pr.id = new_id();
+                        pr.path = pr.path.trim().to_string();
+                        if pr.name.trim().is_empty() {
+                            pr.name = pr.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
+                        }
+                        self.state.projects.push(pr);
+                        self.dirty = true;
+                    }
+                });
+
+                ui.add_space(18.0);
+                section(ui, &p, "Appearance", "");
+                ui.horizontal(|ui| {
+                    for (value, label) in [("", "System"), ("light", "Light"), ("dark", "Dark")] {
+                        if ui.selectable_label(self.state.theme == value, label).clicked() && self.state.theme != value {
+                            self.state.theme = value.to_string();
+                            apply_theme(ctx, value);
+                            self.dirty = true;
+                        }
+                    }
+                });
             });
         });
         if let Some(id) = probe {
@@ -1024,8 +1088,38 @@ impl App {
                 self.backend.send(Cmd::Probe { connection: id, link: c.link() });
             }
         }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            open = false;
+        }
         self.settings_open = open;
     }
+}
+
+fn palette_of(ctx: &egui::Context) -> theme::Palette {
+    theme::palette(ctx.global_style().visuals.dark_mode)
+}
+
+pub fn apply_theme(ctx: &egui::Context, pref: &str) {
+    ctx.set_theme(match pref {
+        "light" => egui::ThemePreference::Light,
+        "dark" => egui::ThemePreference::Dark,
+        _ => egui::ThemePreference::System,
+    });
+}
+
+fn section(ui: &mut egui::Ui, p: &theme::Palette, title: &str, hint: &str) {
+    ui.label(RichText::new(title).size(17.0).strong());
+    if !hint.is_empty() {
+        ui.label(RichText::new(hint).small().color(p.weak));
+    }
+    ui.add_space(8.0);
+}
+
+/// A label above a full-width input.
+fn field(ui: &mut egui::Ui, p: &theme::Palette, label: &str, input: impl FnOnce(&mut egui::Ui) -> egui::Response) {
+    ui.label(RichText::new(label).small().color(p.weak));
+    input(ui);
+    ui.add_space(6.0);
 }
 
 /// A file's patch, one full-width tinted row per line, scrolling sideways for long lines.
