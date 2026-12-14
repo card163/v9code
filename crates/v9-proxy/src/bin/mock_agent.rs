@@ -1,5 +1,7 @@
 //! A scripted ACP agent for tests and demos. Prompts drive what it does:
 //!   `echo:<text>`      streams <text> back in two chunks
+//!   `meta?`            replies with the `_meta` it was given at session/new
+//!   `mcpcall:<tool>:<json>` calls a tool of the v9-workspace MCP server it was given
 //!   `mcp?`             replies with the MCP servers it was given at session/new
 //!   `tool`             reports a tool call that completes
 //!   `permission`       asks permission and says what the client answered
@@ -65,6 +67,27 @@ fn ask_client(lines: &mut impl Iterator<Item = std::io::Result<String>>, next_id
     }
 }
 
+/// Calls a tool of the `v9-workspace` MCP server (HTTP, blocking) and returns its text.
+fn call_workspace(servers: &Value, tool: &str, args: Value) -> String {
+    use std::io::{Read, Write};
+    let Some(entry) = servers.as_array().and_then(|l| l.iter().find(|s| s["name"] == "v9-workspace")) else { return "error: no v9-workspace server".into() };
+    let url = entry["url"].as_str().unwrap_or("");
+    let addr = url.trim_start_matches("http://").split('/').next().unwrap_or("");
+    let auth = entry["headers"][0]["value"].as_str().unwrap_or("");
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+    let Ok(mut stream) = std::net::TcpStream::connect(addr) else { return "error: cannot connect".into() };
+    let req = format!("POST /mcp HTTP/1.1\r\nhost: {addr}\r\nauthorization: {auth}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    if stream.write_all(req.as_bytes()).is_err() {
+        return "error: cannot send".into();
+    }
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    let json_body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+    let v: Value = serde_json::from_str(json_body).unwrap_or(Value::Null);
+    let text = v["result"]["content"][0]["text"].as_str().unwrap_or("?").to_string();
+    if v["result"]["isError"] == json!(true) { format!("error: {text}") } else { text }
+}
+
 fn chunk(session: &str, text: &str) {
     update(session, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}));
 }
@@ -77,6 +100,7 @@ fn main() {
     let load_only = std::env::args().any(|a| a == "--load-only");
     let mut next_perm = 1000;
     let mut next_client = 5000u64;
+    let mut meta = Value::Null;
     let config_options = std::env::args().any(|a| a == "--config-options");
     let no_choices = std::env::args().any(|a| a == "--no-choices");
     let mut mode = "ask".to_string();
@@ -94,6 +118,7 @@ fn main() {
                 "agentInfo":{"name":"v9-mock-agent","version":"0.1.0"},"authMethods":[]}})),
             "session/new" => {
                 servers = params["mcpServers"].clone();
+                meta = params["_meta"].clone();
                 let cwd = params["cwd"].as_str().unwrap_or("");
                 let mut result = if no_choices { json!({}) } else { choices(config_options, &mode, &model, &effort) };
                 result["sessionId"] = json!(format!("mock:{cwd}"));
@@ -166,6 +191,12 @@ fn main() {
                     chunk(&session, &said);
                 } else if text == "state?" {
                     chunk(&session, &format!("mode={mode} model={model} effort={effort}"));
+                } else if text == "meta?" {
+                    chunk(&session, &meta.to_string());
+                } else if let Some(rest) = text.strip_prefix("mcpcall:") {
+                    let (tool, args) = rest.split_once(':').unwrap_or((rest, "{}"));
+                    let said = call_workspace(&servers, tool, serde_json::from_str(args).unwrap_or(json!({})));
+                    chunk(&session, &said);
                 } else if text == "mcp?" {
                     chunk(&session, &servers.to_string());
                 } else if text == "tools" {

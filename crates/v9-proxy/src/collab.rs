@@ -245,7 +245,7 @@ fn tools() -> Value {
     ])
 }
 
-async fn reply<W: AsyncWriteExt + Unpin>(w: &mut W, status: u16, body: &str) -> std::io::Result<()> {
+pub(crate) async fn reply<W: AsyncWriteExt + Unpin>(w: &mut W, status: u16, body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",

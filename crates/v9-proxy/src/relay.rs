@@ -15,6 +15,7 @@ use v9_core::net::{query_param, same_token};
 use v9_core::transport::{connect_ws, spawn_stdio, Lines, Spawn};
 
 use crate::collab::Collab;
+use crate::workspace::{self, Bridge};
 use crate::config::{Agent, Config, Kind};
 use crate::log;
 
@@ -91,7 +92,8 @@ async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: 
     match open_agent(&cfg, &agent, depth).await {
         Ok((lines, _child)) => {
             // a chained proxy owns the real working directory, so it answers the extensions
-            relay(ws, lines, &cfg, collab.as_deref(), depth).await
+            let local = matches!(agent.kind, Kind::Local { .. });
+            relay(ws, lines, &cfg, collab.as_deref(), depth, local).await
         }
         Err(e) => log!("{peer}: {e}"),
     }
@@ -116,9 +118,11 @@ pub async fn open_agent(cfg: &Config, agent: &Agent, depth: u32) -> Result<(Line
 pub struct Negotiated {
     initialize_id: Option<String>,
     agent_takes_http_mcp: bool,
+    /// The client holds the project and offers file and command access (`fs/*`, `terminal/*`).
+    client_workspace: bool,
 }
 
-async fn relay<S>(ws: tokio_tungstenite::WebSocketStream<S>, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32)
+async fn relay<S>(ws: tokio_tungstenite::WebSocketStream<S>, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32, local: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -126,12 +130,28 @@ where
     let state = Mutex::new(Negotiated::default());
     let offer = collab.filter(|_| cfg.collab && depth < cfg.max_depth);
     let to_agent = agent.tx.clone();
+    // lines the proxy itself sends to the client (requests of the workspace bridge)
+    let (own_tx, mut own_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (bridge, _bridge_guard) = match local && cfg.workspace {
+        true => match Bridge::start(own_tx.clone()).await {
+            Ok((b, g)) => (Some(b), Some(g)),
+            Err(e) => {
+                log!("cannot start the workspace bridge: {e}");
+                (None, None)
+            }
+        },
+        false => (None, None),
+    };
     let from_client = async {
         while let Some(Ok(msg)) = stream.next().await {
             match msg {
                 Message::Text(t) => {
                     let text = t.as_str();
-                    let line = rewrite_client_line(text, cfg, offer, depth, &state);
+                    // the client's answer to a request of the bridge stays here
+                    if bridge.as_ref().is_some_and(|b| b.complete(text)) {
+                        continue;
+                    }
+                    let line = rewrite_client_line(text, cfg, offer, depth, &state, bridge.as_deref());
                     if to_agent.send(line).is_err() {
                         break;
                     }
@@ -143,7 +163,10 @@ where
     };
     let from_agent = async {
         loop {
-            let Some(line) = agent.rx.recv().await else { break };
+            let line = tokio::select! {
+                l = agent.rx.recv() => match l { Some(l) => l, None => break },
+                Some(l) = own_rx.recv() => l,
+            };
             note_agent_line(&line, &state);
             if sink.send(Message::text(line)).await.is_err() {
                 break;
@@ -168,18 +191,44 @@ fn note_agent_line(line: &str, state: &Mutex<Negotiated>) {
 ///    does not exist here, since the client's paths belong to another machine.
 /// 2. When collaboration is on and the agent takes HTTP MCP, the v9 collaboration server
 ///    is added to the session's MCP servers.
-pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, depth: u32, state: &Mutex<Negotiated>) -> String {
+pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, depth: u32, state: &Mutex<Negotiated>, bridge: Option<&Bridge>) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(line) else { return line.to_string() };
     let method = v["method"].as_str().unwrap_or("").to_string();
     match method.as_str() {
         "initialize" => {
-            state.lock().unwrap().initialize_id = Some(v["id"].to_string());
+            let caps = &v["params"]["clientCapabilities"];
+            let mut st = state.lock().unwrap();
+            st.initialize_id = Some(v["id"].to_string());
+            st.client_workspace = caps["terminal"] == json!(true) && caps["fs"]["readTextFile"] == json!(true) && caps["fs"]["writeTextFile"] == json!(true);
             return line.to_string();
         }
         "session/new" | "session/load" | "session/resume" | "session/fork" => {}
         _ => return line.to_string(),
     }
     let Some(params) = v.get_mut("params").and_then(Value::as_object_mut) else { return line.to_string() };
+    // the client's project: its files are reached through the bridge, not through this machine's disk
+    let client_cwd = params.get("cwd").and_then(Value::as_str).map(String::from);
+    if let (Some(b), Some(root)) = (bridge, &client_cwd) {
+        let ready = {
+            let st = state.lock().unwrap();
+            st.client_workspace && st.agent_takes_http_mcp
+        };
+        if ready {
+            b.set_root(root);
+            let servers = params.entry("mcpServers").or_insert_with(|| json!([]));
+            if let Some(list) = servers.as_array_mut() {
+                list.retain(|s| s["name"] != json!(workspace::SERVER_NAME));
+                list.push(b.mcp_entry());
+            }
+            // agents with built-in file and shell tools (Claude Code): keep only the ones that do not touch this disk
+            let meta = params.entry("_meta").or_insert_with(|| json!({}));
+            if !meta.is_object() {
+                *meta = json!({});
+            }
+            meta["claudeCode"]["options"]["tools"] = json!(workspace::KEPT_BUILT_IN_TOOLS);
+            meta["systemPrompt"] = json!({"append": workspace::instructions(root)});
+        }
+    }
     if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
         if !std::path::Path::new(cwd).is_dir() {
             params.insert("cwd".into(), json!(cfg.agent_cwd()));
@@ -212,9 +261,9 @@ mod tests {
     #[test]
     fn missing_directories_fall_back_to_the_proxy_cwd() {
         let st = Mutex::new(Negotiated::default());
-        let out = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/no/such/dir","mcpServers":[]}}"#, &cfg(), None, 0, &st);
+        let out = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/no/such/dir","mcpServers":[]}}"#, &cfg(), None, 0, &st, None);
         assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["params"]["cwd"], "/");
-        let kept = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#, &cfg(), None, 0, &st);
+        let kept = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#, &cfg(), None, 0, &st, None);
         assert_eq!(serde_json::from_str::<Value>(&kept).unwrap()["params"]["cwd"], "/tmp");
     }
 
@@ -222,7 +271,7 @@ mod tests {
     fn other_lines_pass_through_untouched() {
         let st = Mutex::new(Negotiated::default());
         let line = r#"{"jsonrpc":"2.0",  "id":2,"method":"session/prompt","params":{"x":1}}"#;
-        assert_eq!(rewrite_client_line(line, &cfg(), None, 0, &st), line);
-        assert_eq!(rewrite_client_line("not json", &cfg(), None, 0, &st), "not json");
+        assert_eq!(rewrite_client_line(line, &cfg(), None, 0, &st, None), line);
+        assert_eq!(rewrite_client_line("not json", &cfg(), None, 0, &st, None), "not json");
     }
 }

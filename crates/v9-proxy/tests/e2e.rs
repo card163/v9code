@@ -202,3 +202,13 @@ async fn proxies_chain_and_delegation_depth_grows() {
     let depth = servers[0]["headers"].as_array().unwrap().iter().find(|h| h["name"] == "x-v9-depth").unwrap()["value"].clone();
     assert_eq!(depth, "2");
 }
+
+#[tokio::test]
+async fn a_client_without_a_workspace_gets_no_workspace_tools() {
+    // `open` advertises no file or terminal access, so the agent keeps its own tools
+    let p = start(&["--agent", &mock_agent()]).await;
+    let mut chat = open(ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap();
+    assert_eq!(chat.say("meta?", None).await, "null");
+    let servers: Value = serde_json::from_str(&chat.say("mcp?", None).await).unwrap();
+    assert!(servers.as_array().unwrap().iter().all(|s| s["name"] != "v9-workspace"));
+}

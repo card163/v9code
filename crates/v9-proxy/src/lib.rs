@@ -3,6 +3,7 @@
 pub mod collab;
 pub mod config;
 pub mod relay;
+pub mod workspace;
 
 pub use config::{Agent, Config, Kind};
 pub use relay::serve;

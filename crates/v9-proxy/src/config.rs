@@ -29,6 +29,8 @@ pub struct Config {
     pub max_conn: usize,
     pub allow: Vec<Cidr>,
     pub collab: bool,
+    /// Offer agents the client's project folder through the v9-workspace tools.
+    pub workspace: bool,
     pub collab_approve: bool,
     pub collab_timeout_secs: u64,
     pub max_depth: u32,
@@ -97,6 +99,7 @@ OPTIONS (each also readable from an env var):
     --allow <IP/CIDR>       only accept these sources (repeatable; loopback is
                             always accepted)                              [V9_ALLOW]
     --no-collab             do not offer agents the v9 collaboration tools [V9_NO_COLLAB]
+    --no-workspace          do not let agents reach the client's project folder [V9_NO_WORKSPACE]
     --collab-approve        let delegated agents run tools without asking  [V9_COLLAB_APPROVE]
     --collab-timeout <SEC>  give up on a delegated prompt after this long (default 600)
     --max-depth <N>         how many agents may delegate in a row (default 2)
@@ -123,6 +126,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
             "--max-depth" => "max_depth",
             "--no-collab" => {
                 flags.push("no_collab");
+                continue;
+            }
+            "--no-workspace" => {
+                flags.push("no_workspace");
                 continue;
             }
             "--collab-approve" => {
@@ -201,6 +208,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         max_conn: num("max_conn", "V9_MAX_CONN", 4)? as usize,
         allow,
         collab: !flag("no_collab", "V9_NO_COLLAB"),
+        workspace: !flag("no_workspace", "V9_NO_WORKSPACE"),
         collab_approve: flag("collab_approve", "V9_COLLAB_APPROVE"),
         collab_timeout_secs: num("collab_timeout", "V9_COLLAB_TIMEOUT", 600)?,
         max_depth: num("max_depth", "V9_MAX_DEPTH", 2)? as u32,

@@ -48,6 +48,15 @@ own client methods, so an agent on a remote proxy works on your local files:
   since, after a safety checkpoint. The folder must be a git repository.
 - The terminal panel is a local PTY (`$SHELL`) in the project folder.
 
+**Agents that run on the proxy** (Claude Code, Codex …) have their own file and shell tools, which would use the
+proxy's disk. So when the client advertises the capabilities above, the proxy starts a per-connection MCP server
+(`v9-workspace`: `read_file`, `write_file`, `edit_file`, `run_command`; HTTP, loopback, secret) and hands it to the agent
+at `session/new`. Its tools forward to the client over the same WebSocket as `fs/*` and `terminal/*` requests, where
+the folder confinement applies. For Claude Code the proxy also sends `_meta.claudeCode.options.tools` (only Task,
+TodoWrite, WebFetch, WebSearch, ExitPlanMode stay built in) and a system-prompt note naming the project folder. The agent still
+asks for permission as usual, and the client enforces the folder. `--no-workspace` turns the bridge off. Not covered:
+agents whose built-in tools cannot be switched off (Codex keeps its own shell on the proxy).
+
 If a client's path does not exist on the proxy's machine, the proxy starts the agent in its own `--cwd`
 instead; the agent still edits the client's files through the methods above.
 

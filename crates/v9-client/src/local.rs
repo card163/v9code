@@ -178,6 +178,9 @@ impl AgentTerms {
                 cmd.env(k, v);
             }
         }
+        // its own process group, so killing the command also ends what it started
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| invalid(format!("cannot run {command}: {e}")))?;
         let output = Arc::new(Mutex::new(Vec::new()));
         let truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -218,12 +221,17 @@ impl AgentTerms {
             let status = tokio::select! {
                 s = child.wait() => s,
                 _ = kill_rx.recv() => {
+                    #[cfg(unix)]
+                    if let Some(pid) = child.id() {
+                        let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status();
+                    }
                     let _ = child.kill().await;
                     child.wait().await
                 }
             };
+            // output still in the pipes is read, but a stray process holding them open cannot hold us up
             for r in readers {
-                let _ = r.await;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), r).await;
             }
             let result = match status {
                 Ok(s) => (s.code(), signal_name(&s)),

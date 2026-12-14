@@ -389,3 +389,44 @@ fn without_a_project_folder_the_agent_gets_no_access() {
     let reply = say(&backend, &mut state, &thread, "term:echo hi");
     assert!(reply.starts_with("error:"), "{reply}");
 }
+
+#[test]
+fn an_agent_on_the_proxy_reaches_the_project_on_this_computer_through_the_bridge() {
+    let dir = project_dir("bridge");
+    std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
+    let outside = project_dir("bridge-outside");
+    std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+    let (backend, mut state, thread) = open_in(&dir);
+
+    // what the proxy told the agent: only the tools that do not touch its own disk, and where the project is
+    let meta: serde_json::Value = serde_json::from_str(&say(&backend, &mut state, &thread, "meta?")).unwrap();
+    let tools: Vec<&str> = meta["claudeCode"]["options"]["tools"].as_array().unwrap().iter().filter_map(|t| t.as_str()).collect();
+    for banned in ["Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "NotebookEdit"] {
+        assert!(!tools.contains(&banned), "{banned} must stay off: {tools:?}");
+    }
+    assert!(tools.contains(&"WebFetch"));
+    assert!(meta["systemPrompt"]["append"].as_str().unwrap().contains(dir.to_str().unwrap()));
+
+    // relative paths mean the project folder on this computer
+    assert_eq!(say(&backend, &mut state, &thread, r#"mcpcall:read_file:{"path":"a.txt"}"#), "alpha\nbeta\n");
+    assert_eq!(say(&backend, &mut state, &thread, r#"mcpcall:read_file:{"path":"a.txt","line":2,"limit":1}"#), "beta\n");
+    assert!(say(&backend, &mut state, &thread, r#"mcpcall:write_file:{"path":"src/new.txt","content":"made remotely"}"#).starts_with("wrote 13 bytes"));
+    assert_eq!(std::fs::read_to_string(dir.join("src/new.txt")).unwrap(), "made remotely");
+    assert!(say(&backend, &mut state, &thread, r#"mcpcall:edit_file:{"path":"a.txt","old_string":"beta","new_string":"gamma"}"#).starts_with("edited a.txt (1 replacement)"));
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "alpha\ngamma\n");
+    let dup = say(&backend, &mut state, &thread, r#"mcpcall:edit_file:{"path":"a.txt","old_string":"a","new_string":"x"}"#);
+    assert!(dup.starts_with("error:") && dup.contains("occurs"), "{dup}");
+
+    let out = say(&backend, &mut state, &thread, r#"mcpcall:run_command:{"command":"pwd; cat a.txt; exit 3"}"#);
+    assert!(out.starts_with("exit code 3\n") && out.contains(dir.to_str().unwrap()) && out.contains("gamma"), "{out}");
+    let slow = say(&backend, &mut state, &thread, r#"mcpcall:run_command:{"command":"echo started; sleep 30","timeout_secs":1}"#);
+    assert!(slow.starts_with("timed out after 1s") && slow.contains("started"), "{slow}");
+
+    // nothing outside the project folder, whatever the agent asks for
+    let r = say(&backend, &mut state, &thread, &format!(r#"mcpcall:read_file:{{"path":"{}"}}"#, outside.join("secret.txt").display()));
+    assert!(r.starts_with("error:") && r.contains("outside the project folder"), "{r}");
+    let r = say(&backend, &mut state, &thread, r#"mcpcall:read_file:{"path":"../x"}"#);
+    assert!(r.starts_with("error:"), "{r}");
+    let r = say(&backend, &mut state, &thread, r#"mcpcall:run_command:{"command":"pwd","cwd":"/"}"#);
+    assert!(r.starts_with("error:") && r.contains("outside the project folder"), "{r}");
+}
