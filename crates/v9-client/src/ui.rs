@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Margin, Modifiers, RichText};
 
-use crate::diffview::Kind;
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
@@ -531,7 +530,23 @@ impl App {
             self.start_terminal(&thread);
         }
         let Some(t) = self.state.thread(&id) else { return };
-        egui::Panel::bottom("terminal").resizable(true).default_size(260.0).size_range(120.0..=700.0).show(ui, |ui| {
+        let pal = theme::pal(ui);
+        let frame = egui::Frame::new().fill(pal.bg).inner_margin(Margin { left: 16, right: 16, top: 8, bottom: 14 });
+        egui::Panel::bottom("terminal").frame(frame).resizable(true).default_size(260.0).size_range(120.0..=700.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("Hide").small()).frame(false)).clicked() {
+                        actions.push(Action::ToggleTerminal);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Terminal").strong());
+                        let cwd = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone());
+                        if let Some(cwd) = cwd {
+                            ui.add(egui::Label::new(RichText::new(cwd).small().color(pal.weak)).truncate());
+                        }
+                    });
+                });
+            });
             let Some(term) = &t.terminal else {
                 ui.add_space(8.0);
                 let msg = match (&t.terminal_error, t.live) {
@@ -545,14 +560,14 @@ impl App {
             let font = egui::FontId::monospace(13.0);
             let cell = ui.painter().layout_no_wrap("M".into(), font.clone(), Color32::WHITE).size();
             let avail = ui.available_size();
-            let (cols, rows) = (((avail.x - 8.0) / cell.x).floor().max(10.0) as u16, ((avail.y - 6.0) / cell.y).floor().max(3.0) as u16);
+            let (cols, rows) = (((avail.x - 20.0) / cell.x).floor().max(10.0) as u16, ((avail.y - 16.0) / cell.y).floor().max(3.0) as u16);
             let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click());
             if resp.clicked() {
                 resp.request_focus();
             }
             let bg = Color32::from_rgb(24, 24, 28);
             let fg = Color32::from_rgb(220, 220, 224);
-            ui.painter().rect_filled(rect, 0.0, bg);
+            ui.painter().rect_filled(rect, 10.0, bg);
 
             let mut parser = term.parser.lock().unwrap();
             let (cur_rows, cur_cols) = parser.screen().size();
@@ -561,7 +576,7 @@ impl App {
                 actions.push(Action::TermResize { thread: id.clone(), id: term.id.clone(), cols, rows });
             }
             let screen = parser.screen();
-            let origin = rect.min + egui::vec2(4.0, 3.0);
+            let origin = rect.min + egui::vec2(10.0, 8.0);
             let color_of = |c: vt100::Color, default: Color32| match c {
                 vt100::Color::Default => default,
                 vt100::Color::Idx(n) => termview::indexed(n),
@@ -636,19 +651,23 @@ impl App {
     fn changes_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let Some(id) = self.state.selected.clone().filter(|_| self.changes_open) else { return };
         let Some(t) = self.state.thread(&id) else { return };
-        egui::Panel::right("changes").default_size(460.0).size_range(320.0..=900.0).show(ui, |ui| {
-            ui.add_space(6.0);
+        let p = theme::pal(ui);
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14, 12));
+        egui::Panel::right("changes").frame(frame).default_size(480.0).size_range(320.0..=900.0).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Changes");
-                if ui.small_button("Refresh").clicked() {
-                    actions.push(Action::RefreshDiff);
-                }
-                if ui.add_enabled(t.live, egui::Button::new("Checkpoint").small()).clicked() {
-                    actions.push(Action::Checkpoint(id.clone()));
-                }
+                ui.label(RichText::new("Changes").strong().size(15.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(t.live, egui::Button::new(RichText::new("Checkpoint").small())).clicked() {
+                        actions.push(Action::Checkpoint(id.clone()));
+                    }
+                    if ui.add(egui::Button::new(RichText::new("Refresh").small())).clicked() {
+                        actions.push(Action::RefreshDiff);
+                    }
+                });
             });
+            ui.add_space(4.0);
             if !t.live {
-                ui.label(RichText::new("Send a message first: changes are read from the machine the agent runs on.").weak());
+                ui.label(RichText::new("Send a message first: changes are read from the machine the agent runs on.").color(p.weak));
                 return;
             }
             let label_of = |c: &Compare| match c {
@@ -675,54 +694,70 @@ impl App {
                 Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid),
                 Compare::Latest => t.checkpoints.last(),
             };
-            if ui.add_enabled(target.is_some(), egui::Button::new("Restore files to this point")).clicked() {
-                if let Some(c) = target {
-                    actions.push(Action::AskRestore { thread: id.clone(), id: c.id.clone(), label: c.label.clone() });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let button = egui::Button::new(RichText::new("Restore files to this point").color(if target.is_some() { p.bad } else { p.weak })).stroke(egui::Stroke::new(1.0, p.line)).fill(p.card);
+                if ui.add_enabled(target.is_some(), button).clicked() {
+                    if let Some(c) = target {
+                        actions.push(Action::AskRestore { thread: id.clone(), id: c.id.clone(), label: c.label.clone() });
+                    }
                 }
-            }
+            });
             if let Some(note) = &t.restore_note {
-                ui.label(RichText::new(note).weak());
+                ui.label(RichText::new(note).small().color(p.weak));
             }
-            ui.separator();
+            ui.add_space(6.0);
             match &t.diff {
                 None => {
-                    ui.label(RichText::new("Loading…").weak());
+                    ui.label(RichText::new("Loading…").color(p.weak));
                 }
                 Some(Err(e)) => {
-                    ui.label(RichText::new(e).color(Color32::from_rgb(210, 110, 90)));
+                    ui.label(RichText::new(e).color(p.bad));
                 }
                 Some(Ok(d)) if d.files.is_empty() => {
-                    ui.label(RichText::new("No changes.").weak());
+                    ui.label(RichText::new("No changes.").color(p.weak));
                 }
                 Some(Ok(d)) => {
                     let (a, r) = d.files.iter().fold((0, 0), |(a, r), f| (a + f.additions, r + f.deletions));
-                    ui.label(format!("{} file(s)   +{a}  -{r}", d.files.len()));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} file{} changed", d.files.len(), if d.files.len() == 1 { "" } else { "s" })).color(p.weak));
+                        ui.label(RichText::new(format!("+{a}")).color(p.ok).strong());
+                        ui.label(RichText::new(format!("-{r}")).color(p.bad).strong());
+                    });
+                    ui.add_space(4.0);
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         for f in &d.files {
-                            let title = format!("{}  {}   +{} -{}", f.status, f.path, f.additions, f.deletions);
-                            egui::CollapsingHeader::new(title).id_salt(&f.path).default_open(d.files.len() <= 3).show(ui, |ui| {
-                                let Some(patch) = d.patch.iter().find(|p| p.path == f.path) else { return };
-                                if patch.binary {
-                                    ui.label(RichText::new("Binary file").weak());
-                                }
-                                const MAX: usize = 1500;
-                                for (kind, line) in patch.lines.iter().take(MAX) {
-                                    let (prefix, color) = match kind {
-                                        Kind::Add => ("+", Some(Color32::from_rgb(90, 180, 110))),
-                                        Kind::Del => ("-", Some(Color32::from_rgb(210, 100, 90))),
-                                        Kind::Hunk => ("", Some(Color32::from_rgb(110, 150, 210))),
-                                        Kind::Context => (" ", None),
-                                    };
-                                    let mut text = RichText::new(format!("{prefix}{line}")).monospace();
-                                    if let Some(c) = color {
-                                        text = text.color(c);
-                                    }
-                                    ui.label(text);
-                                }
-                                if patch.lines.len() > MAX {
-                                    ui.label(RichText::new(format!("… {} more lines", patch.lines.len() - MAX)).weak());
-                                }
+                            let open = d.files.len() <= 3 || d.files.first().is_some_and(|x| x.path == f.path) || d.files.get(1).is_some_and(|x| x.path == f.path);
+                            let state_id = ui.make_persistent_id(("file", &f.path));
+                            let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, open);
+                            egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                state
+                                    .show_header(ui, |ui| {
+                                        let (badge, color) = match f.status.as_str() {
+                                            "A" => ("A", p.ok),
+                                            "D" => ("D", p.bad),
+                                            "R" => ("R", p.accent),
+                                            _ => ("M", p.accent),
+                                        };
+                                        egui::Frame::new().fill(color.gamma_multiply(0.2)).corner_radius(4).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| {
+                                            ui.label(RichText::new(badge).small().strong().color(color));
+                                        });
+                                        let (dir, name) = f.path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), f.path.clone()));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(RichText::new(format!("-{}", f.deletions)).small().color(p.bad));
+                                            ui.label(RichText::new(format!("+{}", f.additions)).small().color(p.ok));
+                                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                ui.add(egui::Label::new(RichText::new(format!("{dir}{name}"))).truncate());
+                                            });
+                                        });
+                                    })
+                                    .body(|ui| {
+                                        let Some(patch) = d.patch.iter().find(|p| p.path == f.path) else { return };
+                                        diff_lines(ui, patch, &p);
+                                    });
                             });
+                            ui.add_space(6.0);
                         }
                     });
                 }
@@ -990,6 +1025,45 @@ impl App {
             }
         }
         self.settings_open = open;
+    }
+}
+
+/// A file's patch, one full-width tinted row per line, scrolling sideways for long lines.
+fn diff_lines(ui: &mut egui::Ui, patch: &crate::diffview::FileDiff, p: &theme::Palette) {
+    use crate::diffview::Kind;
+    if patch.binary {
+        ui.label(RichText::new("Binary file").color(p.weak));
+    }
+    const MAX: usize = 1500;
+    let font = egui::FontId::monospace(12.5);
+    let height = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
+    let widest = patch.lines.iter().take(MAX).map(|(_, l)| l.chars().count()).max().unwrap_or(0) as f32;
+    let char_w = ui.painter().layout_no_wrap("M".into(), font.clone(), Color32::WHITE).size().x;
+    let width = (widest * char_w + 24.0).max(ui.available_width());
+    egui::ScrollArea::horizontal().id_salt(("diff", &patch.path)).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (kind, line) in patch.lines.iter().take(MAX) {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+            let (tint, color, prefix) = match kind {
+                Kind::Add => (Some(p.ok.gamma_multiply(0.16)), p.text, "+"),
+                Kind::Del => (Some(p.bad.gamma_multiply(0.16)), p.text, "-"),
+                Kind::Hunk => (Some(p.accent.gamma_multiply(0.10)), p.weak, ""),
+                Kind::Context => (None, p.weak, " "),
+            };
+            if let Some(t) = tint {
+                ui.painter().rect_filled(rect, 0.0, t);
+            }
+            let mark = match kind {
+                Kind::Add => p.ok,
+                Kind::Del => p.bad,
+                _ => color,
+            };
+            ui.painter().text(rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, prefix, font.clone(), mark);
+            ui.painter().text(rect.left_center() + egui::vec2(6.0 + char_w * 1.5, 0.0), egui::Align2::LEFT_CENTER, line, font.clone(), color);
+        }
+    });
+    if patch.lines.len() > MAX {
+        ui.label(RichText::new(format!("… {} more lines", patch.lines.len() - MAX)).small().color(p.weak));
     }
 }
 
