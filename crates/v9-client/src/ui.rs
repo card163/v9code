@@ -322,6 +322,8 @@ pub struct App {
     busy_since: HashMap<String, Instant>,
     /// Why the last pasted image was refused, shown in the box until the next paste.
     paste_error: Option<String>,
+    /// Where the composer box was drawn last frame: the + menu opens above it.
+    box_rect: Option<egui::Rect>,
     /// Threads whose agent the app has already tried to start by itself.
     started: std::collections::HashSet<String>,
     /// Threads whose connection dropped: the attempt about to be made and when.
@@ -370,6 +372,7 @@ impl App {
             jump_bottom: false,
             busy_since: HashMap::new(),
             paste_error: None,
+            box_rect: None,
             started: Default::default(),
             reconnect: HashMap::new(),
             queue: HashMap::new(),
@@ -1625,7 +1628,7 @@ impl App {
         let dragging = !no_images && ui.input(|i| !i.raw.hovered_files.is_empty());
         let stroke = if dragging { egui::Stroke::new(2.0, p.accent) } else { stroke };
         let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
-        egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 10 }).show(ui, |ui| {
+        let boxed = egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 10 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !self.draft.images.is_empty() {
                 let mut remove = None;
@@ -1674,9 +1677,13 @@ impl App {
                 }
                 let live = self.state.thread(id).is_some_and(|t| t.live);
                 let commands: Vec<(String, String)> = self.state.thread(id).map(|t| t.commands.clone()).unwrap_or_default();
-                let frame = egui::Frame::menu(ui.style()).corner_radius(14).inner_margin(Margin::same(6));
-                egui::Popup::menu(&plus).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
-                    ui.set_width(250.0);
+                let frame = egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8));
+                let mut popup = egui::Popup::menu(&plus).align(egui::RectAlign::TOP_START).gap(8.0).frame(frame);
+                if let Some(r) = self.box_rect {
+                    popup = popup.anchor(egui::PopupAnchor::ParentRect(r));
+                }
+                popup.show(|ui| {
+                    ui.set_width(272.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if menu_row_with(ui, Icon::Attach, tr("Add files or photos"), if cfg!(target_os = "macos") { "⌘U" } else { "Ctrl+U" }, p) {
                         pick_files = true;
@@ -1758,6 +1765,7 @@ impl App {
                 });
             });
         });
+        self.box_rect = Some(boxed.response.rect);
         if let Some(c) = insert {
             self.draft.text = if self.draft.text.trim().is_empty() { c } else { format!("{}{}{}", self.draft.text, if self.draft.text.ends_with(char::is_whitespace) { "" } else { " " }, c) };
         }

@@ -100,7 +100,25 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(-7.0, -4.0), at(-7.0, 5.0), at(7.0, 5.0), at(7.0, -2.0), at(0.5, -2.0), at(-1.0, -4.0), at(-7.0, -4.0)], s);
         }
         Icon::Attach => {
-            line(p, &[at(4.0, -2.0), at(-2.5, 5.0), at(-5.5, 5.0), at(-6.5, 2.0), at(2.0, -6.5), at(5.5, -5.0), at(6.0, -1.5), at(-1.0, 6.5)], s);
+            // a paperclip: outer loop, then the inner hook, tilted 40 degrees
+            let rot = 40f32.to_radians();
+            let (sn, cs) = rot.sin_cos();
+            let arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32, out: &mut Vec<(f32, f32)>| {
+                for k in 0..=10 {
+                    let a = a0 + (a1 - a0) * k as f32 / 10.0;
+                    out.push((cx + r * a.cos(), cy + r * a.sin()));
+                }
+            };
+            let pi = std::f32::consts::PI;
+            let mut path: Vec<(f32, f32)> = vec![(-1.2, 2.5), (-1.2, -3.5)];
+            arc(0.4, -3.5, 1.6, pi, 2.0 * pi, &mut path);
+            path.push((2.0, 4.5));
+            arc(-0.8, 4.5, 2.8, 0.0, pi, &mut path);
+            path.push((-3.6, -5.0));
+            arc(-0.4, -5.0, 3.2, pi, 2.0 * pi, &mut path);
+            path.push((2.8, 1.5));
+            let pts: Vec<Pos2> = path.iter().map(|&(x, y)| at(x * cs - y * sn, x * sn + y * cs)).collect();
+            line(p, &pts, s);
         }
         Icon::Slash => {
             line(p, &[at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0), at(-6.0, -6.0)], s);
