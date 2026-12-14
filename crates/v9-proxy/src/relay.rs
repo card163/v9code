@@ -16,7 +16,6 @@ use v9_core::transport::{connect_ws, spawn_stdio, Lines, Spawn};
 
 use crate::collab::Collab;
 use crate::config::{Agent, Config, Kind};
-use crate::ext;
 use crate::log;
 
 /// A chain longer than this is a loop, not a plan.
@@ -92,8 +91,7 @@ async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: 
     match open_agent(&cfg, &agent, depth).await {
         Ok((lines, _child)) => {
             // a chained proxy owns the real working directory, so it answers the extensions
-            let local = matches!(agent.kind, Kind::Local { .. });
-            relay(ws, lines, &cfg, collab.as_deref(), depth, local).await
+            relay(ws, lines, &cfg, collab.as_deref(), depth).await
         }
         Err(e) => log!("{peer}: {e}"),
     }
@@ -118,13 +116,9 @@ pub async fn open_agent(cfg: &Config, agent: &Agent, depth: u32) -> Result<(Line
 pub struct Negotiated {
     initialize_id: Option<String>,
     agent_takes_http_mcp: bool,
-    /// `session/new` request id -> the directory it asked for.
-    new_sessions: std::collections::HashMap<String, String>,
-    /// Session id -> working directory.
-    cwds: std::collections::HashMap<String, String>,
 }
 
-async fn relay<S>(ws: tokio_tungstenite::WebSocketStream<S>, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32, local: bool)
+async fn relay<S>(ws: tokio_tungstenite::WebSocketStream<S>, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -132,22 +126,11 @@ where
     let state = Mutex::new(Negotiated::default());
     let offer = collab.filter(|_| cfg.collab && depth < cfg.max_depth);
     let to_agent = agent.tx.clone();
-    // lines the proxy itself sends to the client (extension replies, notifications)
-    let (own_tx, mut own_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let terminals = crate::terminal::Terminals::new(own_tx.clone(), None);
     let from_client = async {
         while let Some(Ok(msg)) = stream.next().await {
             match msg {
                 Message::Text(t) => {
                     let text = t.as_str();
-                    if local {
-                        if let Some(reply) = intercept(text, cfg, &state, &own_tx, &terminals).await {
-                            if !reply.is_empty() {
-                                let _ = own_tx.send(reply);
-                            }
-                            continue;
-                        }
-                    }
                     let line = rewrite_client_line(text, cfg, offer, depth, &state);
                     if to_agent.send(line).is_err() {
                         break;
@@ -160,10 +143,7 @@ where
     };
     let from_agent = async {
         loop {
-            let line = tokio::select! {
-                l = agent.rx.recv() => match l { Some(l) => l, None => break },
-                Some(l) = own_rx.recv() => l,
-            };
+            let Some(line) = agent.rx.recv().await else { break };
             note_agent_line(&line, &state);
             if sink.send(Message::text(line)).await.is_err() {
                 break;
@@ -174,61 +154,12 @@ where
     let _ = sink.close().await;
 }
 
-fn cwd_of(state: &Mutex<Negotiated>, params: &Value) -> Option<String> {
-    let session = params["sessionId"].as_str()?;
-    state.lock().unwrap().cwds.get(session).cloned()
-}
-
-/// Answers `_v9/*` requests and checkpoints before each prompt. Returns the reply line when
-/// the message was fully handled here; `None` means "forward it to the agent".
-async fn intercept(line: &str, cfg: &Config, state: &Mutex<Negotiated>, own: &tokio::sync::mpsc::UnboundedSender<String>, terminals: &crate::terminal::Terminals) -> Option<String> {
-    let v: Value = serde_json::from_str(line).ok()?;
-    let method = v["method"].as_str()?;
-    if method.starts_with("_v9/terminal/") {
-        let id = v.get("id").cloned();
-        let result = if cfg.terminals {
-            let cwd = cwd_of(state, &v["params"]);
-            terminals.handle(method, &v["params"], cwd.as_deref(), id.is_some())
-        } else {
-            Some(Err(v9_core::rpc::RpcError::new(-32601, "terminals are disabled on this proxy")))
-        };
-        // notifications get no reply
-        return match (id, result) {
-            (Some(id), Some(result)) => Some(v9_core::rpc::Msg::Response { id, result }.to_line()),
-            _ => Some(String::new()),
-        };
-    }
-    if ext::is_ext(method) {
-        let id = v.get("id").cloned()?;
-        let cwd = cwd_of(state, &v["params"]);
-        let result = ext::handle(method, &v["params"], cwd.as_deref()).await;
-        return Some(v9_core::rpc::Msg::Response { id, result }.to_line());
-    }
-    if method == "session/prompt" && cfg.checkpoints {
-        if let Some(cwd) = cwd_of(state, &v["params"]) {
-            let session = v["params"]["sessionId"].as_str().unwrap_or("");
-            let text = v["params"]["prompt"][0]["text"].as_str().unwrap_or("");
-            // not a git repository, or git missing: the prompt still goes through
-            if let Ok(cp) = crate::git::create(std::path::Path::new(&cwd), session, &format!("Before: {text}")).await {
-                let note = v9_core::rpc::Msg::Notification { method: ext::CHECKPOINT_CREATED.into(), params: json!({"sessionId": session, "checkpoint": cp}) };
-                let _ = own.send(note.to_line());
-            }
-        }
-    }
-    None
-}
-
 fn note_agent_line(line: &str, state: &Mutex<Negotiated>) {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return };
     let mut st = state.lock().unwrap();
     let id = v["id"].to_string();
     if st.initialize_id.as_deref() == Some(id.as_str()) {
         st.agent_takes_http_mcp = v["result"]["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true);
-    }
-    if let Some(cwd) = st.new_sessions.remove(&id) {
-        if let Some(session) = v["result"]["sessionId"].as_str() {
-            st.cwds.insert(session.to_string(), cwd);
-        }
     }
 }
 
@@ -240,7 +171,6 @@ fn note_agent_line(line: &str, state: &Mutex<Negotiated>) {
 pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, depth: u32, state: &Mutex<Negotiated>) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(line) else { return line.to_string() };
     let method = v["method"].as_str().unwrap_or("").to_string();
-    let request_id = v["id"].to_string();
     match method.as_str() {
         "initialize" => {
             state.lock().unwrap().initialize_id = Some(v["id"].to_string());
@@ -253,17 +183,6 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
     if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
         if !std::path::Path::new(cwd).is_dir() {
             params.insert("cwd".into(), json!(cfg.agent_cwd()));
-        }
-    }
-    if let Some(cwd) = params.get("cwd").and_then(Value::as_str).map(String::from) {
-        let mut st = state.lock().unwrap();
-        match params.get("sessionId").and_then(Value::as_str) {
-            Some(session) => {
-                st.cwds.insert(session.to_string(), cwd);
-            }
-            None => {
-                st.new_sessions.insert(request_id, cwd);
-            }
         }
     }
     if let Some(c) = collab {

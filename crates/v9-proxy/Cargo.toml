@@ -12,8 +12,6 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-portable-pty = "0.9.0"
-base64.workspace = true
 
 [lib]
 name = "v9_proxy"

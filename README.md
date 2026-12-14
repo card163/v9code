@@ -32,17 +32,24 @@ Clients connect to `ws://HOST:PORT/?token=TOKEN[&agent=NAME]` (the token may als
 `Authorization: Bearer`). `401` bad token, `404` unknown agent, `503` no free slot.
 Every option has a `V9_*` environment variable; see `v9-proxy --help`.
 
-### Checkpoints and diffs
+### The workspace is on the client
 
-Before every prompt the proxy snapshots the session's working directory (tracked and untracked files,
-not ignored ones) as a git commit under `refs/v9/…`, using a private index, so HEAD, the user's index
-and stash are never touched. The client reads and restores them through extension requests the proxy
-answers itself (they never reach the agent):
-`_v9/checkpoints`, `_v9/checkpoint/create`, `_v9/diff {from?, to?}`, `_v9/restore {checkpoint}`, plus a
-`_v9/checkpoint_created` notification. Restoring rewrites edited files and deletes files created since,
-after taking a safety checkpoint so the restore itself can be undone. The working directory must be a git
-repository; `--no-checkpoints` turns the automatic snapshots off. Chained proxies pass these through to the
-proxy that actually owns the directory.
+The proxy only serves agents (token, chaining, collaboration). Projects are folders on the computer
+running the client, picked with the system folder dialog. Agents reach them through the client, over ACP's
+own client methods, so an agent on a remote proxy works on your local files:
+
+- `fs/read_text_file`, `fs/write_text_file`: only inside the project folder (paths are canonicalized, so
+  `..` and symlinks cannot leave it).
+- `terminal/create|output|wait_for_exit|kill|release`: commands run on the client, in the project folder.
+- The client advertises these capabilities only when the thread has a real project folder (not `/`).
+- Checkpoints and diffs: before every prompt the client snapshots the project (tracked and untracked
+  files, not ignored ones) as a git commit under `refs/v9/…` with a private index, so HEAD, the index
+  and stash are untouched (`v9_core::git`). Restoring rewrites edited files and deletes files created
+  since, after a safety checkpoint. The folder must be a git repository.
+- The terminal panel is a local PTY (`$SHELL`) in the project folder.
+
+If a client's path does not exist on the proxy's machine, the proxy starts the agent in its own `--cwd`
+instead; the agent still edits the client's files through the methods above.
 
 ### Resuming threads
 
@@ -53,16 +60,6 @@ restore the session, a new one is started and the thread says so. Agents that su
 every time. Verified against `claude-agent-acp`: a restarted thread kept its session id and the agent remembered
 the earlier turn. `V9_REAL_AGENT=<cmd> cargo test -p v9-client --test real_agent -- --ignored` repeats that check
 (it spends two tiny prompts of the agent's own quota).
-
-### Terminals
-
-A client can open a shell on the proxy's machine, in the session's working directory (`$SHELL` on a PTY,
-`TERM=xterm-256color`). `_v9/terminal/open` (request), `_v9/terminal/input|resize` (notifications),
-`_v9/terminal/close` (request); the proxy streams `_v9/terminal/output` (base64) and `_v9/terminal/exit`.
-Terminals belong to one client connection and are killed when it drops. `--no-terminal` refuses them.
-**A terminal gives whoever holds the token a shell as the proxy's user** — the token already allows running
-agents, but treat it accordingly and keep the allow-list tight. Chained proxies pass terminal traffic through
-to the proxy that owns the directory.
 
 ### Collaboration
 

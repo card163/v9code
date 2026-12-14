@@ -13,8 +13,10 @@ use v9_core::link::ProxyLink;
 use v9_core::rpc::RpcError;
 use v9_core::transport::connect_ws;
 
-use base64::Engine as _;
+use v9_core::git;
+
 use crate::diffview::parse_patch;
+use crate::local::{self, AgentTerms, Shells};
 use crate::model::{CheckpointRow, DiffState, Event, FileRow, OptionRow};
 
 #[derive(Debug)]
@@ -39,10 +41,6 @@ pub enum Cmd {
     TermClose { thread: String, id: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
-    /// Lists the folders of `path` (empty: the home directory) on the proxy's machine. The first
-    /// call for a `browser` id opens a connection that later calls reuse, until `BrowseClose`.
-    Browse { browser: String, link: ProxyLink, path: String, hidden: bool },
-    BrowseClose { browser: String },
     /// Changes the permission mode or the model of the session.
     SetChoice { thread: String, kind: acp::ChoiceKind, via: acp::Via, value: String },
 }
@@ -51,16 +49,6 @@ pub enum Cmd {
 pub enum Out {
     Event(Event),
     Probe { connection: String, result: Result<String, String> },
-    Dir { browser: String, result: Result<DirListing, String> },
-}
-
-/// One folder on the proxy's machine, as `_v9/fs/list` describes it.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct DirListing {
-    pub path: String,
-    pub parent: Option<String>,
-    pub home: String,
-    pub dirs: Vec<String>,
 }
 
 enum ThreadCmd {
@@ -91,7 +79,7 @@ impl Backend {
 }
 
 #[derive(Clone)]
-struct Emit {
+pub(crate) struct Emit {
     tx: mpsc::Sender<Out>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
@@ -101,14 +89,13 @@ impl Emit {
         let _ = self.tx.send(o);
         (self.repaint)();
     }
-    fn event(&self, e: Event) {
+    pub(crate) fn event(&self, e: Event) {
         self.out(Out::Event(e));
     }
 }
 
 async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
     let mut threads: HashMap<String, tmpsc::UnboundedSender<ThreadCmd>> = HashMap::new();
-    let mut browsers: HashMap<String, tmpsc::UnboundedSender<(String, bool)>> = HashMap::new();
     while let Some(cmd) = rx.recv().await {
         threads.retain(|_, t| !t.is_closed());
         match cmd {
@@ -135,20 +122,6 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Close { thread } => {
                 threads.remove(&thread);
             }
-            Cmd::Browse { browser, link, path, hidden } => {
-                browsers.retain(|_, b| !b.is_closed());
-                if let Some(b) = browsers.get(&browser) {
-                    let _ = b.send((path, hidden));
-                    continue;
-                }
-                let (tx, rx) = tmpsc::unbounded_channel();
-                let _ = tx.send((path, hidden));
-                browsers.insert(browser.clone(), tx);
-                tokio::spawn(run_browser(browser, link, rx, emit.clone()));
-            }
-            Cmd::BrowseClose { browser } => {
-                browsers.remove(&browser);
-            }
             Cmd::Probe { connection, link } => {
                 let emit = emit.clone();
                 tokio::spawn(async move {
@@ -157,37 +130,6 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
                 });
             }
         }
-    }
-}
-
-/// Proxies from before folder listing existed answer `_v9/fs/list` with "unknown session" (they
-/// treat every `_v9/*` request as a session one) or "method not found". Say what that means.
-pub const BROWSE_UNSUPPORTED: &str = "This proxy is too old to list folders. Type the folder path instead, or update the proxy.";
-
-fn browse_error(e: RpcError) -> String {
-    if e.message == "unknown session" || e.message.starts_with("method not found") {
-        BROWSE_UNSUPPORTED.to_string()
-    } else {
-        e.message
-    }
-}
-
-/// One connection that answers folder listings for the folder picker, until its sender is dropped.
-async fn run_browser(browser: String, link: ProxyLink, mut paths: tmpsc::UnboundedReceiver<(String, bool)>, emit: Emit) {
-    let (client, _incoming) = match connect_ws(&link).await {
-        Ok(ws) => AcpClient::new(ws),
-        Err(e) => return emit.out(Out::Dir { browser, result: Err(e) }),
-    };
-    // the receiver stays alive for as long as the connection is used
-    while let Some((path, hidden)) = paths.recv().await {
-        let params = if path.trim().is_empty() { json!({"hidden": hidden}) } else { json!({"path": path, "hidden": hidden}) };
-        let result = client.request("_v9/fs/list", params).await.map_err(browse_error).map(|r| DirListing {
-            path: r["path"].as_str().unwrap_or("").into(),
-            parent: r["parent"].as_str().map(String::from),
-            home: r["home"].as_str().unwrap_or("").into(),
-            dirs: r["dirs"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect()).unwrap_or_default(),
-        });
-        emit.out(Out::Dir { browser: browser.clone(), result });
     }
 }
 
@@ -231,10 +173,10 @@ fn restore_method(init: &Value) -> Option<Restore> {
 /// Returns the session id and whether an earlier session came back (`None`: none was tried).
 type Opened = (AcpClient, tmpsc::UnboundedReceiver<Incoming>, String, Option<bool>, acp::Choices);
 
-async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>) -> Result<Opened, String> {
+async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>, workspace: bool) -> Result<Opened, String> {
     let (client, mut incoming) = AcpClient::new(connect_ws(link).await?);
     let rpc = |e: RpcError| e.to_string();
-    let init = client.request("initialize", acp::initialize_params("v9-client", env!("CARGO_PKG_VERSION"))).await.map_err(rpc)?;
+    let init = client.request("initialize", acp::initialize_params_with("v9-client", env!("CARGO_PKG_VERSION"), workspace)).await.map_err(rpc)?;
     let mut tried = None;
     if let (Some(old), Some(how)) = (resume, restore_method(&init)) {
         let method = if how == Restore::Resume { "session/resume" } else { "session/load" };
@@ -255,7 +197,8 @@ async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>) -> Resu
 }
 
 async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<String>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
-    let (client, mut incoming, session, restored, choices) = match open_session(&link, &cwd, resume.as_deref()).await {
+    let root = local::workspace(&cwd);
+    let (client, mut incoming, session, restored, choices) = match open_session(&link, &cwd, resume.as_deref(), root.is_some()).await {
         Ok(v) => v,
         Err(error) => return emit.event(Event::OpenFailed { thread, error }),
     };
@@ -268,9 +211,17 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
     // the agent sent before it is delivered first.
     let (done_tx, mut done_rx) = tmpsc::unbounded_channel::<Result<String, String>>();
 
+    let shells = Arc::new(Shells::default());
+    let agent_terms = Arc::new(AgentTerms::default());
     let prompt = |text: String| {
-        let (client, done_tx, session) = (client.clone(), done_tx.clone(), session.clone());
+        let (client, done_tx, session, root, emit, thread) = (client.clone(), done_tx.clone(), session.clone(), root.clone(), emit.clone(), thread.clone());
         tokio::spawn(async move {
+            // a checkpoint of the project before every prompt, so what the agent changes can be seen and undone
+            if let Some(root) = &root {
+                if let Ok(checkpoint) = git::create(root, &session, &format!("Before: {text}")).await {
+                    emit.event(Event::CheckpointCreated { thread, checkpoint: checkpoint_row(&checkpoint) });
+                }
+            }
             let result = client
                 .request("session/prompt", acp::prompt_params(&session, &text))
                 .await
@@ -291,18 +242,7 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                 false
             }
             Some(Incoming::Notification { method, params }) => {
-                if method == "_v9/terminal/output" || method == "_v9/terminal/exit" {
-                    let id = params["terminalId"].as_str().unwrap_or("").to_string();
-                    if method.ends_with("exit") {
-                        emit.event(Event::TermExit { thread: thread.clone(), id, code: params["code"].as_i64().unwrap_or(0) });
-                    } else if let Ok(data) = B64.decode(params["data"].as_str().unwrap_or("")) {
-                        emit.event(Event::TermOutput { thread: thread.clone(), id, data });
-                    }
-                } else if method == "_v9/checkpoint_created" {
-                    if let Some(cp) = checkpoint_row(&params["checkpoint"]) {
-                        emit.event(Event::CheckpointCreated { thread: thread.clone(), checkpoint: cp });
-                    }
-                } else if method == "session/update" {
+                if method == "session/update" {
                     if let Some((_, update)) = acp::parse_update(&params) {
                         if !matches!(update, Update::Other(_)) {
                             emit.event(Event::Update { thread: thread.clone(), update });
@@ -319,6 +259,18 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                         let options = p.options.into_iter().map(|o| OptionRow { id: o.id, name: o.name, kind: o.kind }).collect();
                         emit.event(Event::Permission { thread: thread.clone(), req, title: p.tool.title, options });
                     }
+                    _ if method.starts_with("fs/") || method.starts_with("terminal/") => {
+                        // the agent works on the project through the client
+                        let (client, root, terms, id) = (client.clone(), root.clone(), agent_terms.clone(), id);
+                        tokio::spawn(async move {
+                            let result = match method.as_str() {
+                                "fs/read_text_file" => local::read_text(root, params).await,
+                                "fs/write_text_file" => local::write_text(root, params).await,
+                                _ => terms.handle(&method, &params, root.as_deref()).await,
+                            };
+                            client.respond(id, result);
+                        });
+                    }
                     _ => client.respond(id, Err(RpcError::method_not_found(&method))),
                 }
                 true
@@ -332,8 +284,8 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                 None => break,
                 Some(ThreadCmd::Prompt(text)) => prompt(text),
                 Some(ThreadCmd::Ext(cmd)) => {
-                    let (client, emit, thread, session) = (client.clone(), emit.clone(), thread.clone(), session.clone());
-                    tokio::spawn(async move { run_ext(cmd, client, session, thread, emit).await });
+                    let (client, emit, thread, session, root, shells) = (client.clone(), emit.clone(), thread.clone(), session.clone(), root.clone(), shells.clone());
+                    tokio::spawn(async move { run_ext(cmd, client, session, thread, root, shells, emit).await });
                 }
                 Some(ThreadCmd::Cancel) => client.notify("session/cancel", json!({"sessionId": session})),
                 Some(ThreadCmd::Answer(req, option)) => {
@@ -363,24 +315,27 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
     }
 }
 
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
-
-fn checkpoint_row(v: &Value) -> Option<CheckpointRow> {
-    Some(CheckpointRow { id: v["id"].as_str()?.to_string(), label: v["label"].as_str().unwrap_or("").to_string(), time: v["time"].as_i64().unwrap_or(0) })
+fn checkpoint_row(c: &git::Checkpoint) -> CheckpointRow {
+    CheckpointRow { id: c.id.clone(), label: c.label.clone(), time: c.time }
 }
 
-/// The `_v9/*` extension requests. Failures become events too, so the UI can show them.
-async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, emit: Emit) {
-    let ask = |method: &'static str, mut params: Value| {
-        let client = client.clone();
-        params["sessionId"] = json!(session);
-        async move { client.request(method, params).await.map_err(|e| e.message) }
-    };
+const NO_PROJECT: &str = "Pick a project folder first: changes and checkpoints work on a folder on this computer.";
+
+/// Everything that works on the project on this computer: checkpoints, diffs and the shell in
+/// the panel. Failures become events too, so the UI can show them.
+async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, root: Option<std::path::PathBuf>, shells: Arc<Shells>, emit: Emit) {
     match cmd {
-        Cmd::TermOpen { cols, rows, .. } => match ask("_v9/terminal/open", json!({"cols": cols, "rows": rows})).await {
-            Ok(r) => emit.event(Event::TermOpened { thread, id: r["terminalId"].as_str().unwrap_or("").into(), rows, cols }),
-            Err(error) => emit.event(Event::TermFailed { thread, error }),
-        },
+        Cmd::TermOpen { cols, rows, .. } => {
+            // without a project the shell starts in the home folder
+            let dir = root.clone().or_else(dirs::home_dir).unwrap_or_else(|| "/".into());
+            match shells.open(&thread, &dir, cols, rows, emit.clone()) {
+                Ok(id) => emit.event(Event::TermOpened { thread, id, rows, cols }),
+                Err(error) => emit.event(Event::TermFailed { thread, error }),
+            }
+        }
+        Cmd::TermInput { id, data, .. } => shells.input(&id, &data),
+        Cmd::TermResize { id, cols, rows, .. } => shells.resize(&id, cols, rows),
+        Cmd::TermClose { id, .. } => shells.close(&id),
         Cmd::SetChoice { kind, via, value, .. } => {
             let (method, params) = acp::set_choice_request(&session, kind, &via, &value);
             match client.request(method, params).await {
@@ -396,54 +351,40 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, e
                 Err(e) => emit.event(Event::ChoiceFailed { thread, error: format!("Could not change that setting: {}", e.message) }),
             }
         }
-        Cmd::TermInput { id, data, .. } => client.notify("_v9/terminal/input", json!({"terminalId": id, "data": B64.encode(data)})),
-        Cmd::TermResize { id, cols, rows, .. } => client.notify("_v9/terminal/resize", json!({"terminalId": id, "cols": cols, "rows": rows})),
-        Cmd::TermClose { id, .. } => {
-            let _ = client.request("_v9/terminal/close", json!({"terminalId": id})).await;
-        }
         Cmd::Checkpoints { .. } => {
-            if let Ok(r) = ask("_v9/checkpoints", json!({})).await {
-                let list = r["checkpoints"].as_array().map(|a| a.iter().filter_map(checkpoint_row).collect()).unwrap_or_default();
-                emit.event(Event::Checkpoints { thread, list });
+            if let Some(root) = &root {
+                if let Ok(list) = git::list(root, &session).await {
+                    emit.event(Event::Checkpoints { thread, list: list.iter().map(checkpoint_row).collect() });
+                }
             }
         }
         Cmd::CreateCheckpoint { label, .. } => {
-            if let Ok(r) = ask("_v9/checkpoint/create", json!({"label": label})).await {
-                if let Some(checkpoint) = checkpoint_row(&r["checkpoint"]) {
-                    emit.event(Event::CheckpointCreated { thread, checkpoint });
+            if let Some(root) = &root {
+                if let Ok(c) = git::create(root, &session, &label).await {
+                    emit.event(Event::CheckpointCreated { thread, checkpoint: checkpoint_row(&c) });
                 }
             }
         }
         Cmd::Diff { from, to, .. } => {
-            let params = json!({"from": from.unwrap_or_else(|| "head".into()), "to": to});
-            let result = ask("_v9/diff", params).await.map(|r| DiffState {
-                files: r["files"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .map(|f| FileRow {
-                                path: f["path"].as_str().unwrap_or("").into(),
-                                status: f["status"].as_str().unwrap_or("").into(),
-                                additions: f["additions"].as_u64().unwrap_or(0),
-                                deletions: f["deletions"].as_u64().unwrap_or(0),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                patch: parse_patch(r["patch"].as_str().unwrap_or("")),
-            });
+            let result = match &root {
+                None => Err(NO_PROJECT.to_string()),
+                Some(root) => git::diff(root, &from.unwrap_or_else(|| "head".into()), to.as_deref()).await.map(|d| DiffState {
+                    files: d.files.iter().map(|f| FileRow { path: f.path.clone(), status: f.status.clone(), additions: f.additions, deletions: f.deletions }).collect(),
+                    patch: parse_patch(&d.patch),
+                }),
+            };
             emit.event(Event::Diff { thread, result });
         }
         Cmd::Restore { checkpoint, .. } => {
-            let result = ask("_v9/restore", json!({"checkpoint": checkpoint})).await.map(|r| {
-                format!("Restored {} file(s), removed {}. A safety checkpoint was taken first.", r["restored"].as_u64().unwrap_or(0), r["removed"].as_u64().unwrap_or(0))
-            });
+            let result = match &root {
+                None => Err(NO_PROJECT.to_string()),
+                Some(root) => git::restore(root, &session, &checkpoint).await.map(|r| format!("Restored {} file(s), removed {}. A safety checkpoint was taken first.", r.restored, r.removed)),
+            };
             let ok = result.is_ok();
             emit.event(Event::Restored { thread: thread.clone(), result });
-            if ok {
-                if let Ok(r) = ask("_v9/checkpoints", json!({})).await {
-                    let list = r["checkpoints"].as_array().map(|a| a.iter().filter_map(checkpoint_row).collect()).unwrap_or_default();
-                    emit.event(Event::Checkpoints { thread, list });
+            if let (true, Some(root)) = (ok, &root) {
+                if let Ok(list) = git::list(root, &session).await {
+                    emit.event(Event::Checkpoints { thread, list: list.iter().map(checkpoint_row).collect() });
                 }
             }
         }
@@ -454,13 +395,6 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, e
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_old_proxy_is_told_apart_from_a_bad_folder() {
-        assert_eq!(browse_error(RpcError::new(-32602, "unknown session")), BROWSE_UNSUPPORTED);
-        assert_eq!(browse_error(RpcError::method_not_found("_v9/fs/list")), BROWSE_UNSUPPORTED);
-        assert_eq!(browse_error(RpcError::new(-32602, "/x: No such file or directory")), "/x: No such file or directory");
-    }
 
     #[test]
     fn resume_is_preferred_over_load() {

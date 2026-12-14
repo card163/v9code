@@ -3754,6 +3754,7 @@ dependencies = [
  "base64",
  "dirs",
  "eframe",
+ "portable-pty",
  "rfd",
  "serde",
  "serde_json",
@@ -3780,9 +3781,7 @@ dependencies = [
 name = "v9-proxy"
 version = "0.1.0"
 dependencies = [
- "base64",
  "futures-util",
- "portable-pty",
  "serde",
  "serde_json",
  "tokio",

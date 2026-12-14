@@ -32,8 +32,6 @@ pub struct Config {
     pub collab_approve: bool,
     pub collab_timeout_secs: u64,
     pub max_depth: u32,
-    pub checkpoints: bool,
-    pub terminals: bool,
 }
 
 impl Config {
@@ -102,9 +100,6 @@ OPTIONS (each also readable from an env var):
     --collab-approve        let delegated agents run tools without asking  [V9_COLLAB_APPROVE]
     --collab-timeout <SEC>  give up on a delegated prompt after this long (default 600)
     --max-depth <N>         how many agents may delegate in a row (default 2)
-    --no-terminal           refuse to open shells for clients [V9_NO_TERMINAL]
-    --no-checkpoints        do not checkpoint the working tree before each prompt
-                            (the _v9/diff and _v9/restore requests still work) [V9_NO_CHECKPOINTS]
 
 Clients connect to ws://HOST:PORT/?token=TOKEN[&agent=NAME].";
 
@@ -132,14 +127,6 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
             }
             "--collab-approve" => {
                 flags.push("collab_approve");
-                continue;
-            }
-            "--no-terminal" => {
-                flags.push("no_terminal");
-                continue;
-            }
-            "--no-checkpoints" => {
-                flags.push("no_checkpoints");
                 continue;
             }
             "-h" | "--help" => return Err(String::new()),
@@ -217,8 +204,6 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         collab_approve: flag("collab_approve", "V9_COLLAB_APPROVE"),
         collab_timeout_secs: num("collab_timeout", "V9_COLLAB_TIMEOUT", 600)?,
         max_depth: num("max_depth", "V9_MAX_DEPTH", 2)? as u32,
-        checkpoints: !flag("no_checkpoints", "V9_NO_CHECKPOINTS"),
-        terminals: !flag("no_terminal", "V9_NO_TERMINAL"),
     })
 }
 

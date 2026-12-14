@@ -4,10 +4,17 @@ use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// A client with no workspace of its own: the agent keeps to its own machine.
 pub fn initialize_params(name: &str, version: &str) -> Value {
+    initialize_params_with(name, version, false)
+}
+
+/// `workspace`: the client holds the project, so it offers to read and write its files and to
+/// run commands for the agent (`fs/*` and `terminal/*`).
+pub fn initialize_params_with(name: &str, version: &str, workspace: bool) -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+        "clientCapabilities": {"fs": {"readTextFile": workspace, "writeTextFile": workspace}, "terminal": workspace},
         "clientInfo": {"name": name, "title": name, "version": version},
     })
 }

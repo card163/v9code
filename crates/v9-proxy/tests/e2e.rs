@@ -37,15 +37,13 @@ struct Chat {
     client: AcpClient,
     incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>,
     session: String,
-    /// `_v9/checkpoint_created` notifications seen while chatting.
-    created: Vec<Value>,
 }
 
 async fn open(link: ProxyLink) -> Result<Chat, String> {
     let (client, incoming) = AcpClient::new(connect_ws(&link).await?);
     client.request("initialize", acp::initialize_params("test", "0")).await.map_err(|e| e.to_string())?;
     let s = client.request("session/new", acp::new_session_params("/tmp", vec![])).await.map_err(|e| e.to_string())?;
-    Ok(Chat { client, incoming, session: s["sessionId"].as_str().unwrap().into(), created: vec![] })
+    Ok(Chat { client, incoming, session: s["sessionId"].as_str().unwrap().into() })
 }
 
 fn text_of(params: &Value) -> Option<String> {
@@ -67,7 +65,7 @@ impl Chat {
                 r = &mut done => { r.unwrap().unwrap(); break; }
                 Some(ev) = self.incoming.recv() => match ev {
                     Incoming::Notification { method, params } => {
-                        if method == "_v9/checkpoint_created" { self.created.push(params.clone()); }
+                        let _ = method;
                         out.extend(text_of(&params))
                     }
                     Incoming::Request { id, params, .. } => {
@@ -81,7 +79,7 @@ impl Chat {
             }
         }
         while let Ok(Incoming::Notification { method, params }) = self.incoming.try_recv() {
-            if method == "_v9/checkpoint_created" { self.created.push(params.clone()); }
+            let _ = method;
             out.extend(text_of(&params));
         }
         out
@@ -203,168 +201,4 @@ async fn proxies_chain_and_delegation_depth_grows() {
     let servers: Value = serde_json::from_str(&chat.say("mcp?", None).await).unwrap();
     let depth = servers[0]["headers"].as_array().unwrap().iter().find(|h| h["name"] == "x-v9-depth").unwrap()["value"].clone();
     assert_eq!(depth, "2");
-}
-
-// ---------------------------------------------------------------- checkpoints
-
-fn git_repo() -> std::path::PathBuf {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!("v9-e2e-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::create_dir_all(&dir).unwrap();
-    let run = |args: &[&str]| {
-        let ok = std::process::Command::new("git")
-            .current_dir(&dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
-            .status().unwrap().success();
-        assert!(ok, "git {args:?}");
-    };
-    run(&["init", "-q", "-b", "main"]);
-    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
-    run(&["add", "-A"]);
-    run(&["commit", "-q", "-m", "init"]);
-    dir
-}
-
-async fn open_in(p: &Proxy, cwd: &str) -> Chat {
-    let (client, incoming) = AcpClient::new(connect_ws(&ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap());
-    client.request("initialize", acp::initialize_params("test", "0")).await.unwrap();
-    let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.unwrap();
-    Chat { client, incoming, session: s["sessionId"].as_str().unwrap().into(), created: vec![] }
-}
-
-#[tokio::test]
-async fn every_prompt_is_checkpointed_and_changes_can_be_diffed_and_restored() {
-    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
-    let repo = git_repo();
-    let mut chat = open_in(&p, repo.to_str().unwrap()).await;
-    let ask = |chat: &Chat, method: &str, extra: Value| {
-        let mut params = json!({"sessionId": chat.session});
-        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let client = chat.client.clone();
-        let method = method.to_string();
-        async move { client.request(&method, params).await }
-    };
-
-    // the first prompt makes a checkpoint of the clean tree and announces it
-    assert_eq!(chat.say("echo:first", None).await, "first");
-    assert_eq!(chat.created.len(), 1);
-    assert_eq!(chat.created[0]["checkpoint"]["label"], "Before: echo:first");
-
-    // the agent "edits" the tree; the next prompt's checkpoint captures it
-    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
-    std::fs::write(repo.join("new.txt"), "n\n").unwrap();
-    chat.say("echo:second", None).await;
-
-    let list = ask(&chat, "_v9/checkpoints", json!({})).await.unwrap();
-    let cps = list["checkpoints"].as_array().unwrap();
-    assert_eq!(cps.len(), 2);
-    assert_eq!(cps[1]["label"], "Before: echo:second");
-    let (first, second) = (cps[0]["id"].as_str().unwrap().to_string(), cps[1]["id"].as_str().unwrap().to_string());
-
-    let d = ask(&chat, "_v9/diff", json!({"from": first, "to": second})).await.unwrap();
-    let mut paths: Vec<&str> = d["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
-    paths.sort();
-    assert_eq!(paths, ["a.txt", "new.txt"]);
-    assert!(d["patch"].as_str().unwrap().contains("+two"));
-
-    let r = ask(&chat, "_v9/restore", json!({"checkpoint": first})).await.unwrap();
-    assert_eq!((r["restored"].as_u64(), r["removed"].as_u64()), (Some(1), Some(1)));
-    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
-    assert!(!repo.join("new.txt").exists());
-
-    let err = ask(&chat, "_v9/diff", json!({"from": "zzz"})).await.unwrap_err();
-    assert!(err.message.contains("bad checkpoint id"), "{err}");
-    let _ = std::fs::remove_dir_all(repo);
-}
-
-#[tokio::test]
-async fn checkpoints_can_be_turned_off_and_non_repos_are_tolerated() {
-    let p = start(&["--agent", &mock_agent(), "--no-collab", "--no-checkpoints"]).await;
-    let repo = git_repo();
-    let mut chat = open_in(&p, repo.to_str().unwrap()).await;
-    chat.say("echo:x", None).await;
-    let list = chat.client.request("_v9/checkpoints", json!({"sessionId": chat.session})).await.unwrap();
-    assert!(list["checkpoints"].as_array().unwrap().is_empty());
-
-    let q = start(&["--agent", &mock_agent(), "--no-collab"]).await;
-    let mut plain = open_in(&q, "/tmp").await;
-    assert_eq!(plain.say("echo:still works", None).await, "still works");
-    let err = plain.client.request("_v9/checkpoints", json!({"sessionId": plain.session})).await.unwrap_err();
-    assert!(err.message.contains("not a git repository"), "{err}");
-    let unknown = plain.client.request("_v9/checkpoints", json!({"sessionId": "nope"})).await.unwrap_err();
-    assert!(unknown.message.contains("unknown session"));
-    let _ = std::fs::remove_dir_all(repo);
-}
-
-#[tokio::test]
-async fn a_chained_proxy_leaves_the_extensions_to_the_far_proxy() {
-    let far = start(&["--agent", &mock_agent(), "--no-collab"]).await;
-    let near = start(&["--agent", &format!("Far=ws://{}/?token={TOKEN}&agent=Mock", far.addr), "--no-collab"]).await;
-    let repo = git_repo();
-    let (client, mut rx) = AcpClient::new(connect_ws(&ProxyLink::new(near.addr.to_string(), TOKEN).agent("Far")).await.unwrap());
-    client.request("initialize", acp::initialize_params("t", "0")).await.unwrap();
-    let s = client.request("session/new", acp::new_session_params(repo.to_str().unwrap(), vec![])).await.unwrap();
-    let session = s["sessionId"].as_str().unwrap();
-    let c = client.request("_v9/checkpoint/create", json!({"sessionId": session, "label": "via chain"})).await.unwrap();
-    assert_eq!(c["checkpoint"]["label"], "via chain");
-    drop(rx.try_recv());
-    let _ = std::fs::remove_dir_all(repo);
-}
-
-// ---------------------------------------------------------------- terminals
-
-fn b64(s: &str) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.encode(s)
-}
-
-async fn terminal_output(chat: &mut Chat, want: &str) -> (String, Option<i64>) {
-    use base64::Engine as _;
-    let mut text = String::new();
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while tokio::time::Instant::now() < end {
-        let Ok(Some(Incoming::Notification { method, params })) = tokio::time::timeout(std::time::Duration::from_millis(200), chat.incoming.recv()).await else { continue };
-        match method.as_str() {
-            "_v9/terminal/output" => text.push_str(&String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(params["data"].as_str().unwrap()).unwrap())),
-            "_v9/terminal/exit" => return (text, params["code"].as_i64()),
-            _ => {}
-        }
-        if (want == "*" && !text.is_empty()) || (want != "*" && !want.is_empty() && text.contains(want)) {
-            break;
-        }
-    }
-    (text, None)
-}
-
-#[tokio::test]
-async fn a_client_can_open_and_drive_a_terminal() {
-    let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
-    let dir = std::env::temp_dir().canonicalize().unwrap();
-    let mut chat = open_in(&p, dir.to_str().unwrap()).await;
-    let r = chat.client.request("_v9/terminal/open", json!({"sessionId": chat.session, "cols": 90, "rows": 20})).await.unwrap();
-    let tid = r["terminalId"].as_str().unwrap().to_string();
-    // a shell may discard what is typed before it has started: wait for its first output
-    let _ = terminal_output(&mut chat, "*").await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    chat.client.notify("_v9/terminal/input", json!({"terminalId": tid, "data": b64("echo hi-$((20+1)); pwd\n")}));
-    let (text, _) = terminal_output(&mut chat, dir.to_str().unwrap()).await;
-    assert!(text.contains("hi-21") && text.contains(dir.to_str().unwrap()), "{text}");
-    // it keeps working next to the agent
-    assert_eq!(chat.say("echo:agent too", None).await, "agent too");
-    chat.client.notify("_v9/terminal/input", json!({"terminalId": tid, "data": b64("exit 5\n")}));
-    let (_, code) = terminal_output(&mut chat, "").await;
-    assert_eq!(code, Some(5));
-}
-
-#[tokio::test]
-async fn terminals_can_be_refused_and_need_a_known_session() {
-    let p = start(&["--agent", &mock_agent(), "--no-collab", "--no-terminal"]).await;
-    let chat = open_in(&p, "/tmp").await;
-    let err = chat.client.request("_v9/terminal/open", json!({"sessionId": chat.session})).await.unwrap_err();
-    assert!(err.message.contains("disabled"), "{err}");
-    let q = start(&["--agent", &mock_agent(), "--no-collab"]).await;
-    let chat = open_in(&q, "/tmp").await;
-    let err = chat.client.request("_v9/terminal/open", json!({"sessionId": "nope"})).await.unwrap_err();
-    assert!(err.message.contains("unknown session"), "{err}");
 }

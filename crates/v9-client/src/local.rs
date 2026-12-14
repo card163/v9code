@@ -1,0 +1,402 @@
+//! The workspace lives on this computer. The agent runs on the proxy's machine, so it reaches
+//! the project through the client, over ACP's own client methods:
+//!
+//! - `fs/read_text_file`, `fs/write_text_file`: only inside the project folder.
+//! - `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`,
+//!   `terminal/release`: commands the agent runs, started here, in the project folder.
+//!
+//! The panel terminal the user types into is a PTY here too, and checkpoints and diffs use the
+//! git repository of the project folder (see `v9_core::git`).
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
+use v9_core::rpc::RpcError;
+
+use crate::model::Event;
+use crate::runtime::Emit;
+
+/// The project folder when there is one: an existing directory that is not the filesystem root.
+pub fn workspace(cwd: &str) -> Option<PathBuf> {
+    let p = Path::new(cwd);
+    (p.is_dir() && p.parent().is_some()).then(|| p.to_path_buf())
+}
+
+/// Resolves `path` (absolute, as ACP requires) to a real location inside `root`, following
+/// symlinks, so an agent cannot read or write outside the project folder. A file that does not
+/// exist yet is resolved through its parent folder.
+pub fn resolve_in(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(root).map_err(|e| format!("project folder: {e}"))?;
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return Err(format!("{path} is not an absolute path"));
+    }
+    if p.components().any(|c| c == Component::ParentDir) {
+        return Err(format!("{path} contains .."));
+    }
+    let real = match std::fs::canonicalize(p) {
+        Ok(r) => r,
+        Err(_) => {
+            let parent = p.parent().ok_or_else(|| format!("{path} has no parent folder"))?;
+            let name = p.file_name().ok_or_else(|| format!("{path} has no file name"))?;
+            std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?.join(name)
+        }
+    };
+    if real.starts_with(&root) {
+        Ok(real)
+    } else {
+        Err(format!("{path} is outside the project folder"))
+    }
+}
+
+fn invalid(msg: impl Into<String>) -> RpcError {
+    RpcError::new(-32602, msg)
+}
+
+/// `fs/read_text_file`: `line` (1-based) and `limit` select a range of lines.
+pub async fn read_text(root: Option<PathBuf>, params: Value) -> Result<Value, RpcError> {
+    let root = root.ok_or_else(|| invalid("this thread has no project folder on the client"))?;
+    let path = params["path"].as_str().ok_or_else(|| invalid("path is required"))?.to_string();
+    let (line, limit) = (params["line"].as_u64(), params["limit"].as_u64());
+    tokio::task::spawn_blocking(move || {
+        let real = resolve_in(&root, &path).map_err(invalid)?;
+        let text = std::fs::read_to_string(&real).map_err(|e| invalid(format!("{path}: {e}")))?;
+        let content = match (line, limit) {
+            (None, None) => text,
+            _ => {
+                let skip = line.unwrap_or(1).saturating_sub(1) as usize;
+                let take = limit.map_or(usize::MAX, |l| l as usize);
+                text.split_inclusive('\n').skip(skip).take(take).collect()
+            }
+        };
+        Ok(json!({"content": content}))
+    })
+    .await
+    .map_err(|e| RpcError::internal(e.to_string()))?
+}
+
+/// `fs/write_text_file`: creates missing parent folders inside the project.
+pub async fn write_text(root: Option<PathBuf>, params: Value) -> Result<Value, RpcError> {
+    let root = root.ok_or_else(|| invalid("this thread has no project folder on the client"))?;
+    let path = params["path"].as_str().ok_or_else(|| invalid("path is required"))?.to_string();
+    let content = params["content"].as_str().ok_or_else(|| invalid("content is required"))?.to_string();
+    tokio::task::spawn_blocking(move || {
+        // make the folders first (only when the target is inside the project), then resolve for real
+        let target = Path::new(&path);
+        if let Some(parent) = target.parent() {
+            if !parent.exists() {
+                let mut up = parent;
+                while !up.exists() {
+                    up = up.parent().ok_or_else(|| invalid(format!("{path} has no existing parent")))?;
+                }
+                resolve_in(&root, &up.join("x").to_string_lossy()).map_err(invalid)?;
+                std::fs::create_dir_all(parent).map_err(|e| invalid(format!("{}: {e}", parent.display())))?;
+            }
+        }
+        let real = resolve_in(&root, &path).map_err(invalid)?;
+        std::fs::write(&real, content).map_err(|e| invalid(format!("{path}: {e}")))?;
+        Ok(json!({}))
+    })
+    .await
+    .map_err(|e| RpcError::internal(e.to_string()))?
+}
+
+// ------------------------------------------------------------------ terminals the agent runs
+
+struct AgentTerm {
+    output: Arc<Mutex<Vec<u8>>>,
+    truncated: Arc<std::sync::atomic::AtomicBool>,
+    exit: tokio::sync::watch::Receiver<Option<(Option<i32>, Option<String>)>>,
+    kill: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+/// Commands an agent asked the client to run (`terminal/*`).
+#[derive(Default)]
+pub struct AgentTerms {
+    terms: Mutex<HashMap<String, Arc<AgentTerm>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl AgentTerms {
+    pub async fn handle(&self, method: &str, params: &Value, root: Option<&Path>) -> Result<Value, RpcError> {
+        let id = params["terminalId"].as_str().unwrap_or("").to_string();
+        let get = || self.terms.lock().unwrap().get(&id).cloned().ok_or_else(|| invalid(format!("no terminal {id}")));
+        match method {
+            "terminal/create" => {
+                let root = root.ok_or_else(|| invalid("this thread has no project folder on the client"))?;
+                self.create(params, root)
+            }
+            "terminal/output" => {
+                let t = get()?;
+                let bytes = t.output.lock().unwrap().clone();
+                let exit = t.exit.borrow().clone();
+                Ok(json!({
+                    "output": String::from_utf8_lossy(&bytes),
+                    "truncated": t.truncated.load(std::sync::atomic::Ordering::Relaxed),
+                    "exitStatus": exit.map(|(code, signal)| json!({"exitCode": code, "signal": signal})),
+                }))
+            }
+            "terminal/wait_for_exit" => {
+                let t = get()?;
+                let mut rx = t.exit.clone();
+                let done = rx.wait_for(|s| s.is_some()).await.map_err(|e| RpcError::internal(e.to_string()))?.clone();
+                let (code, signal) = done.unwrap_or((None, None));
+                Ok(json!({"exitCode": code, "signal": signal}))
+            }
+            "terminal/kill" => {
+                let _ = get()?.kill.send(());
+                Ok(json!({}))
+            }
+            "terminal/release" => {
+                if let Some(t) = self.terms.lock().unwrap().remove(&id) {
+                    let _ = t.kill.send(());
+                }
+                Ok(json!({}))
+            }
+            other => Err(RpcError::method_not_found(other)),
+        }
+    }
+
+    fn create(&self, params: &Value, root: &Path) -> Result<Value, RpcError> {
+        let command = params["command"].as_str().ok_or_else(|| invalid("command is required"))?;
+        let args: Vec<String> = params["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        // a requested folder must be inside the project; none means the project folder itself
+        let cwd = match params["cwd"].as_str() {
+            Some(c) => resolve_in(root, c).map_err(invalid)?,
+            None => root.to_path_buf(),
+        };
+        let limit = params["outputByteLimit"].as_u64().unwrap_or(1 << 20) as usize;
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(&args).current_dir(&cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+        for e in params["env"].as_array().into_iter().flatten() {
+            if let (Some(k), Some(v)) = (e["name"].as_str(), e["value"].as_str()) {
+                cmd.env(k, v);
+            }
+        }
+        let mut child = cmd.spawn().map_err(|e| invalid(format!("cannot run {command}: {e}")))?;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (exit_tx, exit) = tokio::sync::watch::channel(None);
+        let (kill, mut kill_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut readers = Vec::new();
+        let mut streams: Vec<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = Vec::new();
+        if let Some(o) = child.stdout.take() {
+            streams.push(Box::new(o));
+        }
+        if let Some(e) = child.stderr.take() {
+            streams.push(Box::new(e));
+        }
+        for stream in streams {
+            let (output, truncated) = (output.clone(), truncated.clone());
+            readers.push(tokio::spawn(async move {
+                let mut stream = stream;
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut out = output.lock().unwrap();
+                    out.extend_from_slice(&buf[..n]);
+                    if out.len() > limit {
+                        // keep the end, as the spec asks; cut on a character boundary
+                        let mut cut = out.len() - limit;
+                        while cut < out.len() && (out[cut] & 0xC0) == 0x80 {
+                            cut += 1;
+                        }
+                        out.drain(..cut);
+                        truncated.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+        tokio::spawn(async move {
+            let status = tokio::select! {
+                s = child.wait() => s,
+                _ = kill_rx.recv() => {
+                    let _ = child.kill().await;
+                    child.wait().await
+                }
+            };
+            for r in readers {
+                let _ = r.await;
+            }
+            let result = match status {
+                Ok(s) => (s.code(), signal_name(&s)),
+                Err(_) => (None, None),
+            };
+            let _ = exit_tx.send(Some(result));
+        });
+        let id = format!("a{}", self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        self.terms.lock().unwrap().insert(id.clone(), Arc::new(AgentTerm { output, truncated, exit, kill }));
+        Ok(json!({"terminalId": id}))
+    }
+}
+
+#[cfg(unix)]
+fn signal_name(s: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    s.signal().map(|n| format!("SIG{n}"))
+}
+
+#[cfg(not(unix))]
+fn signal_name(_: &std::process::ExitStatus) -> Option<String> {
+    None
+}
+
+// ------------------------------------------------------------------ the shell in the panel
+
+struct Term {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
+/// Shells the user types into, as PTYs on this computer. They die with the thread's connection.
+#[derive(Default)]
+pub struct Shells {
+    terms: Arc<Mutex<HashMap<String, Term>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Shells {
+    fn size(cols: u16, rows: u16) -> PtySize {
+        PtySize { rows: rows.clamp(1, 200), cols: cols.clamp(1, 500), pixel_width: 0, pixel_height: 0 }
+    }
+
+    /// Starts `$SHELL` in `cwd` and reports its output and exit as events of `thread`.
+    pub(crate) fn open(&self, thread: &str, cwd: &Path, cols: u16, rows: u16, emit: Emit) -> Result<String, String> {
+        let pair = native_pty_system().openpty(Self::size(cols, rows)).map_err(|e| format!("cannot open a terminal: {e}"))?;
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        let mut cmd = CommandBuilder::new(&shell);
+        cmd.cwd(cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("V9_TERMINAL", "1");
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("cannot start {shell}: {e}"))?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let id = format!("t{}", self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let killer = child.clone_killer();
+        self.terms.lock().unwrap().insert(id.clone(), Term { master: pair.master, writer, killer });
+        let (tid, thread, terms) = (id.clone(), thread.to_string(), self.terms.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                emit.event(Event::TermOutput { thread: thread.clone(), id: tid.clone(), data: buf[..n].to_vec() });
+            }
+            let code = child.wait().map(|s| s.exit_code() as i64).unwrap_or(1);
+            terms.lock().unwrap().remove(&tid);
+            emit.event(Event::TermExit { thread, id: tid, code });
+        });
+        Ok(id)
+    }
+
+    pub fn input(&self, id: &str, data: &[u8]) {
+        if let Some(t) = self.terms.lock().unwrap().get_mut(id) {
+            let _ = t.writer.write_all(data).and_then(|_| t.writer.flush());
+        }
+    }
+
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) {
+        if let Some(t) = self.terms.lock().unwrap().get(id) {
+            let _ = t.master.resize(Self::size(cols, rows));
+        }
+    }
+
+    pub fn close(&self, id: &str) {
+        let removed = self.terms.lock().unwrap().remove(id);
+        if let Some(mut t) = removed {
+            let _ = t.killer.kill();
+        }
+    }
+}
+
+impl Drop for Shells {
+    fn drop(&mut self) {
+        for (_, mut t) in self.terms.lock().unwrap().drain() {
+            let _ = t.killer.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("v9-local-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    #[test]
+    fn paths_stay_inside_the_project() {
+        let root = dir("paths");
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let outside = dir("paths-outside");
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        assert!(resolve_in(&root, &s(&root.join("a.txt"))).is_ok());
+        assert!(resolve_in(&root, &s(&root.join("new/deep.txt"))).is_err(), "the parent folder must exist");
+        assert!(resolve_in(&root, &s(&root.join("new.txt"))).is_ok(), "a file that does not exist yet");
+        assert!(resolve_in(&root, &s(&outside.join("secret.txt"))).is_err());
+        assert!(resolve_in(&root, &s(&root.join("../x"))).is_err());
+        assert!(resolve_in(&root, &s(&root.join("link/secret.txt"))).is_err(), "a symlink out of the project");
+        assert!(resolve_in(&root, "relative.txt").is_err());
+        assert!(workspace(&s(&root)).is_some() && workspace("/").is_none() && workspace("/no/such/dir").is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_ranges_and_writes_inside_only() {
+        let root = dir("fs");
+        let file = root.join("f.txt");
+        std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+        let p = |x: &Path| x.to_string_lossy().to_string();
+        let r = read_text(Some(root.clone()), json!({"path": p(&file), "line": 2, "limit": 2})).await.unwrap();
+        assert_eq!(r["content"], "two\nthree\n");
+        let all = read_text(Some(root.clone()), json!({"path": p(&file)})).await.unwrap();
+        assert_eq!(all["content"], "one\ntwo\nthree\nfour\n");
+        write_text(Some(root.clone()), json!({"path": p(&root.join("sub/dir/n.txt")), "content": "hi"})).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("sub/dir/n.txt")).unwrap(), "hi");
+        let outside = std::env::temp_dir().join("v9-local-written-outside.txt");
+        let _ = std::fs::remove_file(&outside);
+        assert!(write_text(Some(root.clone()), json!({"path": p(&outside), "content": "no"})).await.is_err());
+        assert!(!outside.exists());
+        assert!(read_text(None, json!({"path": p(&file)})).await.is_err(), "no project, no access");
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_run_a_command_and_read_its_output() {
+        let root = dir("term");
+        let terms = AgentTerms::default();
+        let created = terms.handle("terminal/create", &json!({"command": "sh", "args": ["-c", "echo out; echo err >&2; pwd; exit 3"]}), Some(&root)).await.unwrap();
+        let id = created["terminalId"].as_str().unwrap().to_string();
+        let exit = terms.handle("terminal/wait_for_exit", &json!({"terminalId": id}), Some(&root)).await.unwrap();
+        assert_eq!(exit["exitCode"], 3);
+        let out = terms.handle("terminal/output", &json!({"terminalId": id}), Some(&root)).await.unwrap();
+        let text = out["output"].as_str().unwrap();
+        assert!(text.contains("out") && text.contains("err") && text.contains(root.to_str().unwrap()), "{text}");
+        assert_eq!(out["exitStatus"]["exitCode"], 3);
+        assert!(terms.handle("terminal/create", &json!({"command": "pwd", "cwd": "/"}), Some(&root)).await.is_err(), "outside the project");
+        assert!(terms.handle("terminal/create", &json!({"command": "pwd"}), None).await.is_err());
+        // a long-running command can be killed
+        let c = terms.handle("terminal/create", &json!({"command": "sleep", "args": ["30"]}), Some(&root)).await.unwrap();
+        let sid = c["terminalId"].as_str().unwrap().to_string();
+        terms.handle("terminal/kill", &json!({"terminalId": sid}), Some(&root)).await.unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), terms.handle("terminal/wait_for_exit", &json!({"terminalId": sid}), Some(&root))).await;
+        assert!(ended.is_ok(), "kill ends the command");
+        terms.handle("terminal/release", &json!({"terminalId": id}), Some(&root)).await.unwrap();
+        assert!(terms.handle("terminal/output", &json!({"terminalId": id}), Some(&root)).await.is_err());
+    }
+}

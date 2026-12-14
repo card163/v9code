@@ -4,6 +4,7 @@
 
 pub mod acp;
 pub mod client;
+pub mod git;
 pub mod link;
 pub mod net;
 pub mod rpc;

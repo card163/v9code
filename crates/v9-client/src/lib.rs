@@ -3,6 +3,7 @@
 pub mod diffview;
 pub mod i18n;
 pub mod icons;
+pub mod local;
 pub mod model;
 pub mod runtime;
 pub mod store;

@@ -183,7 +183,7 @@ fn changes_since_a_prompt_can_be_viewed_and_restored() {
 }
 
 #[test]
-fn a_terminal_runs_on_the_proxy_and_renders_in_the_model() {
+fn a_terminal_runs_on_this_computer_and_renders_in_the_model() {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.push_user(&thread, "echo:hi");
@@ -323,32 +323,69 @@ fn an_agent_that_offers_no_choices_shows_none() {
     assert!(state.thread(&thread).unwrap().choices.is_empty());
 }
 
-#[test]
-fn a_proxy_lists_folders_for_the_project_picker() {
+/// Opens a thread whose project folder is `dir` and waits until the agent is idle.
+fn open_in(dir: &std::path::Path) -> (Backend, State, String) {
     let addr = serve();
-    let backend = Backend::start(Arc::new(|| {}));
-    let root = std::env::temp_dir().join(format!("v9-browse-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("b/deep")).unwrap();
-    std::fs::create_dir_all(root.join("a")).unwrap();
-    std::fs::write(root.join("f.txt"), "x").unwrap();
-    let link = ProxyLink::new(addr.to_string(), TOKEN).agent("Mock");
-    let ask = |path: String| {
-        backend.send(Cmd::Browse { browser: "t".into(), link: link.clone(), path, hidden: false });
-        loop {
-            if let Out::Dir { result, .. } = backend.out.recv_timeout(Duration::from_secs(10)).expect("a listing") {
-                return result;
-            }
-        }
-    };
-    let top = ask(root.to_string_lossy().into()).unwrap();
-    assert_eq!(top.dirs, vec!["a", "b"], "folders only, sorted");
-    // the same connection answers the next request
-    let deeper = ask(format!("{}/b", top.path)).unwrap();
-    assert_eq!(deeper.dirs, vec!["deep"]);
-    assert_eq!(deeper.parent.as_deref(), Some(top.path.as_str()));
-    assert!(ask(format!("{}/missing", top.path)).is_err());
-    assert!(!ask(String::new()).unwrap().home.is_empty(), "an empty path means home");
-    backend.send(Cmd::BrowseClose { browser: "t".into() });
-    let _ = std::fs::remove_dir_all(&root);
+    let (backend, mut state, thread, link) = setup(addr, TOKEN);
+    state.thread_mut(&thread).unwrap().connecting = true;
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: None, resume: None });
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
+    (backend, state, thread)
+}
+
+fn say(backend: &Backend, state: &mut State, thread: &str, text: &str) -> String {
+    state.push_user(thread, text);
+    backend.send(Cmd::Prompt { thread: thread.into(), text: text.into() });
+    pump(backend, state, |s| !s.thread(thread).unwrap().busy);
+    match state.thread(thread).unwrap().items.last() {
+        Some(Item::Agent(t)) => t.clone(),
+        other => panic!("expected an agent reply, got {other:?}"),
+    }
+}
+
+fn project_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("v9-client-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(&dir).unwrap()
+}
+
+#[test]
+fn the_agent_reads_and_writes_the_project_through_the_client() {
+    let dir = project_dir("fs");
+    std::fs::write(dir.join("a.txt"), "hello from the client\n").unwrap();
+    let outside = project_dir("fs-outside");
+    std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+    let (backend, mut state, thread) = open_in(&dir);
+
+    assert_eq!(say(&backend, &mut state, &thread, &format!("fs:read:{}", dir.join("a.txt").display())), "read: hello from the client\n");
+    assert_eq!(say(&backend, &mut state, &thread, &format!("fs:write:{}:written by the agent", dir.join("out/b.txt").display())), "written");
+    assert_eq!(std::fs::read_to_string(dir.join("out/b.txt")).unwrap(), "written by the agent");
+
+    // nothing outside the project folder is reachable
+    let reply = say(&backend, &mut state, &thread, &format!("fs:read:{}", outside.join("secret.txt").display()));
+    assert!(reply.starts_with("error:") && reply.contains("outside the project folder"), "{reply}");
+    let target = outside.join("planted.txt");
+    let reply = say(&backend, &mut state, &thread, &format!("fs:write:{}:x", target.display()));
+    assert!(reply.contains("outside the project folder"), "{reply}");
+    assert!(!target.exists());
+}
+
+#[test]
+fn the_agent_runs_commands_on_this_computer_in_the_project() {
+    let dir = project_dir("cmd");
+    let (backend, mut state, thread) = open_in(&dir);
+    let reply = say(&backend, &mut state, &thread, "term:pwd; echo done >&2; exit 5");
+    assert!(reply.starts_with("exit=5 out="), "{reply}");
+    assert!(reply.contains(dir.to_str().unwrap()) && reply.contains("done"), "{reply}");
+}
+
+#[test]
+fn without_a_project_folder_the_agent_gets_no_access() {
+    // "/" is no project: the client does not offer its files or commands at all
+    let (backend, mut state, thread) = open_in(std::path::Path::new("/"));
+    let reply = say(&backend, &mut state, &thread, "fs:read:/etc/hosts");
+    assert!(reply.starts_with("error:"), "{reply}");
+    let reply = say(&backend, &mut state, &thread, "term:echo hi");
+    assert!(reply.starts_with("error:"), "{reply}");
 }

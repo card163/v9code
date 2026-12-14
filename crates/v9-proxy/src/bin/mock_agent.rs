@@ -4,6 +4,9 @@
 //!   `tool`             reports a tool call that completes
 //!   `permission`       asks permission and says what the client answered
 //!   `state?`           replies with the current mode and model
+//!   `fs:read:<path>`   reads the file through the client (`fs/read_text_file`)
+//!   `fs:write:<path>:<text>` writes it through the client (`fs/write_text_file`)
+//!   `term:<command>`   runs `sh -c <command>` through the client (`terminal/*`)
 //!   anything else      "mock: <prompt>"
 //!
 //! It offers a permission mode and a model; `--config-options` offers them as session config
@@ -45,6 +48,23 @@ fn choices(config_options: bool, mode: &str, model: &str, effort: &str) -> Value
     }
 }
 
+/// Sends a request to the client and waits for its answer (other lines are skipped).
+fn ask_client(lines: &mut impl Iterator<Item = std::io::Result<String>>, next_id: &mut u64, method: &str, params: Value) -> Result<Value, String> {
+    *next_id += 1;
+    let id = *next_id;
+    send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+    loop {
+        let Some(Ok(l)) = lines.next() else { return Err("the client went away".into()) };
+        let Ok(r) = serde_json::from_str::<Value>(&l) else { continue };
+        if r["id"] == json!(id) && r.get("method").is_none() {
+            return match r.get("error") {
+                Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
+                None => Ok(r["result"].clone()),
+            };
+        }
+    }
+}
+
 fn chunk(session: &str, text: &str) {
     update(session, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}));
 }
@@ -56,6 +76,7 @@ fn main() {
     // `--load-only`: advertise session/load but not session/resume
     let load_only = std::env::args().any(|a| a == "--load-only");
     let mut next_perm = 1000;
+    let mut next_client = 5000u64;
     let config_options = std::env::args().any(|a| a == "--config-options");
     let no_choices = std::env::args().any(|a| a == "--no-choices");
     let mut mode = "ask".to_string();
@@ -119,6 +140,30 @@ fn main() {
                     let mid = (0..=mid).rev().find(|i| rest.is_char_boundary(*i)).unwrap_or(0);
                     chunk(&session, &rest[..mid]);
                     chunk(&session, &rest[mid..]);
+                } else if let Some(path) = text.strip_prefix("fs:read:") {
+                    let said = match ask_client(&mut lines, &mut next_client, "fs/read_text_file", json!({"sessionId": session, "path": path})) {
+                        Ok(r) => format!("read: {}", r["content"].as_str().unwrap_or("")),
+                        Err(e) => format!("error: {e}"),
+                    };
+                    chunk(&session, &said);
+                } else if let Some(rest) = text.strip_prefix("fs:write:") {
+                    let (path, content) = rest.split_once(':').unwrap_or((rest, ""));
+                    let said = match ask_client(&mut lines, &mut next_client, "fs/write_text_file", json!({"sessionId": session, "path": path, "content": content})) {
+                        Ok(_) => "written".to_string(),
+                        Err(e) => format!("error: {e}"),
+                    };
+                    chunk(&session, &said);
+                } else if let Some(cmd) = text.strip_prefix("term:") {
+                    let said = (|| -> Result<String, String> {
+                        let t = ask_client(&mut lines, &mut next_client, "terminal/create", json!({"sessionId": session, "command": "sh", "args": ["-c", cmd]}))?;
+                        let tid = t["terminalId"].as_str().unwrap_or("").to_string();
+                        let exit = ask_client(&mut lines, &mut next_client, "terminal/wait_for_exit", json!({"sessionId": session, "terminalId": tid}))?;
+                        let out = ask_client(&mut lines, &mut next_client, "terminal/output", json!({"sessionId": session, "terminalId": tid}))?;
+                        let _ = ask_client(&mut lines, &mut next_client, "terminal/release", json!({"sessionId": session, "terminalId": tid}));
+                        Ok(format!("exit={} out={}", exit["exitCode"], out["output"].as_str().unwrap_or("").trim()))
+                    })()
+                    .unwrap_or_else(|e| format!("error: {e}"));
+                    chunk(&session, &said);
                 } else if text == "state?" {
                     chunk(&session, &format!("mode={mode} model={model} effort={effort}"));
                 } else if text == "mcp?" {
