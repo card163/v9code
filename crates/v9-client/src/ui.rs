@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Ma
 use crate::i18n::{self, tr, trf};
 use v9_core::acp::ChoiceKind;
 use crate::icons::{self, Icon};
+use crate::runtime::DirListing;
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
@@ -277,6 +278,13 @@ pub enum Compare {
 }
 
 #[derive(Default)]
+struct Browse {
+    listing: DirListing,
+    loading: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
 struct Draft {
     text: String,
     search: String,
@@ -294,6 +302,8 @@ pub struct App {
     add_connection: Connection,
     add_credit_model: String,
     adding_project: bool,
+    /// The folder browser inside the Add project dialog, when it is open.
+    browse: Option<Browse>,
     add_project: Project,
     dirty: bool,
     last_save: Instant,
@@ -337,6 +347,7 @@ impl App {
             add_connection: Connection::default(),
             add_credit_model: String::new(),
             adding_project: false,
+            browse: None,
             add_project: Project::default(),
             dirty: false,
             last_save: Instant::now(),
@@ -369,6 +380,18 @@ impl App {
                     };
                     self.want_diff |= refresh && self.changes_open;
                     self.state.apply(e);
+                }
+                Out::Dir { result, .. } => {
+                    if let Some(b) = self.browse.as_mut() {
+                        b.loading = false;
+                        match result {
+                            Ok(listing) => {
+                                b.error = None;
+                                b.listing = listing;
+                            }
+                            Err(e) => b.error = Some(e),
+                        }
+                    }
                 }
                 Out::Probe { connection, result } => {
                     self.probes.insert(connection, result.map(|r| format!("Connected: {r}")).unwrap_or_else(|e| format!("Failed: {e}")));
@@ -466,7 +489,14 @@ impl App {
         if d.frame == 3 && std::env::var_os("V9_DEMO_SETTINGS").is_some() {
             // look at the settings window instead of a conversation
             self.settings_open = std::env::var("V9_DEMO_PROJECT").is_err();
-            self.adding_project = std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("add");
+            let demo_project = std::env::var("V9_DEMO_PROJECT").unwrap_or_default();
+            self.adding_project = demo_project == "add" || demo_project == "browse";
+            if demo_project == "browse" {
+                if let Some(c) = self.state.connections.first() {
+                    self.browse = Some(Browse { loading: true, ..Default::default() });
+                    self.backend.send(Cmd::Browse { browser: "add_project".into(), link: c.link(), path: std::env::var("V9_DEMO_BROWSE").unwrap_or_default(), hidden: false });
+                }
+            }
             if let Ok(address) = std::env::var("V9_DEMO_ADDRESS") {
                 self.add_connection.address = address;
                 self.add_connection.token = "not-a-real-token".into();
@@ -1143,24 +1173,90 @@ impl App {
         let p = palette_of(ctx);
         let local = self.connection_for_new().and_then(|c| self.state.connection(&c).map(|c| c.is_local())).unwrap_or(false);
         let mut close = scrim(ctx, "add_project_scrim");
-        egui::Window::new(tr("Add project")).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([440.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new(tr("Add project")).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([520.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new(tr("Add project")).size(20.0).strong());
             ui.add_space(4.0);
-            ui.label(RichText::new(if local { tr("Pick a folder on this computer. Threads in the project run there.") } else { tr("Type the folder on the machine the agent runs on. Threads in the project run there.") }).small().color(p.weak));
+            ui.label(RichText::new(tr("Pick the folder the agent works in, on the machine it runs on. Threads in the project run there.")).small().color(p.weak));
             ui.add_space(10.0);
-            if local {
-                let pick = ui.add(egui::Button::new(format!("      {}", tr("Choose folder…"))).min_size(egui::vec2(ui.available_width(), 38.0)).corner_radius(10));
-                icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(pick.rect.left_center() + egui::vec2(24.0, 0.0), egui::vec2(18.0, 18.0)), p.text);
-                if pick.clicked() {
-                    let mut dialog = rfd::FileDialog::new().set_title(tr("Choose a project folder"));
-                    if let Some(home) = dirs::home_dir() {
-                        dialog = dialog.set_directory(home);
-                    }
-                    if let Some(dir) = dialog.pick_folder() {
-                        self.add_project.path = dir.to_string_lossy().into_owned();
+            let conn_link = self.connection_for_new().and_then(|c| self.state.connection(&c).map(|c| c.link()));
+            ui.horizontal(|ui| {
+                let browsing = self.browse.is_some();
+                if ui.add(egui::Button::new(format!("      {}", tr("Browse…"))).selected(browsing).min_size(egui::vec2(150.0, 36.0)).corner_radius(10)).clicked() {
+                    if browsing {
+                        self.browse = None;
+                        self.backend.send(Cmd::BrowseClose { browser: "add_project".into() });
+                    } else if let Some(link) = conn_link.clone() {
+                        self.browse = Some(Browse { loading: true, ..Default::default() });
+                        let path = self.add_project.path.trim().to_string();
+                        self.backend.send(Cmd::Browse { browser: "add_project".into(), link, path, hidden: false });
                     }
                 }
-                ui.add_space(8.0);
+                let r = ui.min_rect();
+                icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(egui::pos2(r.left() + 22.0, r.center().y), egui::vec2(18.0, 18.0)), p.text);
+                if local {
+                    // this computer's own dialog, for a proxy that runs here
+                    let native = ui.add(egui::Button::new(tr("Choose in Finder…")).min_size(egui::vec2(150.0, 36.0)).corner_radius(10));
+                    if native.clicked() {
+                        let mut dialog = rfd::FileDialog::new().set_title(tr("Choose a project folder"));
+                        if let Some(home) = dirs::home_dir() {
+                            dialog = dialog.set_directory(home);
+                        }
+                        if let Some(dir) = dialog.pick_folder() {
+                            self.add_project.path = dir.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            if self.browse.is_some() {
+                let mut go: Option<String> = None;
+                let mut choose: Option<String> = None;
+                let b = self.browse.as_ref().unwrap();
+                egui::Frame::new().fill(p.code).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let up = b.listing.parent.clone();
+                        if ui.add_enabled(up.is_some(), egui::Button::new("↑").frame(false)).on_hover_text(tr("Parent folder")).clicked() {
+                            go = up;
+                        }
+                        if ui.add_enabled(!b.listing.home.is_empty(), egui::Button::new("⌂").frame(false)).on_hover_text(tr("Home folder")).clicked() {
+                            go = Some(b.listing.home.clone());
+                        }
+                        let label = if b.loading && b.listing.path.is_empty() { tr("Loading…").to_string() } else { b.listing.path.clone() };
+                        ui.add(egui::Label::new(RichText::new(label).small().color(p.weak)).truncate());
+                    });
+                    ui.separator();
+                    if let Some(e) = &b.error {
+                        ui.label(RichText::new(e).small().color(p.bad));
+                    }
+                    egui::ScrollArea::vertical().min_scrolled_height(190.0).max_height(190.0).auto_shrink([false, false]).show(ui, |ui| {
+                        if b.listing.dirs.is_empty() && b.error.is_none() && !b.loading {
+                            ui.label(RichText::new(tr("No folders here")).small().color(p.weak));
+                        }
+                        for name in &b.listing.dirs {
+                            if menu_row(ui, Icon::Folder, name, &p) {
+                                let sep = if b.listing.path.ends_with('/') { "" } else { "/" };
+                                go = Some(format!("{}{sep}{name}", b.listing.path));
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if primary_button(ui, tr("Use this folder"), !b.listing.path.is_empty(), &p) {
+                        choose = Some(b.listing.path.clone());
+                    }
+                });
+                if let (Some(path), Some(link)) = (go, conn_link) {
+                    if let Some(b) = self.browse.as_mut() {
+                        b.loading = true;
+                    }
+                    self.backend.send(Cmd::Browse { browser: "add_project".into(), link, path, hidden: false });
+                }
+                if let Some(path) = choose {
+                    self.add_project.path = path;
+                    self.browse = None;
+                    self.backend.send(Cmd::BrowseClose { browser: "add_project".into() });
+                }
+                ui.add_space(6.0);
             }
             field(ui, &p, tr("Directory"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/to/project").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
             field(ui, &p, tr("Name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text(tr("The folder's name")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
@@ -1188,6 +1284,9 @@ impl App {
         if close {
             self.adding_project = false;
             self.add_project = Project::default();
+            if self.browse.take().is_some() {
+                self.backend.send(Cmd::BrowseClose { browser: "add_project".into() });
+            }
         }
     }
 

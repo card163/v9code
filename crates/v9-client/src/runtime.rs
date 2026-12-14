@@ -39,6 +39,10 @@ pub enum Cmd {
     TermClose { thread: String, id: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
+    /// Lists the folders of `path` (empty: the home directory) on the proxy's machine. The first
+    /// call for a `browser` id opens a connection that later calls reuse, until `BrowseClose`.
+    Browse { browser: String, link: ProxyLink, path: String, hidden: bool },
+    BrowseClose { browser: String },
     /// Changes the permission mode or the model of the session.
     SetChoice { thread: String, kind: acp::ChoiceKind, via: acp::Via, value: String },
 }
@@ -47,6 +51,16 @@ pub enum Cmd {
 pub enum Out {
     Event(Event),
     Probe { connection: String, result: Result<String, String> },
+    Dir { browser: String, result: Result<DirListing, String> },
+}
+
+/// One folder on the proxy's machine, as `_v9/fs/list` describes it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub home: String,
+    pub dirs: Vec<String>,
 }
 
 enum ThreadCmd {
@@ -94,6 +108,7 @@ impl Emit {
 
 async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
     let mut threads: HashMap<String, tmpsc::UnboundedSender<ThreadCmd>> = HashMap::new();
+    let mut browsers: HashMap<String, tmpsc::UnboundedSender<(String, bool)>> = HashMap::new();
     while let Some(cmd) = rx.recv().await {
         threads.retain(|_, t| !t.is_closed());
         match cmd {
@@ -120,6 +135,20 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Close { thread } => {
                 threads.remove(&thread);
             }
+            Cmd::Browse { browser, link, path, hidden } => {
+                browsers.retain(|_, b| !b.is_closed());
+                if let Some(b) = browsers.get(&browser) {
+                    let _ = b.send((path, hidden));
+                    continue;
+                }
+                let (tx, rx) = tmpsc::unbounded_channel();
+                let _ = tx.send((path, hidden));
+                browsers.insert(browser.clone(), tx);
+                tokio::spawn(run_browser(browser, link, rx, emit.clone()));
+            }
+            Cmd::BrowseClose { browser } => {
+                browsers.remove(&browser);
+            }
             Cmd::Probe { connection, link } => {
                 let emit = emit.clone();
                 tokio::spawn(async move {
@@ -128,6 +157,25 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
                 });
             }
         }
+    }
+}
+
+/// One connection that answers folder listings for the folder picker, until its sender is dropped.
+async fn run_browser(browser: String, link: ProxyLink, mut paths: tmpsc::UnboundedReceiver<(String, bool)>, emit: Emit) {
+    let (client, _incoming) = match connect_ws(&link).await {
+        Ok(ws) => AcpClient::new(ws),
+        Err(e) => return emit.out(Out::Dir { browser, result: Err(e) }),
+    };
+    // the receiver stays alive for as long as the connection is used
+    while let Some((path, hidden)) = paths.recv().await {
+        let params = if path.trim().is_empty() { json!({"hidden": hidden}) } else { json!({"path": path, "hidden": hidden}) };
+        let result = client.request("_v9/fs/list", params).await.map_err(|e| e.message).map(|r| DirListing {
+            path: r["path"].as_str().unwrap_or("").into(),
+            parent: r["parent"].as_str().map(String::from),
+            home: r["home"].as_str().unwrap_or("").into(),
+            dirs: r["dirs"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect()).unwrap_or_default(),
+        });
+        emit.out(Out::Dir { browser: browser.clone(), result });
     }
 }
 

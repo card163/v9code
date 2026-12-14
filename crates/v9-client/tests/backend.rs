@@ -322,3 +322,33 @@ fn an_agent_that_offers_no_choices_shows_none() {
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live && !s.thread(&thread).unwrap().busy && s.thread(&thread).unwrap().items.len() > 0);
     assert!(state.thread(&thread).unwrap().choices.is_empty());
 }
+
+#[test]
+fn a_proxy_lists_folders_for_the_project_picker() {
+    let addr = serve();
+    let backend = Backend::start(Arc::new(|| {}));
+    let root = std::env::temp_dir().join(format!("v9-browse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("b/deep")).unwrap();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("f.txt"), "x").unwrap();
+    let link = ProxyLink::new(addr.to_string(), TOKEN).agent("Mock");
+    let ask = |path: String| {
+        backend.send(Cmd::Browse { browser: "t".into(), link: link.clone(), path, hidden: false });
+        loop {
+            if let Out::Dir { result, .. } = backend.out.recv_timeout(Duration::from_secs(10)).expect("a listing") {
+                return result;
+            }
+        }
+    };
+    let top = ask(root.to_string_lossy().into()).unwrap();
+    assert_eq!(top.dirs, vec!["a", "b"], "folders only, sorted");
+    // the same connection answers the next request
+    let deeper = ask(format!("{}/b", top.path)).unwrap();
+    assert_eq!(deeper.dirs, vec!["deep"]);
+    assert_eq!(deeper.parent.as_deref(), Some(top.path.as_str()));
+    assert!(ask(format!("{}/missing", top.path)).is_err());
+    assert!(!ask(String::new()).unwrap().home.is_empty(), "an empty path means home");
+    backend.send(Cmd::BrowseClose { browser: "t".into() });
+    let _ = std::fs::remove_dir_all(&root);
+}
