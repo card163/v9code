@@ -61,6 +61,13 @@ jobs:
         run: cargo build --release --locked -p v9-proxy --bin v9-proxy --target x86_64-unknown-linux-musl
 
       - name: Package
+        env:
+          # macOS builds are signed and notarized when these repository secrets exist
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           VERSION="$TAG"
           NAME="${{ matrix.name }}"
@@ -69,6 +76,11 @@ jobs:
           case "$RUNNER_OS" in
             macOS)
               V9_VERSION="${VERSION#v}" ./assets/make-app.sh "$T/v9-client"
+              if [ -n "$APPLE_CERTIFICATE" ]; then
+                ./assets/sign-macos.sh "target/V9 Code.app" "$T/v9-proxy"
+              else
+                echo "no signing secrets: the macOS build stays unsigned"
+              fi
               ditto -c -k --keepParent "target/V9 Code.app" "dist/V9-Code-$VERSION-$NAME.zip"
               tar -czf "dist/v9-proxy-$VERSION-$NAME.tar.gz" -C "$T" v9-proxy
               ;;
@@ -111,7 +123,7 @@ jobs:
           cat > ../notes.md <<'NOTES'
           ## V9 Code
 
-          - **V9-Code-…**: the desktop client (egui). macOS: unzip and open `V9 Code.app`. The app is not signed yet: on first launch right-click it and choose Open, or run `xattr -cr "V9 Code.app"`.
+          - **V9-Code-…**: the desktop client (egui). macOS: unzip and open `V9 Code.app`. The macOS builds are signed and notarized. If a build was made without the signing secrets, macOS warns on first launch: right-click the app and choose Open, or run `xattr -cr "V9 Code.app"`.
           - **v9-proxy-…**: the ACP proxy for the machine that runs your agents (Claude, Codex, …). Run `v9-proxy --token <token> --listen 0.0.0.0:9765`, then add its address and token in the client's Settings. The Linux build is static.
           - `SHA256SUMS.txt` lists the checksums.
           NOTES

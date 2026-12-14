@@ -132,3 +132,9 @@ The client speaks English and Chinese. With no choice saved it follows the syste
 ## App icon
 
 `assets/` holds the mark (`logo.svg`) and the app icon (`icon.svg`, PNG sizes, `v9.icns`, `v9.ico`). The window uses it on every platform; on macOS run `./assets/make-app.sh` after `cargo build --release -p v9-client` to get `target/V9 Code.app` with the icon in the Dock.
+
+## Releases
+
+Push a tag like `v0.0.2` and the `Release` workflow builds the client and the proxy for macOS (Apple silicon and Intel), Linux and Windows and publishes them as a GitHub release. Run it by hand from the Actions tab (with the tag) to add platforms to an existing release.
+
+macOS builds are signed with a Developer ID certificate and notarized when these repository secrets are set (the same ones the V8 project uses): `APPLE_CERTIFICATE` (base64 of the `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`. Without them the macOS build is left unsigned.
