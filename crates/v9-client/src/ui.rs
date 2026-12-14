@@ -1677,6 +1677,7 @@ impl App {
                 }
                 let live = self.state.thread(id).is_some_and(|t| t.live);
                 let commands: Vec<(String, String)> = self.state.thread(id).map(|t| t.commands.clone()).unwrap_or_default();
+                let plugins: Vec<(String, String)> = self.state.thread(id).map(|t| t.plugins.clone()).unwrap_or_default();
                 let frame = egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8));
                 let mut popup = egui::Popup::menu(&plus).align(egui::RectAlign::TOP_START).gap(8.0).frame(frame);
                 if let Some(r) = self.box_rect {
@@ -1694,16 +1695,7 @@ impl App {
                         ui.close();
                     }
                     // the commands the agent offers, as a list to pick from
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-                    let enabled = !commands.is_empty();
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.hovered() || resp.has_focus() {
-                        ui.painter().rect_filled(rect, 8.0, p.bubble);
-                    }
-                    let ink = if enabled { p.text } else { p.weak };
-                    icons::paint(ui.painter(), Icon::Slash, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
-                    ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, tr("Slash commands"), egui::TextStyle::Body.resolve(ui.style()), ink);
-                    icons::paint(ui.painter(), Icon::ChevronRight, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+                    let (resp, enabled) = submenu_row(ui, Icon::Slash, tr("Slash commands"), !commands.is_empty(), p);
                     if enabled {
                         egui::Popup::menu(&resp).align(egui::RectAlign::RIGHT_START).show(|ui| {
                             ui.set_width(320.0);
@@ -1719,6 +1711,25 @@ impl App {
                                     }
                                 }
                             });
+                        });
+                    }
+                    // what the proxy attached to this session (tool servers)
+                    let (resp, enabled) = submenu_row(ui, Icon::Plug, tr("Plugins"), !plugins.is_empty(), p);
+                    if enabled {
+                        egui::Popup::menu(&resp).align(egui::RectAlign::RIGHT_START).show(|ui| {
+                            ui.set_width(300.0);
+                            for (name, desc) in &plugins {
+                                let title = match name.as_str() {
+                                    "v9-workspace" => tr("This computer").to_string(),
+                                    "v9-collab" => tr("Other agents").to_string(),
+                                    other => other.to_string(),
+                                };
+                                ui.label(RichText::new(title).strong());
+                                if !desc.is_empty() {
+                                    ui.label(RichText::new(tr(desc)).small().color(p.weak));
+                                }
+                                ui.add_space(6.0);
+                            }
                         });
                     }
                     if !start {
@@ -2464,6 +2475,20 @@ fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, credits: bool, c
 /// A roomy menu row with an icon, for actions rather than choices.
 fn menu_row(ui: &mut egui::Ui, icon: Icon, text: &str, p: &theme::Palette) -> bool {
     menu_row_with(ui, icon, text, "", p)
+}
+
+/// A row that opens a submenu to its right; greyed out (and returning `false`) when `enabled` is not set.
+fn submenu_row(ui: &mut egui::Ui, icon: Icon, text: &str, enabled: bool, p: &theme::Palette) -> (egui::Response, bool) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, 8.0, p.bubble);
+    }
+    let ink = if enabled { p.text } else { p.weak };
+    icons::paint(ui.painter(), icon, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+    ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), ink);
+    icons::paint(ui.painter(), Icon::ChevronRight, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+    (resp, enabled)
 }
 
 /// A menu row with a keyboard hint at its right edge.

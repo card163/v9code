@@ -30,6 +30,8 @@ pub enum Icon {
     EyeOff,
     /// A paperclip: add files.
     Attach,
+    /// A plug: plugins and tool servers.
+    Plug,
     /// A square with a slash: slash commands.
     Slash,
 }
@@ -119,6 +121,15 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             path.push((2.8, 1.5));
             let pts: Vec<Pos2> = path.iter().map(|&(x, y)| at(x * cs - y * sn, x * sn + y * cs)).collect();
             line(p, &pts, s);
+        }
+        Icon::Plug => {
+            // two prongs, a body and a cord, tilted
+            let (sn, cs) = 45f32.to_radians().sin_cos();
+            let r = |x: f32, y: f32| at(x * cs - y * sn, x * sn + y * cs);
+            line(p, &[r(-2.5, -7.0), r(-2.5, -3.5)], s);
+            line(p, &[r(2.5, -7.0), r(2.5, -3.5)], s);
+            line(p, &[r(-4.5, -3.5), r(4.5, -3.5), r(4.5, 1.5), r(2.5, 4.0), r(-2.5, 4.0), r(-4.5, 1.5), r(-4.5, -3.5)], s);
+            line(p, &[r(0.0, 4.0), r(0.0, 8.0)], s);
         }
         Icon::Slash => {
             line(p, &[at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0), at(-6.0, -6.0)], s);

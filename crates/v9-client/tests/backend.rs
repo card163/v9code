@@ -406,6 +406,9 @@ fn an_agent_on_the_proxy_reaches_the_project_on_this_computer_through_the_bridge
     }
     assert!(tools.contains(&"WebFetch"));
     assert!(meta["systemPrompt"]["append"].as_str().unwrap().contains(dir.to_str().unwrap()));
+    // and the client can list what was attached
+    let plugins: Vec<String> = state.thread(&thread).unwrap().plugins.iter().map(|(n, _)| n.clone()).collect();
+    assert!(plugins.contains(&"v9-workspace".to_string()), "{plugins:?}");
 
     // relative paths mean the project folder on this computer
     assert_eq!(say(&backend, &mut state, &thread, r#"mcpcall:read_file:{"path":"a.txt"}"#), "alpha\nbeta\n");

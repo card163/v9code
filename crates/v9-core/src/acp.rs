@@ -212,6 +212,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_the_plugins_a_proxy_attached() {
+        let r = json!({"sessionId":"s","_meta":{"v9":{"plugins":[{"name":"a","description":"d"},{"name":"b"}]}}});
+        assert_eq!(parse_plugins(&r), vec![("a".to_string(), "d".to_string()), ("b".to_string(), String::new())]);
+        assert!(parse_plugins(&json!({})).is_empty());
+    }
+
+    #[test]
     fn prompt_with_images_adds_image_blocks() {
         let img = Image { mime_type: "image/png".into(), data: "AAAA".into() };
         let v = prompt_params_with("s", "look", std::slice::from_ref(&img));
@@ -333,6 +340,14 @@ impl Choices {
 /// Reads the mode and model an agent offers from a `session/new`, `session/load` or
 /// `session/resume` result (or a `{"configOptions": [...]}` wrapper). Session config options
 /// win; the older `modes` / `models` fields fill what they leave out.
+/// What the proxy attached to a session (`result._meta.v9.plugins`): name and description of each.
+pub fn parse_plugins(result: &Value) -> Vec<(String, String)> {
+    result["_meta"]["v9"]["plugins"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| Some((p["name"].as_str()?.to_string(), p["description"].as_str().unwrap_or("").to_string()))).collect())
+        .unwrap_or_default()
+}
+
 pub fn parse_choices(result: &Value) -> Choices {
     let mut out = Choices::default();
     for opt in result.get("configOptions").and_then(Value::as_array).into_iter().flatten() {

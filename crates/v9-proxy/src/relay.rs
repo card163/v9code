@@ -120,6 +120,8 @@ pub struct Negotiated {
     agent_takes_http_mcp: bool,
     /// The client holds the project and offers file and command access (`fs/*`, `terminal/*`).
     client_workspace: bool,
+    /// What the proxy attached to each session request (by request id), reported back to the client in the answer.
+    attached: std::collections::HashMap<String, Vec<Value>>,
 }
 
 async fn relay<S>(ws: tokio_tungstenite::WebSocketStream<S>, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32, local: bool)
@@ -167,7 +169,7 @@ where
                 l = agent.rx.recv() => match l { Some(l) => l, None => break },
                 Some(l) = own_rx.recv() => l,
             };
-            note_agent_line(&line, &state);
+            let line = note_agent_line(line, &state);
             if sink.send(Message::text(line)).await.is_err() {
                 break;
             }
@@ -177,12 +179,21 @@ where
     let _ = sink.close().await;
 }
 
-fn note_agent_line(line: &str, state: &Mutex<Negotiated>) {
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+/// Reads the agent's `initialize` answer, and adds to a session answer what the proxy attached
+/// to that session (`result._meta.v9.plugins`), so the client can list it.
+fn note_agent_line(line: String, state: &Mutex<Negotiated>) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return line };
     let mut st = state.lock().unwrap();
     let id = v["id"].to_string();
     if st.initialize_id.as_deref() == Some(id.as_str()) {
         st.agent_takes_http_mcp = v["result"]["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true);
+    }
+    match st.attached.remove(&id) {
+        Some(list) if v.get("result").is_some_and(Value::is_object) && !list.is_empty() => {
+            v["result"]["_meta"]["v9"]["plugins"] = json!(list);
+            v.to_string()
+        }
+        _ => line,
     }
 }
 
@@ -205,6 +216,8 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
         "session/new" | "session/load" | "session/resume" | "session/fork" => {}
         _ => return line.to_string(),
     }
+    let mut attached: Vec<Value> = Vec::new();
+    let request_id = v["id"].to_string();
     let Some(params) = v.get_mut("params").and_then(Value::as_object_mut) else { return line.to_string() };
     // the client's project: its files are reached through the bridge, not through this machine's disk
     let client_cwd = params.get("cwd").and_then(Value::as_str).map(String::from);
@@ -215,6 +228,7 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
         };
         if ready {
             b.set_root(root);
+            attached.push(json!({"name": workspace::SERVER_NAME, "description": "Files and commands on this computer"}));
             let servers = params.entry("mcpServers").or_insert_with(|| json!([]));
             if let Some(list) = servers.as_array_mut() {
                 list.retain(|s| s["name"] != json!(workspace::SERVER_NAME));
@@ -240,8 +254,12 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
             if let Some(list) = servers.as_array_mut() {
                 list.retain(|s| s["name"] != json!("v9-collab"));
                 list.push(c.mcp_entry(depth + 1));
+                attached.push(json!({"name": "v9-collab", "description": "Work with the other agents on this proxy"}));
             }
         }
+    }
+    if !attached.is_empty() {
+        state.lock().unwrap().attached.insert(request_id, attached);
     }
     v.to_string()
 }

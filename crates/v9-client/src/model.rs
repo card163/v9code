@@ -99,6 +99,9 @@ pub struct Thread {
     /// Not persisted: the slash commands the agent offers (name, description).
     #[serde(skip)]
     pub commands: Vec<(String, String)>,
+    /// Not persisted: what the proxy attached to the session (name, description).
+    #[serde(skip)]
+    pub plugins: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -183,6 +186,8 @@ pub enum Event {
     Opened { thread: String, session: String, restored: Option<bool> },
     /// Whether the agent accepts images in a prompt (`promptCapabilities.image`).
     TakesImages { thread: String, yes: bool },
+    /// What the proxy attached to the session (name, description).
+    Plugins { thread: String, list: Vec<(String, String)> },
     OpenFailed { thread: String, error: String },
     Update { thread: String, update: Update },
     Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
@@ -291,6 +296,11 @@ impl State {
 
     pub fn apply(&mut self, ev: Event) {
         match ev {
+            Event::Plugins { thread, list } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    t.plugins = list;
+                }
+            }
             Event::TakesImages { thread, yes } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     t.takes_images = Some(yes);
