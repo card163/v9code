@@ -498,10 +498,12 @@ mod tests {
         s.set_credit_model("fable", "Fable 5.2", true);
         assert_eq!(s.credit_models, vec!["fable"]);
         assert!(s.needs_credits(&opt("fable", "Fable 5.2", false)));
-        assert!(s.needs_credits(&opt("other", "FABLE 5.2", false)), "matches the name too, in any case");
+        assert!(s.needs_credits(&opt("FABLE", "x", false)), "matches the id in any case");
+        s.set_credit_model("Haiku 5.5", "Haiku 5.5", true);
+        assert!(s.needs_credits(&opt("haiku", "haiku 5.5", false)), "a name typed by hand matches the name in any case");
         assert!(s.needs_credits(&opt("x", "X", true)), "the agent's own mark counts");
         s.set_credit_model("fable", "Fable 5.2", false);
-        assert!(s.credit_models.is_empty());
+        assert_eq!(s.credit_models, vec!["Haiku 5.5"]);
         let offered = parse_choices(&serde_json::json!({"configOptions": [{"id": "model", "category": "model", "currentValue": "a", "options": [{"value": "a", "name": "A"}]}]}));
         s.apply(Event::Choices { thread: id.clone(), choices: offered.clone() });
         s.apply(Event::Choices { thread: id, choices: offered });
