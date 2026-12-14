@@ -932,11 +932,14 @@ impl App {
 
     fn restore_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some((_, _, label)) = &self.confirm_restore else { return };
-        egui::Window::new("Restore files?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        if scrim(ctx, "restore_scrim") {
+            actions.push(Action::CancelRestore);
+        }
+        egui::Window::new("Restore files?").order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(format!("Put the working tree back to \u{201c}{label}\u{201d}."));
             ui.label("Edited files are rewritten and files created since are deleted. A safety checkpoint is taken first, so this can be undone.");
             ui.horizontal(|ui| {
-                if ui.button("Restore").clicked() {
+                if primary_button(ui, "Restore", true, &palette_of(ctx)) {
                     actions.push(Action::ConfirmRestore);
                 }
                 if ui.button("Cancel").clicked() {
@@ -958,7 +961,7 @@ impl App {
                     if self.state.connections.is_empty() {
                         ui.label(RichText::new("Add a connection first: the proxy address and its access token.").color(p.weak));
                         ui.add_space(8.0);
-                        if ui.add(egui::Button::new(RichText::new("Add a connection").color(Color32::WHITE)).fill(p.accent).min_size(egui::vec2(0.0, 34.0))).clicked() {
+                        if primary_button(ui, "Add a connection", true, &p) {
                             self.settings_open = true;
                         }
                     } else {
@@ -1130,7 +1133,10 @@ impl App {
         let mut probe: Option<String> = None;
         let frame = egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20)).shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(60) });
         let height = (ctx.content_rect().height() - 120.0).clamp(240.0, 700.0);
-        egui::Window::new("Settings").title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([560.0, height]).collapsible(false).show(ctx, |ui| {
+        if scrim(ctx, "settings_scrim") {
+            open = false;
+        }
+        egui::Window::new("Settings").order(egui::Order::Foreground).title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([560.0, height]).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Settings").size(22.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1141,7 +1147,7 @@ impl App {
             });
             ui.add_space(8.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(ui.available_width() - 12.0);
                 section(ui, &p, "Connections", "Each connection is a V9 proxy address plus its access token.");
                 let mut remove = None;
                 for c in &self.state.connections {
@@ -1200,7 +1206,7 @@ impl App {
                     let c = &self.add_connection;
                     let ok = !c.address.trim().is_empty() && !c.token.is_empty();
                     ui.add_space(4.0);
-                    if ui.add_enabled(ok, egui::Button::new(RichText::new("Add connection").color(Color32::WHITE)).fill(if ok { p.accent } else { p.line })).clicked() {
+                    if primary_button(ui, "Add connection", ok, &p) {
                         let mut c = std::mem::take(&mut self.add_connection);
                         c.id = new_id();
                         c.address = c.address.trim().to_string();
@@ -1238,7 +1244,7 @@ impl App {
                     field(ui, &p, "Directory", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/on/the/agent/machine").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     let ok = !self.add_project.path.trim().is_empty();
                     ui.add_space(4.0);
-                    if ui.add_enabled(ok, egui::Button::new(RichText::new("Add project").color(Color32::WHITE)).fill(if ok { p.accent } else { p.line })).clicked() {
+                    if primary_button(ui, "Add project", ok, &p) {
                         let mut pr = std::mem::take(&mut self.add_project);
                         pr.id = new_id();
                         pr.path = pr.path.trim().to_string();
@@ -1286,6 +1292,29 @@ pub fn apply_theme(ctx: &egui::Context, pref: &str) {
         "dark" => egui::ThemePreference::Dark,
         _ => egui::ThemePreference::System,
     });
+}
+
+/// The filled call-to-action button; true when clicked. A disabled one is drawn by hand so its
+/// text stays readable: muted fill, muted but clear text, no click.
+fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, p: &theme::Palette) -> bool {
+    let (fill, color) = if enabled { (p.accent, Color32::WHITE) } else { (p.bubble, p.weak) };
+    let r = ui.add(egui::Button::new(RichText::new(text).color(color).strong()).fill(fill).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 32.0)).sense(if enabled { egui::Sense::click() } else { egui::Sense::hover() }));
+    if enabled {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    } else {
+        false
+    }
+}
+
+/// Dims everything behind a modal. Returns true when the dimmed area is clicked.
+fn scrim(ctx: &egui::Context, id: &str) -> bool {
+    let dark = ctx.global_style().visuals.dark_mode;
+    let rect = ctx.content_rect();
+    egui::Area::new(egui::Id::new(id)).order(egui::Order::Middle).fixed_pos(rect.min).show(ctx, |ui| {
+        let (r, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
+        ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if dark { 150 } else { 90 }));
+        resp.clicked()
+    }).inner
 }
 
 fn section(ui: &mut egui::Ui, p: &theme::Palette, title: &str, hint: &str) {
