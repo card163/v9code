@@ -13,11 +13,11 @@ their own sign-in flows, V9 Code talks to an
 ws://HOST:PORT/?token=TOKEN[&agent=NAME]
 ```
 
-| Field | Meaning |
-|---|---|
-| Proxy address | `host:port` of the proxy, or a full `ws://` / `wss://` URL |
-| Access token | Sent as the `token` query parameter; stored as a secret on the host, never in arguments |
-| Agent name | Optional. Picks one agent on the proxy; blank uses the proxy default |
+| Field         | Meaning                                                                                 |
+| ------------- | --------------------------------------------------------------------------------------- |
+| Proxy address | `host:port` of the proxy, or a full `ws://` / `wss://` URL                              |
+| Access token  | Sent as the `token` query parameter; stored as a secret on the host, never in arguments |
+| Agent name    | Optional. Picks one agent on the proxy; blank uses the proxy default                    |
 
 Each provider instance in **Settings → Providers → Add** is one proxy + token + agent name.
 Add several instances to reach several agents or several machines.
