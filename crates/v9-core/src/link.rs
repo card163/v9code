@@ -55,11 +55,32 @@ impl ProxyLink {
     }
 }
 
-fn base_url(address: &str) -> Result<String, String> {
+/// Catches an address that cannot work before a connection is tried: an empty one, or one with a
+/// colon but no valid port (`47.84.90.121:`), which would otherwise fail deep in the handshake.
+pub fn check_address(address: &str) -> Result<(), String> {
     let a = address.trim().trim_end_matches('/');
     if a.is_empty() {
         return Err("the proxy address is empty".into());
     }
+    let rest = a.split_once("://").map_or(a, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("no host in {a}"));
+    }
+    // the port is what follows the last colon, unless that colon sits inside an IPv6 bracket
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, port)) if !(authority.starts_with('[') && !h.ends_with(']')) => (h, Some(port)),
+        _ => (authority, None),
+    };
+    if port.is_some_and(|p| p.parse::<u16>().is_err()) {
+        return Err(format!("the address needs a port after the colon, like {host}:9765"));
+    }
+    Ok(())
+}
+
+fn base_url(address: &str) -> Result<String, String> {
+    check_address(address)?;
+    let a = address.trim().trim_end_matches('/');
     if a.starts_with("ws://") || a.starts_with("wss://") {
         return Ok(a.to_string());
     }
@@ -72,6 +93,17 @@ fn base_url(address: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_without_a_usable_port_are_refused() {
+        for bad in ["47.84.90.121:", "host:abc", "host:99999", "[::1]:", "ws://h:", ""] {
+            assert!(ProxyLink::new(bad, "t").url().is_err(), "{bad}");
+        }
+        for ok in ["47.84.90.121:9765", "host", "ws://host:1/", "wss://host/path", "[::1]:8765", " host:8765 "] {
+            assert!(ProxyLink::new(ok, "t").url().is_ok(), "{ok}");
+        }
+        assert!(check_address("47.84.90.121:").unwrap_err().contains("port"));
+    }
 
     #[test]
     fn builds_and_parses_urls() {

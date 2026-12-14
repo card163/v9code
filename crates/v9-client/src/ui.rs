@@ -464,6 +464,10 @@ impl App {
         if d.frame == 3 && std::env::var_os("V9_DEMO_SETTINGS").is_some() {
             // look at the settings window instead of a conversation
             self.settings_open = true;
+            if let Ok(address) = std::env::var("V9_DEMO_ADDRESS") {
+                self.add_connection.address = address;
+                self.add_connection.token = "not-a-real-token".into();
+            }
             d.sent = d.prompts.len();
             d.typed = true;
             d.frame = 40;
@@ -1416,13 +1420,21 @@ impl App {
                 icons::header(RichText::new(tr("Add a connection")).strong()).default_open(self.state.connections.is_empty()).show(ui, |ui| {
                     field(ui, &p, tr("Name"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text(tr("Home server")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     field(ui, &p, tr("Address"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    // say why an address cannot work as soon as it is typed, not after a failed handshake
+                    let address_error = if self.add_connection.address.trim().is_empty() { None } else { v9_core::link::check_address(&self.add_connection.address).err() };
+                    if let Some(e) = &address_error {
+                        ui.label(RichText::new(i18n::address_error(e)).small().color(p.bad));
+                    }
                     field(ui, &p, tr("Access token"), |ui| {
-                        let shown = ui.ctx().data(|d| d.get_temp::<bool>(ui.make_persistent_id("show_token"))).unwrap_or(false);
+                        // one id for reading and writing: a child `ui` would hand out a different one each side
+                        let key = egui::Id::NULL.with("show_token");
+                        let shown = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
                         ui.horizontal(|ui| {
-                            let w = ui.available_width() - 58.0;
+                            let w = ui.available_width() - 40.0;
                             let r = ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6)));
-                            if ui.add(egui::Button::new(RichText::new(if shown { tr("Hide") } else { tr("Show") }).small()).frame(false)).clicked() {
-                                ui.ctx().data_mut(|d| d.insert_temp(ui.make_persistent_id("show_token"), !shown));
+                            let tip = if shown { tr("Hide token") } else { tr("Show token") };
+                            if icons::button(ui, if shown { Icon::EyeOff } else { Icon::Eye }, tip, false, &p).clicked() {
+                                ui.ctx().data_mut(|d| d.insert_temp(key, !shown));
                             }
                             r
                         })
@@ -1430,7 +1442,7 @@ impl App {
                     });
                     field(ui, &p, tr("Agent name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     let c = &self.add_connection;
-                    let ok = !c.address.trim().is_empty() && !c.token.is_empty();
+                    let ok = !c.address.trim().is_empty() && !c.token.is_empty() && address_error.is_none();
                     ui.add_space(4.0);
                     if primary_button(ui, tr("Add connection"), ok, &p) {
                         let mut c = std::mem::take(&mut self.add_connection);

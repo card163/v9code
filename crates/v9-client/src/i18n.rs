@@ -66,6 +66,14 @@ pub fn tr(text: &str) -> &str {
     }
 }
 
+/// An address problem found by `v9_core::link::check_address`, in the current language.
+pub fn address_error(e: &str) -> String {
+    match e.strip_prefix("the address needs a port after the colon, like ") {
+        Some(example) => trf("The address needs a port after the colon, like {}", &[example]),
+        None => e.to_string(),
+    }
+}
+
 /// Like [`tr`] for a template with `{}` placeholders, filled in order.
 pub fn trf(template: &str, args: &[&str]) -> String {
     let mut out = String::new();
@@ -184,6 +192,9 @@ fn zh(text: &str) -> Option<&'static str> {
         "More models" => "更多模型",
         "Effort" => "推理强度",
         "Usage credits" => "用量额度",
+        "The address needs a port after the colon, like {}" => "冒号后面需要写端口，例如 {}",
+        "Show token" => "显示令牌",
+        "Hide token" => "隐藏令牌",
         "Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu." => "勾选会消耗付费用量额度的模型，它们在模型菜单里会带“需要用量额度”标签。",
         "Models appear here once a connection has offered them." => "连接提供模型后会显示在这里。",
         "Model id or name" => "模型 ID 或名称",

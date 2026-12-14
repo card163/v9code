@@ -24,6 +24,10 @@ pub enum Icon {
     ArrowDown,
     Trash,
     Refresh,
+    /// A token is hidden (shows an open eye: click to reveal).
+    Eye,
+    /// A token is visible (shows a struck-through eye: click to hide).
+    EyeOff,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -99,6 +103,24 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(-6.0, -4.0), at(6.0, -4.0)], s);
             line(p, &[at(-2.0, -4.0), at(-2.0, -6.0), at(2.0, -6.0), at(2.0, -4.0)], s);
             line(p, &[at(-4.5, -4.0), at(-3.8, 6.0), at(3.8, 6.0), at(4.5, -4.0)], s);
+        }
+        Icon::Eye | Icon::EyeOff => {
+            // an almond made of two arcs, with a pupil
+            let (w, h) = (7.5, 4.6);
+            let top: Vec<Pos2> = (0..=12).map(|k| {
+                let t = k as f32 / 12.0;
+                at(-w + 2.0 * w * t, -h * 4.0 * t * (1.0 - t))
+            }).collect();
+            let bottom: Vec<Pos2> = (0..=12).map(|k| {
+                let t = k as f32 / 12.0;
+                at(-w + 2.0 * w * t, h * 4.0 * t * (1.0 - t))
+            }).collect();
+            line(p, &top, s);
+            line(p, &bottom, s);
+            p.circle_stroke(at(0.0, 0.0), 2.2, s);
+            if icon == Icon::EyeOff {
+                line(p, &[at(-6.5, 6.0), at(6.5, -6.0)], s);
+            }
         }
         Icon::Refresh => {
             let mut pts = Vec::new();
