@@ -561,7 +561,7 @@ export function AddProviderInstanceDialog({
                             onChange={setConfigDraft}
                             environmentId={environmentId}
                           />
-                          {isLocalAcp ? (
+                          {isLocalAcp && configDraft.source !== "proxy" ? (
                             <ProviderEnvironmentSection
                               environment={localEnvironment}
                               onChange={setLocalEnvironment}

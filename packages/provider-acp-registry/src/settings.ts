@@ -74,9 +74,7 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
         title: "Authentication method",
-        description:
-          "Optional ACP authentication method ID. By default, the first agent-managed method is selected.",
-        providerSettingsForm: { placeholder: "auto", clearWhenEmpty: "omit" },
+        providerSettingsForm: { hidden: true },
       }),
     ),
     distribution: AcpRegistryDistributionPreference.pipe(
@@ -89,7 +87,7 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
     ),
   },
   {
-    order: ["source", "proxyUrl", "proxyToken", "proxyAgent", "authMethodId"],
+    order: ["source", "proxyUrl", "proxyToken", "proxyAgent"],
   },
 );
 export type AcpRegistrySettings = typeof AcpRegistrySettings.Type;
