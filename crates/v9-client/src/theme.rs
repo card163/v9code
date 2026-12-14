@@ -24,37 +24,39 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 }
 
 pub fn palette(dark: bool) -> Palette {
+    // Cool slate neutrals with an ink-blue accent: the diff greens and reds stay the only
+    // warm/green colours on screen, so state is never confused with decoration.
     if dark {
         Palette {
-            bg: rgb(38, 38, 36),
-            side: rgb(31, 30, 29),
-            bubble: rgb(58, 57, 53),
-            card: rgb(48, 48, 46),
-            line: rgb(64, 63, 59),
-            text: rgb(236, 234, 226),
-            weak: rgb(156, 154, 144),
-            accent: rgb(217, 119, 87),
-            code: rgb(30, 30, 29),
-            ok: rgb(98, 186, 128),
-            bad: rgb(226, 110, 98),
-            warn_fill: rgb(62, 52, 30),
-            warn_line: rgb(120, 98, 52),
+            bg: rgb(22, 26, 34),
+            side: rgb(17, 20, 27),
+            bubble: rgb(40, 46, 60),
+            card: rgb(30, 35, 46),
+            line: rgb(46, 53, 68),
+            text: rgb(226, 231, 240),
+            weak: rgb(138, 148, 166),
+            accent: rgb(96, 128, 240),
+            code: rgb(14, 17, 24),
+            ok: rgb(86, 196, 150),
+            bad: rgb(240, 112, 120),
+            warn_fill: rgb(58, 50, 30),
+            warn_line: rgb(120, 100, 56),
         }
     } else {
         Palette {
-            bg: rgb(250, 249, 245),
-            side: rgb(240, 238, 230),
-            bubble: rgb(236, 233, 223),
+            bg: rgb(247, 248, 250),
+            side: rgb(236, 239, 245),
+            bubble: rgb(226, 231, 240),
             card: rgb(255, 255, 255),
-            line: rgb(227, 224, 213),
-            text: rgb(43, 42, 38),
-            weak: rgb(122, 119, 108),
-            accent: rgb(201, 100, 66),
-            code: rgb(241, 239, 231),
-            ok: rgb(63, 143, 90),
-            bad: rgb(192, 70, 58),
-            warn_fill: rgb(251, 241, 220),
-            warn_line: rgb(232, 208, 156),
+            line: rgb(215, 221, 232),
+            text: rgb(26, 32, 44),
+            weak: rgb(98, 108, 126),
+            accent: rgb(47, 91, 230),
+            code: rgb(239, 242, 248),
+            ok: rgb(30, 138, 98),
+            bad: rgb(200, 58, 68),
+            warn_fill: rgb(253, 244, 222),
+            warn_line: rgb(232, 208, 150),
         }
     }
 }

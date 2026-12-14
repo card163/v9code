@@ -632,7 +632,7 @@ impl App {
             } else {
                 let name = conn.as_deref().and_then(|c| self.state.connection(c)).map(|c| c.name.clone()).unwrap_or_default();
                 let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone()).unwrap_or_else(|| "no project".into());
-                ui.label(RichText::new(format!("{name} · {project}")).small().color(p.weak));
+                ui.label(RichText::new(format!("{name}, {project}")).small().color(p.weak));
             }
             ui.add_space(6.0);
             let search = ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text("Search threads").desired_width(f32::INFINITY).margin(Margin { left: 32, right: 28, top: 7, bottom: 7 }));
@@ -1075,7 +1075,7 @@ impl App {
             ui.horizontal(|ui| {
                 let conn_id = if start { self.connection_for_new() } else { self.state.thread(id).map(|t| t.connection.clone()) };
                 if let Some(c) = conn_id.as_deref().and_then(|c| self.state.connection(c)) {
-                    let agent = if c.agent.is_empty() { c.name.clone() } else { format!("{} · {}", c.name, c.agent) };
+                    let agent = if c.agent.is_empty() { c.name.clone() } else { format!("{}, {}", c.name, c.agent) };
                     ui.label(RichText::new(agent).small().color(p.weak));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1109,13 +1109,13 @@ impl App {
             actions.push(if start { Action::StartThread } else { Action::Send(id.to_string()) });
         }
         if let Some(t) = self.state.thread(id) {
-            let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else if t.session.is_some() { "not connected · resumes on your next message" } else { "not connected" };
+            let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else if t.session.is_some() { "not connected. Resumes on your next message" } else { "not connected" };
             let color = if t.live { p.ok } else { p.weak };
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 3.5, color);
-                let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| format!("  ·  {}", p.path)).unwrap_or_default();
+                let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| format!("   {}", p.path)).unwrap_or_default();
                 ui.add(egui::Label::new(RichText::new(format!("{status}{project}")).small().color(p.weak)).truncate());
             });
         }
@@ -1158,7 +1158,7 @@ impl App {
                             dot(ui, color, result.is_some());
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&c.name).strong());
-                                let agent = if c.agent.is_empty() { String::new() } else { format!("  ·  agent {}", c.agent) };
+                                let agent = if c.agent.is_empty() { String::new() } else { format!(", agent {}", c.agent) };
                                 ui.label(RichText::new(format!("{}{agent}", c.address)).small().color(p.weak));
                                 if let Some(r) = result {
                                     ui.label(RichText::new(r.as_str()).small().color(color));
@@ -1400,7 +1400,7 @@ fn status_icon(ui: &mut egui::Ui, status: &str, p: &theme::Palette) {
 fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
     ui.horizontal(|ui| {
         status_icon(ui, &t.status, p);
-        let label = if t.kind.is_empty() { t.title.clone() } else { format!("{}  ·  {}", t.title, t.kind) };
+        let label = if t.kind.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.kind) };
         if t.text.is_empty() {
             ui.add(egui::Label::new(RichText::new(label).color(p.weak)).truncate());
         } else {
@@ -1423,7 +1423,7 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], p: &theme::P
     let failed = tools.iter().filter(|t| t.status == "failed").count();
     let mut title = format!("Ran {} commands", tools.len());
     if failed > 0 {
-        title.push_str(&format!("  ·  {failed} failed"));
+        title.push_str(&format!(", {failed} failed"));
     }
     ui.horizontal(|ui| {
         status_icon(ui, if running { "in_progress" } else if failed > 0 { "failed" } else { "completed" }, p);
