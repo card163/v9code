@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, text::LayoutJob, Color32, Key, Margin, Modifiers, RichText, TextFormat};
+use crate::edit::{self, Edit, Sel};
+use eframe::egui::{self, text::{CCursor, CCursorRange, LayoutJob}, Color32, Key, Margin, Modifiers, RichText, TextFormat};
 
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
@@ -53,7 +54,59 @@ pub struct OpenFile {
     pub saved: String,
     pub lang: Lang,
     tokens: Vec<(usize, usize, Kind)>,
+    blocks: Vec<Block>,
     tokens_of: (usize, u64),
+}
+
+/// One word of the text as the minimap draws it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Block {
+    pub line: u32,
+    pub col: u32,
+    pub len: u32,
+    pub kind: Option<Kind>,
+}
+
+/// The words of `text` with the colour each one has, for the minimap. At most `MAX_BLOCKS`.
+pub fn minimap_blocks(text: &str, runs: &[(usize, usize, Kind)]) -> Vec<Block> {
+    const MAX_BLOCKS: usize = 150_000;
+    let mut out = Vec::new();
+    let mut at = 0; // index into runs
+    let mut line_start = 0; // byte offset
+    for (n, line) in text.split('\n').enumerate() {
+        let mut col = 0u32;
+        let mut word: Option<(u32, usize, u32)> = None; // (start col, start byte, len)
+        let flush = |w: &mut Option<(u32, usize, u32)>, out: &mut Vec<Block>, at: &mut usize| {
+            if let Some((c, b, len)) = w.take() {
+                while *at < runs.len() && runs[*at].1 <= b {
+                    *at += 1;
+                }
+                let kind = runs.get(*at).filter(|r| r.0 <= b && b < r.1).map(|r| r.2);
+                out.push(Block { line: n as u32, col: c, len, kind });
+            }
+        };
+        for (b, ch) in line.char_indices() {
+            if ch.is_whitespace() {
+                flush(&mut word, &mut out, &mut at);
+                col += if ch == '\t' { 4 } else { 1 };
+            } else {
+                match &mut word {
+                    Some(w) => w.2 += 1,
+                    None => word = Some((col, line_start + b, 1)),
+                }
+                col += 1;
+            }
+            if col > 140 {
+                break;
+            }
+        }
+        flush(&mut word, &mut out, &mut at);
+        line_start += line.len() + 1;
+        if out.len() >= MAX_BLOCKS {
+            break;
+        }
+    }
+    out
 }
 
 impl OpenFile {
@@ -65,7 +118,7 @@ impl OpenFile {
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not a UTF-8 text file"))?;
-        Ok(OpenFile { path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), tokens_of: (usize::MAX, 0) })
+        Ok(OpenFile { path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), blocks: Vec::new(), tokens_of: (usize::MAX, 0) })
     }
 
     pub fn dirty(&self) -> bool {
@@ -84,14 +137,19 @@ impl OpenFile {
 
     /// The colour runs of the text, worked out again only when the text changed.
     fn tokens(&mut self) -> &[(usize, usize, Kind)] {
+        self.refresh();
+        &self.tokens
+    }
+
+    fn refresh(&mut self) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.text.hash(&mut h);
         let key = (self.text.len(), h.finish());
         if self.tokens_of != key {
             self.tokens = if self.text.len() > MAX_HIGHLIGHT { Vec::new() } else { tokens(&self.text, self.lang) };
+            self.blocks = minimap_blocks(&self.text, &self.tokens);
             self.tokens_of = key;
         }
-        &self.tokens
     }
 }
 
@@ -395,6 +453,41 @@ pub struct CodeView {
     pub notice: Option<String>,
     /// Cursor position of the active file, for the status bar.
     cursor: (usize, usize),
+    /// A file or folder being created, renamed or deleted, and the name typed for it.
+    op: Option<FileOp>,
+    op_text: String,
+    op_error: Option<String>,
+    op_focus: bool,
+    find: Find,
+    matches: Vec<(usize, usize)>,
+    matches_key: u64,
+    /// Further carets next to the one the text field keeps (multi-cursor editing).
+    extras: Vec<Sel>,
+    extras_file: Option<PathBuf>,
+    /// Scroll offset, window height and content height of the text, from the last frame.
+    scroll: (f32, f32, f32),
+    scroll_to: Option<f32>,
+    /// Character offset to bring into view, and a selection to make.
+    jump: Option<usize>,
+    select: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileOp {
+    NewFile(PathBuf),
+    NewDir(PathBuf),
+    Rename(PathBuf),
+    Delete(PathBuf),
+}
+
+#[derive(Default)]
+struct Find {
+    open: bool,
+    focus: bool,
+    prefill: bool,
+    query: String,
+    replace: String,
+    case: bool,
 }
 
 impl CodeView {
@@ -411,6 +504,16 @@ impl CodeView {
             }
             Err(e) => self.notice = Some(e),
         }
+    }
+
+    /// Developer aid for screenshots: the find bar open on `query`, extra carets as `(from, to)`.
+    pub fn demo(&mut self, query: &str, carets: &[(usize, usize)]) {
+        if !query.is_empty() {
+            self.find.open = true;
+            self.find.query = query.to_string();
+        }
+        self.extras = carets.iter().map(|&(a, b)| Sel { anchor: a, head: b }).collect();
+        self.extras_file = self.tabs.first().map(|t| t.path.clone());
     }
 
     pub fn refresh(&mut self) {
@@ -485,6 +588,30 @@ impl CodeView {
                     *open = Some(e.path.clone());
                 }
             }
+            let mut pending = None;
+            resp.context_menu(|ui| {
+                let target = if e.dir { e.path.clone() } else { e.path.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
+                if ui.button(tr("New file")).clicked() {
+                    pending = Some(FileOp::NewFile(target.clone()));
+                    ui.close();
+                }
+                if ui.button(tr("New folder")).clicked() {
+                    pending = Some(FileOp::NewDir(target.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("Rename")).clicked() {
+                    pending = Some(FileOp::Rename(e.path.clone()));
+                    ui.close();
+                }
+                if ui.button(tr("Delete")).clicked() {
+                    pending = Some(FileOp::Delete(e.path.clone()));
+                    ui.close();
+                }
+            });
+            if let Some(op) = pending {
+                self.begin(op);
+            }
             if e.dir && self.expanded.contains(&e.path) {
                 self.tree(ui, &e.path, depth + 1, active, open, p);
             }
@@ -495,6 +622,11 @@ impl CodeView {
     pub fn editor(&mut self, ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_active();
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) && !self.tabs.is_empty() {
+            self.find.open = true;
+            self.find.focus = true;
+            self.find.prefill = true;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) && !self.tabs.is_empty() {
             let i = self.active;
@@ -597,13 +729,237 @@ impl CodeView {
         ui.label(RichText::new(rel).small().color(p.weak));
         ui.add_space(4.0);
 
+        let ctx = ui.ctx().clone();
         let dark = ui.visuals().dark_mode;
         let font = egui::FontId::monospace(13.5);
+        let edit_id = ui.make_persistent_id(("code_edit", &file.path));
+        let find_id = ui.make_persistent_id("code_find");
+        if self.extras_file.as_deref() != Some(file.path.as_path()) {
+            self.extras.clear();
+            self.extras_file = Some(file.path.clone());
+        }
+        let total = file.text.chars().count();
+
+        // the caret the text field keeps
+        let mut state = egui::TextEdit::load_state(&ctx, edit_id).unwrap_or_default();
+        let mut prim = state.cursor.char_range().map(|r| Sel { anchor: r.secondary.index.0.min(total), head: r.primary.index.0.min(total) }).unwrap_or(Sel::at(0));
+        let prim_before = prim;
+        let mut state_changed = false;
+        if let Some((a, b)) = self.select.take() {
+            prim = Sel { anchor: a.min(total), head: b.min(total) };
+            state_changed = true;
+        }
+
+        // ---- find and replace
+        if self.find.open && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.find.open = false;
+        }
+        if self.find.prefill {
+            self.find.prefill = false;
+            let (lo, hi) = prim.range();
+            if hi > lo && hi - lo < 200 {
+                let sel: String = file.text.chars().skip(lo).take(hi - lo).collect();
+                if !sel.contains('\n') {
+                    self.find.query = sel;
+                }
+            }
+        }
+        if self.find.open && !self.find.query.is_empty() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&file.text, &self.find.query, self.find.case).hash(&mut h);
+            let key = h.finish();
+            if key != self.matches_key {
+                self.matches = edit::find_all(&file.text, &self.find.query, self.find.case);
+                self.matches_key = key;
+            }
+        } else {
+            self.matches.clear();
+            self.matches_key = 0;
+        }
+        if self.find.open {
+            let mut nav: Option<(bool, bool)> = None; // (back, incremental)
+            let mut replace = 0;
+            let shift = ui.input(|i| i.modifiers.shift);
+            egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.find.query).id(find_id).hint_text(tr("Find")).desired_width(220.0));
+                    if self.find.focus {
+                        r.request_focus();
+                        self.find.focus = false;
+                    }
+                    if r.changed() {
+                        nav = Some((false, true));
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        nav = Some((shift, false));
+                        r.request_focus();
+                    }
+                    if ui.selectable_label(self.find.case, "Aa").on_hover_text(tr("Match case")).clicked() {
+                        self.find.case = !self.find.case;
+                    }
+                    let here = self.matches.iter().position(|m| *m == prim.range());
+                    let count = if self.find.query.is_empty() {
+                        String::new()
+                    } else if self.matches.is_empty() {
+                        tr("No results").to_string()
+                    } else {
+                        format!("{} / {}", here.map_or("–".to_string(), |i| (i + 1).to_string()), self.matches.len())
+                    };
+                    ui.label(RichText::new(count).small().color(p.weak));
+                    if icons::button(ui, Icon::ArrowUp, tr("Previous match"), false, p).clicked() {
+                        nav = Some((true, false));
+                    }
+                    if icons::button(ui, Icon::ArrowDown, tr("Next match"), false, p).clicked() {
+                        nav = Some((false, false));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::button(ui, Icon::Close, tr("Close"), false, p).clicked() {
+                            self.find.open = false;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.find.replace).hint_text(tr("Replace")).desired_width(220.0));
+                    if ui.button(tr("Replace")).clicked() {
+                        replace = 1;
+                    }
+                    if ui.button(tr("Replace all")).clicked() {
+                        replace = 2;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let mut go_to = None;
+            if replace == 1 && self.matches.contains(&prim.range()) {
+                let (s, _) = prim.range();
+                file.text = edit::replace_matches(&file.text, &[prim.range()], &self.find.replace);
+                let after = s + self.find.replace.chars().count();
+                let m = edit::find_all(&file.text, &self.find.query, self.find.case);
+                go_to = edit::step(&m, after, false).map(|i| m[i]).or(Some((after, after)));
+                self.extras.clear();
+            } else if replace == 1 {
+                nav = Some((false, false));
+            } else if replace == 2 && !self.matches.is_empty() {
+                file.text = edit::replace_matches(&file.text, &self.matches, &self.find.replace);
+                self.extras.clear();
+            }
+            if let Some((back, incremental)) = nav {
+                let (lo, hi) = prim.range();
+                let from = if back || incremental || !self.matches.contains(&(lo, hi)) { lo } else { hi };
+                go_to = edit::step(&self.matches, from, back).map(|i| self.matches[i]);
+            }
+            if let Some((a, b)) = go_to {
+                prim = Sel { anchor: a, head: b };
+                state_changed = true;
+                self.jump = Some(a);
+            }
+        }
+
+        // ---- carets next to the primary one
+        let focused = ctx.memory(|m| m.has_focus(edit_id));
+        let mut multi_changed = false;
+        if focused {
+            let mut all = vec![prim];
+            all.extend(self.extras.iter().copied());
+            let mut grew = false;
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::L)) {
+                let mut one = vec![prim];
+                if edit::select_all_occurrences(&file.text, &mut one) {
+                    all = one;
+                    grew = true;
+                }
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+                grew = edit::add_next_occurrence(&file.text, &mut all);
+            }
+            if grew {
+                if let Some(last) = all.last() {
+                    self.jump = Some(last.head);
+                }
+                prim = all[0];
+                self.extras = all[1..].to_vec();
+                multi_changed = true;
+            }
+        }
+        if focused && !self.extras.is_empty() {
+            enum Step {
+                Do(String),
+                Back,
+                Del,
+            }
+            let mut steps: Vec<Step> = Vec::new();
+            let mut clear = false;
+            ui.input_mut(|i| {
+                i.events.retain(|e| match e {
+                    egui::Event::Text(s) | egui::Event::Paste(s) => {
+                        steps.push(Step::Do(s.replace("\r\n", "\n")));
+                        false
+                    }
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
+                        Key::Backspace if !modifiers.command && !modifiers.alt => {
+                            steps.push(Step::Back);
+                            false
+                        }
+                        Key::Delete if !modifiers.command && !modifiers.alt => {
+                            steps.push(Step::Del);
+                            false
+                        }
+                        Key::Enter if !modifiers.command => {
+                            steps.push(Step::Do("\n".into()));
+                            false
+                        }
+                        Key::Tab if !modifiers.shift && !modifiers.command => {
+                            steps.push(Step::Do("    ".into()));
+                            false
+                        }
+                        Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown => {
+                            clear = true;
+                            true
+                        }
+                        _ => true,
+                    },
+                    egui::Event::Cut => {
+                        clear = true;
+                        true
+                    }
+                    egui::Event::PointerButton { pressed: true, modifiers, .. } if !modifiers.alt => {
+                        clear = true;
+                        true
+                    }
+                    _ => true,
+                })
+            });
+            if clear {
+                self.extras.clear();
+            } else if !steps.is_empty() {
+                let mut all = vec![prim];
+                all.extend(self.extras.iter().copied());
+                let mut p_idx = 0;
+                for s in steps {
+                    p_idx = match &s {
+                        Step::Do(t) => edit::apply(&mut file.text, &mut all, p_idx, Edit::Insert(t)),
+                        Step::Back => edit::apply(&mut file.text, &mut all, p_idx, Edit::Backspace),
+                        Step::Del => edit::apply(&mut file.text, &mut all, p_idx, Edit::Delete),
+                    };
+                }
+                prim = all[p_idx.min(all.len() - 1)];
+                self.extras = all.iter().enumerate().filter(|(n, _)| *n != p_idx).map(|(_, s)| *s).collect();
+                multi_changed = true;
+            }
+        }
+        if state_changed || multi_changed {
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(prim.anchor), CCursor::new(prim.head))));
+            state.store(&ctx, edit_id);
+        }
+
+        // ---- status line first, so the text gets what is left
         let (cursor_ln, cursor_col) = (self.cursor.0.max(1), self.cursor.1.max(1));
-        // status line first, so the text gets what is left
+        let carets = 1 + self.extras.len();
         egui::Panel::bottom("code_status").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 0 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(trf("Ln {}, Col {}", &[&cursor_ln.to_string(), &cursor_col.to_string()])).small().color(p.weak));
+                if carets > 1 {
+                    ui.label(RichText::new(trf("{} cursors", &[&carets.to_string()])).small().color(p.accent));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("{}   UTF-8   {}", file.lang.label(), if file.text.contains("\r\n") { "CRLF" } else { "LF" })).small().color(p.weak));
                 });
@@ -615,9 +971,61 @@ impl CodeView {
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let gutter_w = char_w * digits as f32 + 20.0;
         let runs: Vec<(usize, usize, Kind)> = file.tokens().to_vec();
+
+        // ---- the minimap on the right
+        if ui.available_width() > 520.0 {
+            let (off, vh, ch) = self.scroll;
+            let mut want = None;
+            egui::Panel::right("code_minimap").exact_size(92.0).frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let pitch = (rect.height() / lines as f32).clamp(0.3, 3.0);
+                let used = lines as f32 * pitch;
+                let painter = ui.painter_at(rect);
+                let plain = p.weak.gamma_multiply(0.55);
+                let col_w = 0.7;
+                for b in &file.blocks {
+                    let y = rect.top() + b.line as f32 * pitch;
+                    if y > rect.bottom() {
+                        break;
+                    }
+                    let x = rect.left() + 6.0 + b.col as f32 * col_w;
+                    if x > rect.right() - 3.0 {
+                        continue;
+                    }
+                    let w = (b.len as f32 * col_w).max(1.0).min(rect.right() - 3.0 - x);
+                    let color = b.kind.map(|k| kind_color(k, dark)).unwrap_or(plain);
+                    painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, (pitch * 0.8).max(1.0))), 0.0, color);
+                }
+                if ch > vh && ch > 0.0 {
+                    let ratio = used / ch;
+                    let top = rect.top() + off * ratio;
+                    let view = egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), (vh * ratio).max(10.0)));
+                    painter.rect_filled(view, 2.0, p.accent.gamma_multiply(0.16));
+                    painter.rect_stroke(view, 2.0, egui::Stroke::new(1.0, p.accent.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+                    if resp.dragged() || resp.clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            want = Some(((pos.y - rect.top()) / ratio - vh / 2.0).clamp(0.0, (ch - vh).max(0.0)));
+                        }
+                    }
+                }
+                resp.on_hover_cursor(egui::CursorIcon::Default);
+            });
+            if want.is_some() {
+                self.scroll_to = want;
+            }
+        }
+
+        // ---- line numbers and the text
         let plain = p.text;
+        let jump = self.jump.take();
+        let matches = &self.matches;
+        let extras = &mut self.extras;
         let mut new_cursor = None;
-        egui::ScrollArea::both().id_salt("code_text").auto_shrink([false, false]).show(ui, |ui| {
+        let mut area = egui::ScrollArea::both().id_salt(("code_text", file.path.clone())).auto_shrink([false, false]);
+        if let Some(y) = self.scroll_to.take() {
+            area = area.vertical_scroll_offset(y);
+        }
+        let sa = area.show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 // line numbers: one monospace row per line, as high as the text rows
@@ -631,20 +1039,218 @@ impl CodeView {
                     let job = layout_job(text.as_str(), &runs, &font, plain, dark);
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let out = egui::TextEdit::multiline(&mut file.text).font(font.clone()).code_editor().frame(egui::Frame::NONE).margin(Margin::ZERO).desired_width(f32::INFINITY).desired_rows(1).layouter(&mut layouter).show(ui);
+                let out = egui::TextEdit::multiline(&mut file.text)
+                    .id(edit_id)
+                    .font(font.clone())
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::ZERO)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                let offset = out.galley_pos.to_vec2();
+                let total = file.text.chars().count();
+                let mut starts = vec![0usize];
+                if !extras.is_empty() || !matches.is_empty() {
+                    starts.extend(file.text.chars().enumerate().filter(|(_, c)| *c == '\n').map(|(i, _)| i + 1));
+                }
+                let clip = ui.clip_rect();
+                let current = out.cursor_range.map(|r| {
+                    let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+                    (a, b)
+                });
+                // find matches
+                for &(s, e) in matches.iter().take(5000) {
+                    for r in range_rects(&out.galley, &starts, s, e, total) {
+                        let r = r.translate(offset);
+                        if r.bottom() < clip.top() || r.top() > clip.bottom() {
+                            continue;
+                        }
+                        let on = current == Some((s, e));
+                        let c = if on { egui::Color32::from_rgba_unmultiplied(255, 150, 0, 110) } else { egui::Color32::from_rgba_unmultiplied(255, 200, 0, 70) };
+                        ui.painter().rect_filled(r, 2.0, c);
+                    }
+                }
+                // the other carets
+                for s in extras.iter() {
+                    let (lo, hi) = s.range();
+                    for r in range_rects(&out.galley, &starts, lo, hi, total) {
+                        ui.painter().rect_filled(r.translate(offset), 2.0, p.accent.gamma_multiply(0.3));
+                    }
+                    let c = out.galley.pos_from_cursor(CCursor::new(s.head)).translate(offset);
+                    ui.painter().line_segment([c.left_top(), c.left_bottom()], egui::Stroke::new(1.5, p.text));
+                }
                 if let Some(range) = out.cursor_range {
                     let c = range.primary.index.0;
                     let before: String = file.text.chars().take(c).collect();
                     let ln = before.matches('\n').count() + 1;
                     let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
                     new_cursor = Some((ln, col));
+                    // Alt+click adds a caret where the primary one was
+                    if out.response.clicked() && ui.input(|i| i.modifiers.alt) {
+                        let moved = Sel { anchor: range.secondary.index.0, head: c };
+                        if prim_before.range() != moved.range() {
+                            extras.push(prim_before);
+                        }
+                        let mut all = vec![moved];
+                        all.extend(extras.iter().copied());
+                        edit::normalize(&mut all, 0);
+                        let keep: Vec<Sel> = all.into_iter().filter(|s| s.range() != moved.range()).collect();
+                        *extras = keep;
+                    }
+                }
+                if let Some(ci) = jump {
+                    let r = out.galley.pos_from_cursor(CCursor::new(ci)).translate(offset);
+                    ui.scroll_to_rect(r.expand2(egui::vec2(0.0, 40.0)), Some(egui::Align::Center));
                 }
             });
         });
+        self.scroll = (sa.state.clamped_offset().y, sa.inner_rect.height(), sa.content_size.y);
         if let Some(c) = new_cursor {
             self.cursor = c;
         }
     }
+
+    // ------------------------------------------------------------ files
+
+    /// Starts creating, renaming or deleting; `dialogs` asks for the name or the go-ahead.
+    pub fn begin(&mut self, op: FileOp) {
+        self.op_text = if let FileOp::Rename(p) = &op { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { String::new() };
+        self.op_error = None;
+        self.op_focus = true;
+        self.op = Some(op);
+    }
+
+    fn explain(e: &str) -> String {
+        match e {
+            "Enter a name" | "A name cannot contain slashes" => tr(e).to_string(),
+            _ => match e.strip_suffix(" already exists") {
+                Some(n) => trf("{} already exists", &[n]),
+                None => e.to_string(),
+            },
+        }
+    }
+
+    /// The dialog of the operation under way.
+    pub fn dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(op) = self.op.clone() else { return };
+        let title = match &op {
+            FileOp::NewFile(_) => tr("New file"),
+            FileOp::NewDir(_) => tr("New folder"),
+            FileOp::Rename(_) => tr("Rename"),
+            FileOp::Delete(_) => tr("Delete"),
+        };
+        let delete = matches!(op, FileOp::Delete(_));
+        let (mut go, mut cancel) = (false, false);
+        egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(320.0);
+            if let FileOp::Delete(path) = &op {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                ui.label(trf(if path.is_dir() { "Delete {} and everything in it? This cannot be undone." } else { "Delete {}? This cannot be undone." }, &[&name]));
+            } else {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.op_text).desired_width(f32::INFINITY).hint_text(tr("Name")));
+                if self.op_focus {
+                    r.request_focus();
+                    self.op_focus = false;
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    go = true;
+                }
+            }
+            if let Some(e) = &self.op_error {
+                ui.label(RichText::new(e).color(p.bad));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(if delete { tr("Delete") } else { tr("OK") }).clicked() {
+                    go = true;
+                }
+                if ui.button(tr("Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.op = None;
+        } else if go {
+            self.run_op(op);
+        }
+    }
+
+    fn run_op(&mut self, op: FileOp) {
+        let name = self.op_text.clone();
+        let result: Result<(), String> = match op {
+            FileOp::NewFile(dir) => edit::create_file(&dir, &name).map(|f| {
+                self.expanded.insert(dir);
+                self.listings.clear();
+                self.open(&f);
+            }),
+            FileOp::NewDir(dir) => edit::create_dir(&dir, &name).map(|d| {
+                self.expanded.insert(dir);
+                self.expanded.insert(d);
+                self.listings.clear();
+            }),
+            FileOp::Rename(path) => edit::rename(&path, &name).map(|new| self.moved(&path, &new)),
+            FileOp::Delete(path) => edit::delete(&path).map(|()| self.removed(&path)),
+        };
+        match result {
+            Ok(()) => {
+                self.op = None;
+                self.op_error = None;
+            }
+            Err(e) => self.op_error = Some(Self::explain(&e)),
+        }
+    }
+
+    /// Tabs and open folders that were at `old` are now at `new`.
+    fn moved(&mut self, old: &Path, new: &Path) {
+        for t in &mut self.tabs {
+            if let Ok(rest) = t.path.strip_prefix(old) {
+                t.path = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+                t.lang = Lang::of(&t.path);
+            }
+        }
+        self.expanded = self.expanded.drain().map(|p| match p.strip_prefix(old) {
+            Ok(rest) => new.join(rest),
+            Err(_) => p,
+        }).collect();
+        self.listings.clear();
+    }
+
+    /// Tabs under `path` are closed, whatever they held.
+    fn removed(&mut self, path: &Path) {
+        let before = self.tabs.len();
+        self.tabs.retain(|t| !t.path.starts_with(path));
+        if self.tabs.len() != before {
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+        self.expanded.retain(|p| !p.starts_with(path));
+        self.listings.clear();
+    }
+}
+
+/// The boxes covering characters `lo..hi` of the text, one per line (the text is never wrapped).
+fn range_rects(galley: &egui::Galley, starts: &[usize], lo: usize, hi: usize, total: usize) -> Vec<egui::Rect> {
+    if lo >= hi || starts.is_empty() {
+        return Vec::new();
+    }
+    let line_of = |i: usize| starts.partition_point(|s| *s <= i).saturating_sub(1);
+    let (l0, l1) = (line_of(lo), line_of(hi));
+    let mut out = Vec::new();
+    for l in l0..=l1.min(starts.len() - 1) {
+        let a = if l == l0 { lo } else { starts[l] };
+        let line_end = if l + 1 < starts.len() { starts[l + 1] - 1 } else { total };
+        let b = if l == l1 { hi } else { line_end };
+        let r0 = galley.pos_from_cursor(CCursor::new(a));
+        let r1 = galley.pos_from_cursor(CCursor::new(b));
+        let extra = if l < l1 { 6.0 } else { 0.0 };
+        out.push(egui::Rect::from_min_max(egui::pos2(r0.min.x, r0.min.y), egui::pos2((r1.min.x + extra).max(r0.min.x + 1.0), r0.max.y)));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -758,5 +1364,50 @@ mod tests {
         v.open(&d.join("missing.txt"));
         assert!(v.notice.is_some());
         assert_eq!(v.tabs.len(), 1);
+    }
+
+    #[test]
+    fn the_minimap_gets_a_block_per_word_with_its_colour() {
+        let text = "fn a() { // hi\n    let x = 1;\n}";
+        let runs = tokens(text, Lang::Rust);
+        let b = minimap_blocks(text, &runs);
+        assert_eq!(b[0], Block { line: 0, col: 0, len: 2, kind: Some(Kind::Keyword) });
+        assert!(b.iter().any(|b| b.line == 0 && b.kind == Some(Kind::Comment)));
+        let l = b.iter().find(|b| b.line == 1 && b.col == 4).unwrap();
+        assert_eq!((l.len, l.kind), (3, Some(Kind::Keyword)));
+        assert!(b.iter().any(|b| b.line == 2 && b.len == 1));
+        assert!(minimap_blocks("", &[]).is_empty());
+    }
+
+    #[test]
+    fn renaming_a_folder_moves_its_open_tabs_and_deleting_closes_them() {
+        let d = scratch("ops");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.rs"), "a").unwrap();
+        std::fs::write(d.join("keep.txt"), "k").unwrap();
+        let mut v = CodeView::default();
+        v.open(&d.join("src/a.rs"));
+        v.open(&d.join("keep.txt"));
+        v.expanded.insert(d.join("src"));
+        v.begin(FileOp::Rename(d.join("src")));
+        v.op_text = "lib".into();
+        v.run_op(FileOp::Rename(d.join("src")));
+        assert!(v.op.is_none() && v.op_error.is_none());
+        assert_eq!(v.tabs[0].path, d.join("lib/a.rs"));
+        assert!(v.expanded.contains(&d.join("lib")));
+        assert!(d.join("lib/a.rs").is_file());
+        // a name that exists is refused and the dialog stays
+        v.begin(FileOp::NewFile(d.clone()));
+        v.op_text = "keep.txt".into();
+        v.run_op(FileOp::NewFile(d.clone()));
+        assert!(v.op.is_some() && v.op_error.is_some());
+        v.op_text = "new.rs".into();
+        v.run_op(FileOp::NewFile(d.clone()));
+        assert!(v.op.is_none());
+        assert_eq!(v.tabs.last().unwrap().path, d.join("new.rs"), "a new file opens");
+        v.run_op(FileOp::Delete(d.join("lib")));
+        assert!(!d.join("lib").exists());
+        assert!(v.tabs.iter().all(|t| !t.path.starts_with(d.join("lib"))));
+        assert!(v.active < v.tabs.len());
     }
 }

@@ -36,6 +36,9 @@ pub enum Icon {
     Code,
     /// A page with a folded corner.
     File,
+    ArrowUp,
+    FilePlus,
+    FolderPlus,
     /// A plug: plugins and tool servers.
     Plug,
     /// A square with a slash: slash commands.
@@ -156,6 +159,23 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
         Icon::ArrowDown => {
             line(p, &[at(0.0, -6.0), at(0.0, 6.0)], s);
             line(p, &[at(-5.0, 1.0), at(0.0, 6.0), at(5.0, 1.0)], s);
+        }
+        Icon::ArrowUp => {
+            line(p, &[at(0.0, 6.0), at(0.0, -6.0)], s);
+            line(p, &[at(-5.0, -1.0), at(0.0, -6.0), at(5.0, -1.0)], s);
+        }
+        Icon::FilePlus => {
+            line(p, &[at(-5.0, -7.0), at(1.0, -7.0), at(4.5, -3.5), at(4.5, 0.0)], s);
+            line(p, &[at(-5.0, -7.0), at(-5.0, 7.0), at(-1.0, 7.0)], s);
+            line(p, &[at(1.0, -7.0), at(1.0, -3.5), at(4.5, -3.5)], s);
+            line(p, &[at(4.5, 2.5), at(4.5, 8.5)], s);
+            line(p, &[at(1.5, 5.5), at(7.5, 5.5)], s);
+        }
+        Icon::FolderPlus => {
+            line(p, &[at(-7.0, 5.0), at(-7.0, -4.0), at(-1.0, -4.0), at(0.5, -2.0), at(7.0, -2.0), at(7.0, 1.0)], s);
+            line(p, &[at(-7.0, 5.0), at(-1.0, 5.0)], s);
+            line(p, &[at(4.0, 3.0), at(4.0, 9.0)], s);
+            line(p, &[at(1.0, 6.0), at(7.0, 6.0)], s);
         }
         Icon::Trash => {
             line(p, &[at(-6.0, -4.0), at(6.0, -4.0)], s);

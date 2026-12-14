@@ -482,6 +482,9 @@ impl App {
                 if let Some(f) = std::env::var_os("V9_DEMO_CODE") {
                     v.open(std::path::Path::new(&f));
                 }
+                if let Ok(q) = std::env::var("V9_DEMO_FIND") {
+                    v.demo(&q, &[(5, 9), (62, 66)]);
+                }
                 v
             },
             box_rect: None,
@@ -1068,6 +1071,15 @@ impl App {
                 if icons::button(ui, Icon::Refresh, tr("Refresh"), false, p).clicked() {
                     self.code.refresh();
                 }
+                if let Some(pr) = &project {
+                    let root = std::path::PathBuf::from(&pr.path);
+                    if icons::button(ui, Icon::FolderPlus, tr("New folder"), false, p).clicked() {
+                        self.code.begin(crate::code::FileOp::NewDir(root.clone()));
+                    }
+                    if icons::button(ui, Icon::FilePlus, tr("New file"), false, p).clicked() {
+                        self.code.begin(crate::code::FileOp::NewFile(root));
+                    }
+                }
             });
         });
         ui.add_space(4.0);
@@ -1125,6 +1137,7 @@ impl App {
         let root = self.code_project().map(|pr| std::path::PathBuf::from(pr.path));
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 });
         egui::CentralPanel::default().frame(frame).show(ui, |ui| self.code.editor(ui, root.as_deref(), &p));
+        self.code.dialogs(ui.ctx(), &p);
     }
 
     /// The right-hand pane: a tab strip with a "+" launcher, the front tab below it, or the

@@ -3,6 +3,7 @@
 pub mod attach;
 pub mod code;
 pub mod diffview;
+pub mod edit;
 pub mod i18n;
 pub mod icons;
 pub mod local;
