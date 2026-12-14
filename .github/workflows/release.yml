@@ -1,0 +1,111 @@
+name: Release
+
+# Push a tag like v0.0.1 to build the client and the proxy for every platform and publish a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false # one platform failing must not stop the others
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, name: macos-x64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: linux-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Build
+        run: cargo build --release --locked -p v9-client -p v9-proxy --target ${{ matrix.target }}
+
+      # on Linux the proxy is built static, so it runs on any distribution of a server
+      - name: Build the static Linux proxy
+        if: runner.os == 'Linux'
+        run: cargo build --release --locked -p v9-proxy --bin v9-proxy --target x86_64-unknown-linux-musl
+
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          NAME="${{ matrix.name }}"
+          T="target/${{ matrix.target }}/release"
+          mkdir -p dist
+          case "$RUNNER_OS" in
+            macOS)
+              V9_VERSION="${VERSION#v}" ./assets/make-app.sh "$T/v9-client"
+              ditto -c -k --keepParent "target/V9 Code.app" "dist/V9-Code-$VERSION-$NAME.zip"
+              tar -czf "dist/v9-proxy-$VERSION-$NAME.tar.gz" -C "$T" v9-proxy
+              ;;
+            Linux)
+              tar -czf "dist/V9-Code-$VERSION-$NAME.tar.gz" -C "$T" v9-client
+              tar -czf "dist/v9-proxy-$VERSION-linux-x64-static.tar.gz" -C target/x86_64-unknown-linux-musl/release v9-proxy
+              ;;
+            Windows)
+              7z a "dist/V9-Code-$VERSION-$NAME.zip" "./$T/v9-client.exe"
+              7z a "dist/v9-proxy-$VERSION-$NAME.zip" "./$T/v9-proxy.exe"
+              ;;
+          esac
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    # publish what was built even when one platform failed
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          ls -la
+          sha256sum * > SHA256SUMS.txt
+          cat > ../notes.md <<'NOTES'
+          ## V9 Code
+
+          - **V9-Code-…**: the desktop client (egui). macOS: unzip and open `V9 Code.app`. The app is not signed yet: on first launch right-click it and choose Open, or run `xattr -cr "V9 Code.app"`.
+          - **v9-proxy-…**: the ACP proxy for the machine that runs your agents (Claude, Codex, …). Run `v9-proxy --token <token> --listen 0.0.0.0:9765`, then add its address and token in the client's Settings. The Linux build is static.
+          - `SHA256SUMS.txt` lists the checksums.
+          NOTES
+          sed -i 's/^          //' ../notes.md
+          gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --title "V9 Code $TAG" --notes-file ../notes.md --verify-tag

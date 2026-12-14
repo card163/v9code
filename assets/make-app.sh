@@ -4,6 +4,7 @@
 set -e
 cd "$(dirname "$0")/.."
 BIN="${1:-target/release/v9-client}"
+VERSION="${V9_VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
 APP="target/V9 Code.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -19,7 +20,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>v9-client</string>
   <key>CFBundleIconFile</key><string>v9</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
