@@ -101,6 +101,9 @@ pub struct State {
     /// "" follows the system, otherwise "light" or "dark".
     #[serde(default)]
     pub theme: String,
+    /// "" (follow the system), "en" or "zh".
+    #[serde(default)]
+    pub language: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

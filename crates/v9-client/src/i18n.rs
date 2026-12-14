@@ -1,0 +1,221 @@
+//! Interface language: English and Chinese, chosen by the user or, when unset, by the system.
+//!
+//! Strings are looked up by their English text, so a missing translation falls back to English
+//! and never shows a blank.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Zh,
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+impl Lang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Zh => "zh",
+        }
+    }
+}
+
+/// Maps a locale tag such as `zh-Hans-CN`, `zh_TW.UTF-8` or `fr-FR` to a supported language.
+/// Anything that is not Chinese is English.
+pub fn from_locale(tag: &str) -> Lang {
+    let lower = tag.trim().to_ascii_lowercase();
+    let primary = lower.split(|c| c == '-' || c == '_' || c == '.' || c == '@').next().unwrap_or("");
+    if primary == "zh" { Lang::Zh } else { Lang::En }
+}
+
+/// The saved preference ("en", "zh" or "" for automatic), resolved against the system locale.
+pub fn resolve(preference: &str, system_locale: Option<&str>) -> Lang {
+    match preference {
+        "en" => Lang::En,
+        "zh" => Lang::Zh,
+        _ => system_locale.map(from_locale).unwrap_or(Lang::En),
+    }
+}
+
+pub fn system_locale() -> Option<String> {
+    sys_locale::get_locale()
+}
+
+pub fn set(lang: Lang) {
+    CURRENT.store(lang as u8, Ordering::Relaxed);
+}
+
+pub fn current() -> Lang {
+    if CURRENT.load(Ordering::Relaxed) == 1 { Lang::Zh } else { Lang::En }
+}
+
+/// Applies a saved preference to the running app.
+pub fn apply(preference: &str) -> Lang {
+    let lang = resolve(preference, system_locale().as_deref());
+    set(lang);
+    lang
+}
+
+/// The text in the current language, or the English text when there is no translation.
+pub fn tr(text: &str) -> &str {
+    match current() {
+        Lang::En => text,
+        Lang::Zh => zh(text).unwrap_or(text),
+    }
+}
+
+/// Like [`tr`] for a template with `{}` placeholders, filled in order.
+pub fn trf(template: &str, args: &[&str]) -> String {
+    let mut out = String::new();
+    let mut args = args.iter();
+    let mut rest = tr(template);
+    while let Some(i) = rest.find("{}") {
+        out.push_str(&rest[..i]);
+        out.push_str(args.next().copied().unwrap_or(""));
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn zh(text: &str) -> Option<&'static str> {
+    Some(match text {
+        "Copied" => "已复制",
+        "Copy code" => "复制代码",
+        "Testing…" => "测试中…",
+        "New thread (Cmd+N)" => "新建线程 (Cmd+N)",
+        "New thread" => "新建线程",
+        "Connection and project for new threads" => "新线程使用的连接和项目",
+        "Connection" => "连接",
+        "Project" => "项目",
+        "No project" => "无项目",
+        "Add a connection to begin" => "先添加一个连接",
+        "Search threads" => "搜索线程",
+        "Chats" => "聊天",
+        "Delete thread" => "删除线程",
+        "Settings" => "设置",
+        "Settings (Cmd+,)" => "设置 (Cmd+,)",
+        "Hide terminal" => "隐藏终端",
+        "Terminal" => "终端",
+        "Starting a shell…" => "正在启动 shell…",
+        "Send a message first: the shell runs on the machine the agent runs on." => "请先发送一条消息：shell 运行在智能体所在的机器上。",
+        "Restart" => "重启",
+        "Changes" => "更改",
+        "Checkpoint" => "检查点",
+        "Refresh changes" => "刷新更改",
+        "Send a message first: changes are read from the machine the agent runs on." => "请先发送一条消息：更改从智能体所在的机器读取。",
+        "Since the latest checkpoint" => "自最近的检查点",
+        "Since the last commit (HEAD)" => "自上次提交 (HEAD)",
+        "A checkpoint" => "一个检查点",
+        "Restore files to this point" => "将文件恢复到此处",
+        "Loading…" => "加载中…",
+        "No changes." => "没有更改。",
+        "Restore files?" => "恢复文件？",
+        "Edited files are rewritten and files created since are deleted. A safety checkpoint is taken first, so this can be undone." => "已编辑的文件会被改写，之后新建的文件会被删除。恢复前会先建立一个安全检查点，因此可以撤销。",
+        "Restore" => "恢复",
+        "Cancel" => "取消",
+        "What should we build?" => "想做点什么？",
+        "Add a connection first: the proxy address and its access token." => "请先添加连接：代理地址和它的访问令牌。",
+        "Add a connection" => "添加连接",
+        "Terminal: a shell on the agent's machine" => "终端：智能体机器上的 shell",
+        "Changes: what the agent changed in the project" => "更改：智能体在项目中改了什么",
+        "Jump to latest" => "回到最新",
+        "Ask anything. Shift+Enter for a new line." => "随便问点什么。Shift+Enter 换行。",
+        "Stop" => "停止",
+        "Send (Enter)" => "发送 (Enter)",
+        "Done" => "完成",
+        "Connections" => "连接",
+        "Each connection is a V9 proxy address plus its access token." => "每个连接由一个 V9 代理地址和它的访问令牌组成。",
+        "Remove" => "移除",
+        "Test" => "测试",
+        "Name" => "名称",
+        "Address" => "地址",
+        "Access token" => "访问令牌",
+        "Agent name (optional)" => "智能体名称（可选）",
+        "Home server" => "家里的服务器",
+        "Token" => "令牌",
+        "Hide" => "隐藏",
+        "Show" => "显示",
+        "The proxy's default agent" => "代理的默认智能体",
+        "Add connection" => "添加连接",
+        "Projects" => "项目",
+        "A project is a directory on the machine the agent runs on." => "项目是智能体所在机器上的一个目录。",
+        "Add a project" => "添加项目",
+        "Name (optional)" => "名称（可选）",
+        "Directory" => "目录",
+        "Add project" => "添加项目",
+        "Appearance" => "外观",
+        "Language" => "语言",
+        "System" => "跟随系统",
+        "Light" => "浅色",
+        "Dark" => "深色",
+        "Binary file" => "二进制文件",
+        "Thinking" => "思考中",
+        "Permission requested" => "请求权限",
+        "Plan" => "计划",
+        "The agent could not restore the earlier session, so this is a new one: it does not remember the messages above." => "智能体无法恢复之前的会话，这是一个新会话：它不记得上面的消息。",
+        "The connection closed." => "连接已关闭。",
+        "Stopped." => "已停止。",
+        "This thread's connection was removed." => "此线程的连接已被移除。",
+        "connecting…" => "连接中…",
+        "working…" => "工作中…",
+        "connected" => "已连接",
+        "not connected. Resumes on your next message" => "未连接。下次发送消息时会恢复",
+        "not connected" => "未连接",
+        "Cancelled" => "已取消",
+        "Cannot open a terminal: {}" => "无法打开终端：{}",
+        "Put the working tree back to “{}”." => "把工作区恢复到“{}”。",
+        "Ran {} commands" => "运行了 {} 条命令",
+        ", {} failed" => "，{} 条失败",
+        "Answered: {}" => "已回答：{}",
+        "{} file changed" => "{} 个文件有更改",
+        "{} files changed" => "{} 个文件有更改",
+        ", agent {}" => "，智能体 {}",
+        "Connected: {}" => "已连接：{}",
+        "Failed: {}" => "失败：{}",
+        "in {}" => "在 {}",
+        "no project" => "无项目",
+        "no project selected (the chevron next to New thread picks one)" => "未选择项目（新建线程旁的箭头可以选择）",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_tags() {
+        for tag in ["zh", "zh-CN", "zh-Hans-CN", "zh_TW", "ZH-hk", "zh_CN.UTF-8"] {
+            assert_eq!(from_locale(tag), Lang::Zh, "{tag}");
+        }
+        for tag in ["en", "en-US", "fr-FR", "de_DE.UTF-8", "ja-JP", "", "zhx", "C"] {
+            assert_eq!(from_locale(tag), Lang::En, "{tag}");
+        }
+    }
+
+    #[test]
+    fn preference_beats_system() {
+        assert_eq!(resolve("en", Some("zh-CN")), Lang::En);
+        assert_eq!(resolve("zh", Some("en-US")), Lang::Zh);
+        assert_eq!(resolve("", Some("zh-CN")), Lang::Zh);
+        assert_eq!(resolve("", Some("fr-FR")), Lang::En);
+        assert_eq!(resolve("", None), Lang::En);
+        assert_eq!(resolve("klingon", Some("zh-CN")), Lang::Zh, "an unknown preference counts as automatic");
+    }
+
+    // one test body: the language is process-wide
+    #[test]
+    fn lookup_and_templates() {
+        set(Lang::Zh);
+        assert_eq!(tr("Settings"), "设置");
+        assert_eq!(tr("not in the table"), "not in the table");
+        assert_eq!(trf("Cannot open a terminal: {}", &["boom"]), "无法打开终端：boom");
+        assert_eq!(trf("{} of {}", &["a", "b"]), "a of b");
+        set(Lang::En);
+        assert_eq!(tr("Settings"), "Settings");
+        assert_eq!(trf("Cannot open a terminal: {}", &["boom"]), "Cannot open a terminal: boom");
+    }
+}

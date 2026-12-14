@@ -23,6 +23,7 @@ dirs = "7.0.0"
 rfd = "0.18.0"
 vt100 = "0.18.1"
 base64.workspace = true
+sys-locale = "0.3"
 
 [dev-dependencies]
 v9-proxy = { path = "../v9-proxy" }

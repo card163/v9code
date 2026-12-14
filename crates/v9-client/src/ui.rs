@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Margin, Modifiers, RichText};
 
+use crate::i18n::{self, tr, trf};
 use crate::icons::{self, Icon};
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
@@ -186,7 +187,7 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
     }
 }
 
-/// A code block with a Copy button that says "Copied" for a moment.
+/// A code block with a Copy button that says tr("Copied") for a moment.
 fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
     egui::Frame::new().fill(p.code).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -196,7 +197,7 @@ fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
         let recent = copied_at.is_some_and(|t| now - t < 1.5);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = icons::button(ui, if recent { Icon::Check } else { Icon::Copy }, if recent { "Copied" } else { "Copy code" }, false, p);
+                let r = icons::button(ui, if recent { Icon::Check } else { Icon::Copy }, if recent { tr("Copied") } else { tr("Copy code") }, false, p);
                 if r.clicked() {
                     ui.ctx().copy_text(code.to_string());
                     ui.ctx().data_mut(|d| d.insert_temp(key, now));
@@ -298,6 +299,7 @@ impl App {
             Arc::new(move || ctx.request_repaint())
         };
         let state = store::load(&path);
+        i18n::apply(&state.language);
         if !state.theme.is_empty() {
             apply_theme(&ctx, &state.theme);
         }
@@ -600,42 +602,42 @@ impl App {
                 let w = ui.available_width() - 38.0;
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
                 let enabled = conn.is_some();
-                let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("New thread (Cmd+N)") } else { resp };
+                let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("New thread (Cmd+N)")) } else { resp };
                 let fill = if enabled && resp.hovered() { p.bubble } else { p.card };
                 ui.painter().rect(rect, 9.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
                 let color = if enabled { p.text } else { p.weak };
                 icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(16.0, 16.0)), color);
-                ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, "New thread", egui::FontId::proportional(14.5), color);
+                ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr("New thread"), egui::FontId::proportional(14.5), color);
                 if enabled && resp.clicked() {
                     actions.push(Action::NewThread);
                 }
                 // where the next thread goes
-                let more = icons::button(ui, Icon::ChevronDown, "Connection and project for new threads", false, &p);
+                let more = icons::button(ui, Icon::ChevronDown, tr("Connection and project for new threads"), false, &p);
                 egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(220.0);
-                    ui.label(RichText::new("Connection").small().color(p.weak));
+                    ui.label(RichText::new(tr("Connection")).small().color(p.weak));
                     for c in &self.state.connections {
                         ui.selectable_value(&mut self.draft.new_connection, Some(c.id.clone()), &c.name);
                     }
                     ui.separator();
-                    ui.label(RichText::new("Project").small().color(p.weak));
-                    ui.selectable_value(&mut self.draft.new_project, None, "No project");
+                    ui.label(RichText::new(tr("Project")).small().color(p.weak));
+                    ui.selectable_value(&mut self.draft.new_project, None, tr("No project"));
                     for pr in &self.state.projects {
                         ui.selectable_value(&mut self.draft.new_project, Some(pr.id.clone()), &pr.name);
                     }
                 });
             });
             if conn.is_none() {
-                if ui.link("Add a connection to begin").clicked() {
+                if ui.link(tr("Add a connection to begin")).clicked() {
                     self.settings_open = true;
                 }
             } else {
                 let name = conn.as_deref().and_then(|c| self.state.connection(c)).map(|c| c.name.clone()).unwrap_or_default();
-                let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone()).unwrap_or_else(|| "no project".into());
+                let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone()).unwrap_or_else(|| tr("no project").to_string());
                 ui.label(RichText::new(format!("{name}, {project}")).small().color(p.weak));
             }
             ui.add_space(6.0);
-            let search = ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text("Search threads").desired_width(f32::INFINITY).margin(Margin { left: 32, right: 28, top: 7, bottom: 7 }));
+            let search = ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text(tr("Search threads")).desired_width(f32::INFINITY).margin(Margin { left: 32, right: 28, top: 7, bottom: 7 }));
             icons::paint(ui.painter(), Icon::Search, egui::Rect::from_center_size(egui::pos2(search.rect.left() + 17.0, search.rect.center().y), egui::vec2(16.0, 16.0)), p.weak);
             if !self.draft.search.is_empty() {
                 let x = egui::Rect::from_center_size(egui::pos2(search.rect.right() - 16.0, search.rect.center().y), egui::vec2(20.0, 20.0));
@@ -649,7 +651,7 @@ impl App {
 
             let needle = self.draft.search.trim().to_lowercase();
             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
-                let mut groups: Vec<(Option<String>, String)> = vec![(None, "Chats".into())];
+                let mut groups: Vec<(Option<String>, String)> = vec![(None, tr("Chats").into())];
                 groups.extend(self.state.projects.iter().map(|p| (Some(p.id.clone()), p.name.clone())));
                 for (pid, pname) in groups {
                     let threads: Vec<_> = self.state.threads.iter().filter(|t| t.project == pid && (needle.is_empty() || t.title.to_lowercase().contains(&needle))).rev().collect();
@@ -666,7 +668,7 @@ impl App {
                                 actions.push(Action::Select(t.id.clone()));
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("Delete thread").clicked() {
+                                if ui.button(tr("Delete thread")).clicked() {
                                     actions.push(Action::DeleteThread(t.id.clone()));
                                     ui.close();
                                 }
@@ -676,7 +678,7 @@ impl App {
                 }
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                if icons::labelled_row(ui, Icon::Gear, "Settings", &p).on_hover_text("Settings (Cmd+,)").clicked() {
+                if icons::labelled_row(ui, Icon::Gear, tr("Settings"), &p).on_hover_text(tr("Settings (Cmd+,)")).clicked() {
                     self.settings_open = true;
                 }
             });
@@ -697,11 +699,11 @@ impl App {
         egui::Panel::bottom("terminal").frame(frame).resizable(true).default_size(260.0).size_range(120.0..=700.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, Icon::Close, "Hide terminal", false, &pal).clicked() {
+                    if icons::button(ui, Icon::Close, tr("Hide terminal"), false, &pal).clicked() {
                         actions.push(Action::ToggleTerminal);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("Terminal").strong());
+                        ui.label(RichText::new(tr("Terminal")).strong());
                         let cwd = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone());
                         if let Some(cwd) = cwd {
                             ui.add(egui::Label::new(RichText::new(cwd).small().color(pal.weak)).truncate());
@@ -712,9 +714,9 @@ impl App {
             let Some(term) = &t.terminal else {
                 ui.add_space(8.0);
                 let msg = match (&t.terminal_error, t.live) {
-                    (Some(e), _) => format!("Cannot open a terminal: {e}"),
-                    (None, true) => "Starting a shell…".to_string(),
-                    (None, false) => "Send a message first: the shell runs on the machine the agent runs on.".to_string(),
+                    (Some(e), _) => trf("Cannot open a terminal: {}", &[e]),
+                    (None, true) => tr("Starting a shell…").to_string(),
+                    (None, false) => tr("Send a message first: the shell runs on the machine the agent runs on.").to_string(),
                 };
                 ui.label(RichText::new(msg).weak());
                 return;
@@ -781,7 +783,7 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(note), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("exited ({code})")).weak());
-                        if ui.small_button("Restart").clicked() {
+                        if ui.small_button(tr("Restart")).clicked() {
                             actions.push(Action::TermRestart(id.clone()));
                         }
                     });
@@ -817,25 +819,25 @@ impl App {
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14, 12));
         egui::Panel::right("changes").frame(frame).default_size(480.0).size_range(320.0..=900.0).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Changes").strong().size(15.0));
+                ui.label(RichText::new(tr("Changes")).strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(t.live, egui::Button::new(RichText::new("Checkpoint").small())).clicked() {
+                    if ui.add_enabled(t.live, egui::Button::new(RichText::new(tr("Checkpoint")).small())).clicked() {
                         actions.push(Action::Checkpoint(id.clone()));
                     }
-                    if icons::button(ui, Icon::Refresh, "Refresh changes", false, &p).clicked() {
+                    if icons::button(ui, Icon::Refresh, tr("Refresh changes"), false, &p).clicked() {
                         actions.push(Action::RefreshDiff);
                     }
                 });
             });
             ui.add_space(4.0);
             if !t.live {
-                ui.label(RichText::new("Send a message first: changes are read from the machine the agent runs on.").color(p.weak));
+                ui.label(RichText::new(tr("Send a message first: changes are read from the machine the agent runs on.")).color(p.weak));
                 return;
             }
             let label_of = |c: &Compare| match c {
-                Compare::Latest => "Since the latest checkpoint".to_string(),
-                Compare::Head => "Since the last commit (HEAD)".to_string(),
-                Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid).map(|c| c.label.clone()).unwrap_or_else(|| "A checkpoint".into()),
+                Compare::Latest => tr("Since the latest checkpoint").to_string(),
+                Compare::Head => tr("Since the last commit (HEAD)").to_string(),
+                Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid).map(|c| c.label.clone()).unwrap_or_else(|| tr("A checkpoint").into()),
             };
             egui::ComboBox::from_id_salt("compare").width(ui.available_width()).selected_text(label_of(&self.compare)).show_ui(ui, |ui| {
                 for c in [Compare::Latest, Compare::Head] {
@@ -858,7 +860,7 @@ impl App {
             };
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let button = egui::Button::new(RichText::new("Restore files to this point").color(if target.is_some() { p.bad } else { p.weak })).stroke(egui::Stroke::new(1.0, p.line)).fill(p.card);
+                let button = egui::Button::new(RichText::new(tr("Restore files to this point")).color(if target.is_some() { p.bad } else { p.weak })).stroke(egui::Stroke::new(1.0, p.line)).fill(p.card);
                 if ui.add_enabled(target.is_some(), button).clicked() {
                     if let Some(c) = target {
                         actions.push(Action::AskRestore { thread: id.clone(), id: c.id.clone(), label: c.label.clone() });
@@ -871,18 +873,18 @@ impl App {
             ui.add_space(6.0);
             match &t.diff {
                 None => {
-                    ui.label(RichText::new("Loading…").color(p.weak));
+                    ui.label(RichText::new(tr("Loading…")).color(p.weak));
                 }
                 Some(Err(e)) => {
                     ui.label(RichText::new(e).color(p.bad));
                 }
                 Some(Ok(d)) if d.files.is_empty() => {
-                    ui.label(RichText::new("No changes.").color(p.weak));
+                    ui.label(RichText::new(tr("No changes.")).color(p.weak));
                 }
                 Some(Ok(d)) => {
                     let (a, r) = d.files.iter().fold((0, 0), |(a, r), f| (a + f.additions, r + f.deletions));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{} file{} changed", d.files.len(), if d.files.len() == 1 { "" } else { "s" })).color(p.weak));
+                        ui.label(RichText::new(trf(if d.files.len() == 1 { "{} file changed" } else { "{} files changed" }, &[&d.files.len().to_string()])).color(p.weak));
                         ui.label(RichText::new(format!("+{a}")).color(p.ok).strong());
                         ui.label(RichText::new(format!("-{r}")).color(p.bad).strong());
                     });
@@ -935,14 +937,14 @@ impl App {
         if scrim(ctx, "restore_scrim") {
             actions.push(Action::CancelRestore);
         }
-        egui::Window::new("Restore files?").order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label(format!("Put the working tree back to \u{201c}{label}\u{201d}."));
-            ui.label("Edited files are rewritten and files created since are deleted. A safety checkpoint is taken first, so this can be undone.");
+        egui::Window::new(tr("Restore files?")).order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(trf("Put the working tree back to \u{201c}{}\u{201d}.", &[label]));
+            ui.label(tr("Edited files are rewritten and files created since are deleted. A safety checkpoint is taken first, so this can be undone."));
             ui.horizontal(|ui| {
-                if primary_button(ui, "Restore", true, &palette_of(ctx)) {
+                if primary_button(ui, tr("Restore"), true, &palette_of(ctx)) {
                     actions.push(Action::ConfirmRestore);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     actions.push(Action::CancelRestore);
                 }
             });
@@ -956,19 +958,19 @@ impl App {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() / 3.0 - 40.0).max(20.0));
-                    ui.label(RichText::new("What should we build?").size(30.0));
+                    ui.label(RichText::new(tr("What should we build?")).size(30.0));
                     ui.add_space(14.0);
                     if self.state.connections.is_empty() {
-                        ui.label(RichText::new("Add a connection first: the proxy address and its access token.").color(p.weak));
+                        ui.label(RichText::new(tr("Add a connection first: the proxy address and its access token.")).color(p.weak));
                         ui.add_space(8.0);
-                        if primary_button(ui, "Add a connection", true, &p) {
+                        if primary_button(ui, tr("Add a connection"), true, &p) {
                             self.settings_open = true;
                         }
                     } else {
                         let col = ui.available_width().min(680.0);
                         ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, "", actions, &p));
                         let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone());
-                        ui.label(RichText::new(match project { Some(n) => format!("in {n}"), None => "no project selected (the ▾ next to New thread picks one)".into() }).small().color(p.weak));
+                        ui.label(RichText::new(match project { Some(n) => trf("in {}", &[&n]), None => tr("no project selected (the chevron next to New thread picks one)").to_string() }).small().color(p.weak));
                     }
                 });
             });
@@ -991,10 +993,10 @@ impl App {
             ui.horizontal(|ui| {
                 // buttons keep their place; the title gives way when space is short
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, Icon::Terminal, "Terminal: a shell on the agent's machine", self.terminal_open, &p).clicked() {
+                    if icons::button(ui, Icon::Terminal, tr("Terminal: a shell on the agent's machine"), self.terminal_open, &p).clicked() {
                         actions.push(Action::ToggleTerminal);
                     }
-                    if icons::button(ui, Icon::Diff, "Changes: what the agent changed in the project", self.changes_open, &p).clicked() {
+                    if icons::button(ui, Icon::Diff, tr("Changes: what the agent changed in the project"), self.changes_open, &p).clicked() {
                         actions.push(Action::ToggleChanges);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1043,7 +1045,7 @@ impl App {
                 let c = egui::pos2(out.inner_rect.center().x, out.inner_rect.bottom() - 22.0);
                 egui::Area::new(ui.make_persistent_id("jump_bottom")).fixed_pos(c - egui::vec2(16.0, 16.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Jump to latest");
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Jump to latest"));
                     ui.painter().circle(rect.center(), 16.0, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
                     icons::paint(ui.painter(), Icon::ArrowDown, rect, p.text);
                     if resp.clicked() {
@@ -1073,7 +1075,7 @@ impl App {
                     .frame(egui::Frame::NONE)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Ask anything. Shift+Enter for a new line."),
+                    .hint_text(tr("Ask anything. Shift+Enter for a new line.")),
             );
             ui.horizontal(|ui| {
                 let conn_id = if start { self.connection_for_new() } else { self.state.thread(id).map(|t| t.connection.clone()) };
@@ -1084,7 +1086,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
                     let can = busy || (!self.draft.text.trim().is_empty() && (!start || self.connection_for_new().is_some()));
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy { "Stop" } else { "Send (Enter)" });
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy { tr("Stop") } else { tr("Send (Enter)") });
                     let fill = if can { p.accent } else { p.line };
                     let fill = if resp.hovered() && can { fill.gamma_multiply(0.85) } else { fill };
                     let c = rect.center();
@@ -1112,7 +1114,7 @@ impl App {
             actions.push(if start { Action::StartThread } else { Action::Send(id.to_string()) });
         }
         if let Some(t) = self.state.thread(id) {
-            let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else if t.session.is_some() { "not connected. Resumes on your next message" } else { "not connected" };
+            let status = if t.connecting { tr("connecting…") } else if t.busy { tr("working…") } else if t.live { tr("connected") } else if t.session.is_some() { tr("not connected. Resumes on your next message") } else { tr("not connected") };
             let color = if t.live { p.ok } else { p.weak };
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1136,11 +1138,11 @@ impl App {
         if scrim(ctx, "settings_scrim") {
             open = false;
         }
-        egui::Window::new("Settings").order(egui::Order::Foreground).title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([560.0, height]).collapsible(false).show(ctx, |ui| {
+        egui::Window::new(tr("Settings")).order(egui::Order::Foreground).title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([560.0, height]).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Settings").size(22.0).strong());
+                ui.label(RichText::new(tr("Settings")).size(22.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Done").clicked() {
+                    if ui.button(tr("Done")).clicked() {
                         open = false;
                     }
                 });
@@ -1148,7 +1150,7 @@ impl App {
             ui.add_space(8.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 12.0);
-                section(ui, &p, "Connections", "Each connection is a V9 proxy address plus its access token.");
+                section(ui, &p, tr("Connections"), tr("Each connection is a V9 proxy address plus its access token."));
                 let mut remove = None;
                 for c in &self.state.connections {
                     egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
@@ -1164,17 +1166,17 @@ impl App {
                             dot(ui, color, result.is_some());
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&c.name).strong());
-                                let agent = if c.agent.is_empty() { String::new() } else { format!(", agent {}", c.agent) };
+                                let agent = if c.agent.is_empty() { String::new() } else { trf(", agent {}", &[&c.agent]) };
                                 ui.label(RichText::new(format!("{}{agent}", c.address)).small().color(p.weak));
                                 if let Some(r) = result {
-                                    ui.label(RichText::new(r.as_str()).small().color(color));
+                                    ui.label(RichText::new(probe_text(r)).small().color(color));
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new(RichText::new("Remove").small().color(p.bad)).frame(false)).clicked() {
+                                if ui.add(egui::Button::new(RichText::new(tr("Remove")).small().color(p.bad)).frame(false)).clicked() {
                                     remove = Some(c.id.clone());
                                 }
-                                if ui.button("Test").clicked() {
+                                if ui.button(tr("Test")).clicked() {
                                     probe = Some(c.id.clone());
                                 }
                             });
@@ -1187,26 +1189,26 @@ impl App {
                     self.dirty = true;
                 }
                 ui.add_space(4.0);
-                icons::header(RichText::new("Add a connection").strong()).default_open(self.state.connections.is_empty()).show(ui, |ui| {
-                    field(ui, &p, "Name", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text("Home server").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    field(ui, &p, "Address", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    field(ui, &p, "Access token", |ui| {
+                icons::header(RichText::new(tr("Add a connection")).strong()).default_open(self.state.connections.is_empty()).show(ui, |ui| {
+                    field(ui, &p, tr("Name"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text(tr("Home server")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    field(ui, &p, tr("Address"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    field(ui, &p, tr("Access token"), |ui| {
                         let shown = ui.ctx().data(|d| d.get_temp::<bool>(ui.make_persistent_id("show_token"))).unwrap_or(false);
                         ui.horizontal(|ui| {
                             let w = ui.available_width() - 58.0;
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text("Token").desired_width(w).margin(Margin::symmetric(8, 6)));
-                            if ui.add(egui::Button::new(RichText::new(if shown { "Hide" } else { "Show" }).small()).frame(false)).clicked() {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6)));
+                            if ui.add(egui::Button::new(RichText::new(if shown { tr("Hide") } else { tr("Show") }).small()).frame(false)).clicked() {
                                 ui.ctx().data_mut(|d| d.insert_temp(ui.make_persistent_id("show_token"), !shown));
                             }
                             r
                         })
                         .inner
                     });
-                    field(ui, &p, "Agent name (optional)", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text("The proxy's default agent").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    field(ui, &p, tr("Agent name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     let c = &self.add_connection;
                     let ok = !c.address.trim().is_empty() && !c.token.is_empty();
                     ui.add_space(4.0);
-                    if primary_button(ui, "Add connection", ok, &p) {
+                    if primary_button(ui, tr("Add connection"), ok, &p) {
                         let mut c = std::mem::take(&mut self.add_connection);
                         c.id = new_id();
                         c.address = c.address.trim().to_string();
@@ -1219,7 +1221,7 @@ impl App {
                 });
 
                 ui.add_space(18.0);
-                section(ui, &p, "Projects", "A project is a directory on the machine the agent runs on.");
+                section(ui, &p, tr("Projects"), tr("A project is a directory on the machine the agent runs on."));
                 let mut remove = None;
                 for pr in &self.state.projects {
                     ui.horizontal(|ui| {
@@ -1228,7 +1230,7 @@ impl App {
                             ui.label(RichText::new(&pr.path).small().color(p.weak));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("Remove").small().color(p.bad)).frame(false)).clicked() {
+                            if ui.add(egui::Button::new(RichText::new(tr("Remove")).small().color(p.bad)).frame(false)).clicked() {
                                 remove = Some(pr.id.clone());
                             }
                         });
@@ -1239,12 +1241,12 @@ impl App {
                     self.state.delete_project(&id);
                     self.dirty = true;
                 }
-                icons::header(RichText::new("Add a project").strong()).default_open(self.state.projects.is_empty()).show(ui, |ui| {
-                    field(ui, &p, "Name (optional)", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text("v9code").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    field(ui, &p, "Directory", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/on/the/agent/machine").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                icons::header(RichText::new(tr("Add a project")).strong()).default_open(self.state.projects.is_empty()).show(ui, |ui| {
+                    field(ui, &p, tr("Name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text("v9code").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+                    field(ui, &p, tr("Directory"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/on/the/agent/machine").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     let ok = !self.add_project.path.trim().is_empty();
                     ui.add_space(4.0);
-                    if primary_button(ui, "Add project", ok, &p) {
+                    if primary_button(ui, tr("Add project"), ok, &p) {
                         let mut pr = std::mem::take(&mut self.add_project);
                         pr.id = new_id();
                         pr.path = pr.path.trim().to_string();
@@ -1257,12 +1259,24 @@ impl App {
                 });
 
                 ui.add_space(18.0);
-                section(ui, &p, "Appearance", "");
+                section(ui, &p, tr("Appearance"), "");
                 ui.horizontal(|ui| {
-                    for (value, label) in [("", "System"), ("light", "Light"), ("dark", "Dark")] {
+                    for (value, label) in [("", tr("System")), ("light", tr("Light")), ("dark", tr("Dark"))] {
                         if ui.selectable_label(self.state.theme == value, label).clicked() && self.state.theme != value {
                             self.state.theme = value.to_string();
                             apply_theme(ctx, value);
+                            self.dirty = true;
+                        }
+                    }
+                });
+
+                ui.add_space(18.0);
+                section(ui, &p, tr("Language"), "");
+                ui.horizontal(|ui| {
+                    for (value, label) in [("", tr("System")), ("en", "English"), ("zh", "中文")] {
+                        if ui.selectable_label(self.state.language == value, label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && self.state.language != value {
+                            self.state.language = value.to_string();
+                            i18n::apply(value);
                             self.dirty = true;
                         }
                     }
@@ -1310,11 +1324,22 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, p: &theme::Palet
 fn scrim(ctx: &egui::Context, id: &str) -> bool {
     let dark = ctx.global_style().visuals.dark_mode;
     let rect = ctx.content_rect();
-    egui::Area::new(egui::Id::new(id)).order(egui::Order::Middle).fixed_pos(rect.min).show(ctx, |ui| {
+    egui::Area::new(egui::Id::NULL.with(id)).order(egui::Order::Middle).fixed_pos(rect.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
         ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if dark { 150 } else { 90 }));
         resp.clicked()
     }).inner
+}
+
+/// A connection test result as shown: stored in English, drawn in the current language.
+fn probe_text(r: &str) -> String {
+    if let Some(rest) = r.strip_prefix("Connected: ") {
+        trf("Connected: {}", &[rest])
+    } else if let Some(rest) = r.strip_prefix("Failed: ") {
+        trf("Failed: {}", &[rest])
+    } else {
+        tr(r).to_string()
+    }
 }
 
 fn section(ui: &mut egui::Ui, p: &theme::Palette, title: &str, hint: &str) {
@@ -1336,7 +1361,7 @@ fn field(ui: &mut egui::Ui, p: &theme::Palette, label: &str, input: impl FnOnce(
 fn diff_lines(ui: &mut egui::Ui, patch: &crate::diffview::FileDiff, p: &theme::Palette) {
     use crate::diffview::Kind;
     if patch.binary {
-        ui.label(RichText::new("Binary file").color(p.weak));
+        ui.label(RichText::new(tr("Binary file")).color(p.weak));
     }
     const MAX: usize = 1500;
     let font = egui::FontId::monospace(12.5);
@@ -1450,9 +1475,9 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], p: &theme::P
     }
     let running = tools.iter().any(|t| t.status == "in_progress");
     let failed = tools.iter().filter(|t| t.status == "failed").count();
-    let mut title = format!("Ran {} commands", tools.len());
+    let mut title = trf("Ran {} commands", &[&tools.len().to_string()]);
     if failed > 0 {
-        title.push_str(&format!(", {failed} failed"));
+        title.push_str(&trf(", {} failed", &[&failed.to_string()]));
     }
     ui.horizontal(|ui| {
         status_icon(ui, if running { "in_progress" } else if failed > 0 { "failed" } else { "completed" }, p);
@@ -1478,7 +1503,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
         }
         Item::Agent(t) => markdown(ui, t),
         Item::Thought(t) => {
-            icons::header(RichText::new("Thinking").italics().color(p.weak)).show(ui, |ui| {
+            icons::header(RichText::new(tr("Thinking")).italics().color(p.weak)).show(ui, |ui| {
                 ui.label(RichText::new(t).color(p.weak));
             });
         }
@@ -1486,11 +1511,11 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
         Item::Permission { req, title, options, answer } => {
             egui::Frame::new().fill(p.warn_fill).stroke(egui::Stroke::new(1.0, p.warn_line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Permission requested").small().color(p.weak));
+                ui.label(RichText::new(tr("Permission requested")).small().color(p.weak));
                 ui.label(RichText::new(title).strong());
                 match answer {
                     Some(a) => {
-                        ui.label(RichText::new(format!("Answered: {a}")).color(p.weak));
+                        ui.label(RichText::new(trf("Answered: {}", &[tr(a)])).color(p.weak));
                     }
                     None => {
                         ui.add_space(2.0);
@@ -1502,7 +1527,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                                     actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: Some(o.id.clone()), label: o.name.clone() });
                                 }
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tr("Cancel")).clicked() {
                                 actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: None, label: "Cancelled".into() });
                             }
                         });
@@ -1513,7 +1538,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
         Item::Plan(rows) => {
             egui::Frame::new().stroke(egui::Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Plan").small().color(p.weak));
+                ui.label(RichText::new(tr("Plan")).small().color(p.weak));
                 for r in rows {
                     ui.horizontal(|ui| {
                         match r.status.as_str() {
@@ -1528,22 +1553,26 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
             });
         }
         Item::Notice(t) => {
-            ui.label(RichText::new(t).small().color(p.bad));
+            ui.label(RichText::new(tr(t)).small().color(p.bad));
         }
     }
 }
 
 /// egui ships no CJK glyphs; borrow a system font, behind the Latin ones, when there is one.
 pub fn install_fonts(ctx: &egui::Context) {
-    const FACES: &[(&str, u32)] = &[
-        ("/System/Library/Fonts/PingFang.ttc", 0),
-        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
-        ("C:\\Windows\\Fonts\\msyh.ttc", 0),
-        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+    // (path, collection index, downward shift as a fraction of the font size): some CJK faces
+    // sit high next to the Latin font and are nudged onto the same baseline.
+    const FACES: &[(&str, u32, f32)] = &[
+        ("/System/Library/Fonts/PingFang.ttc", 0, 0.0),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, 0.2),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 0, 0.2),
+        ("C:\\Windows\\Fonts\\msyh.ttc", 0, 0.0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2, 0.0),
     ];
-    let Some(data) = FACES.iter().find_map(|(path, index)| {
+    let Some(data) = FACES.iter().find_map(|(path, index, shift)| {
         let mut d = FontData::from_owned(std::fs::read(path).ok()?);
         d.index = *index;
+        d.tweak.y_offset_factor = *shift;
         Some(d)
     }) else {
         return;
