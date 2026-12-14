@@ -181,6 +181,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "{} queued" => "{} 条排队中",
         "Enter to queue the next message" => "按 Enter 排队下一条消息",
         "Actions" => "操作",
+        "More" => "更多",
         "Mode" => "权限模式",
         "Model" => "模型",
         "Open a panel" => "打开面板",

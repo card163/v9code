@@ -161,3 +161,69 @@ pub fn labelled_row(ui: &mut Ui, icon: Icon, label: &str, p: &Palette) -> Respon
 pub fn header(text: impl Into<egui::WidgetText>) -> egui::CollapsingHeader {
     egui::CollapsingHeader::new(text).icon(chevron_icon)
 }
+
+/// Which company's agent a connection talks to, judged from its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brand {
+    Claude,
+    OpenAi,
+    Other,
+}
+
+impl Brand {
+    pub fn detect(names: &[&str]) -> Brand {
+        let all = names.join(" ").to_lowercase();
+        if all.contains("claude") || all.contains("anthropic") {
+            Brand::Claude
+        } else if ["chatgpt", "gpt", "openai", "codex"].iter().any(|k| all.contains(k)) {
+            Brand::OpenAi
+        } else {
+            Brand::Other
+        }
+    }
+}
+
+/// A simplified mark of the agent's maker, `size` points across, centred on `c`.
+/// Claude: a burst of rounded rays in its orange. ChatGPT: three crossed rounded bars.
+/// Anything else: a plain ring.
+pub fn paint_brand(p: &Painter, brand: Brand, c: Pos2, size: f32, ink: Color32) {
+    let r = size / 2.0;
+    match brand {
+        Brand::Claude => {
+            let orange = Color32::from_rgb(217, 119, 87);
+            let s = Stroke::new(size * 0.13, orange);
+            for k in 0..10 {
+                let a = k as f32 * std::f32::consts::TAU / 10.0;
+                // alternate long and short rays so it reads as a spark, not a sun
+                let (inner, outer) = if k % 2 == 0 { (r * 0.18, r) } else { (r * 0.18, r * 0.72) };
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([c + d * inner, c + d * outer], s);
+                p.circle_filled(c + d * outer, s.width / 2.0, orange);
+            }
+        }
+        Brand::OpenAi => {
+            let s = Stroke::new(size * 0.1, ink);
+            let (half, w) = (r * 0.9, r * 0.36);
+            for k in 0..3 {
+                let a = k as f32 * std::f32::consts::PI / 3.0;
+                let (d, n) = (vec2(a.cos(), a.sin()), vec2(-a.sin(), a.cos()));
+                // a capsule outline along d
+                let mut pts = Vec::new();
+                for i in 0..=8 {
+                    let t = std::f32::consts::PI * i as f32 / 8.0;
+                    pts.push(c + d * (half - w + w * t.sin()) + n * (w * t.cos()));
+                }
+                for i in 0..=8 {
+                    let t = std::f32::consts::PI * i as f32 / 8.0;
+                    pts.push(c - d * (half - w + w * t.sin()) - n * (w * t.cos()));
+                }
+                pts.push(pts[0]);
+                p.add(Shape::line(pts, s));
+            }
+        }
+        Brand::Other => {
+            p.circle_stroke(c, r * 0.7, Stroke::new(size * 0.11, ink));
+            p.circle_filled(c, r * 0.22, ink);
+        }
+    }
+}

@@ -81,3 +81,36 @@ fn a_real_agent_resumes_the_conversation() {
     assert_eq!(t.session.as_deref(), Some(session.as_str()), "the same session continued");
     assert!(last_reply(&state, &thread).to_uppercase().contains("PINEAPPLE"), "the agent remembered");
 }
+
+#[test]
+#[ignore = "talks to a real agent"]
+fn a_real_agent_switches_model_and_mode() {
+    use v9_core::acp::ChoiceKind;
+    let agent = std::env::var("V9_REAL_AGENT").expect("set V9_REAL_AGENT to the agent command");
+    let addr = serve(agent);
+    let mut state = State::default();
+    state.connections.push(Connection { id: "c".into(), name: "real".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Real".into() });
+    let thread = state.new_thread("c", None);
+    let backend = Backend::start(Arc::new(|| {}));
+    let link = state.connection("c").unwrap().link();
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: std::env::temp_dir().to_str().unwrap().into(), prompt: None, resume: None });
+    pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().choices.is_empty());
+    // no prompt is sent: switching costs no quota
+    for kind in [ChoiceKind::Model, ChoiceKind::Mode] {
+        let c = state.thread(&thread).unwrap().choices.get(kind).cloned();
+        let Some(c) = c else {
+            println!("{kind:?}: not offered");
+            continue;
+        };
+        println!("{kind:?}: via {:?}, now {:?}, options {:?}", c.via, c.current, c.options.iter().map(|o| (&o.value, &o.name)).collect::<Vec<_>>());
+        let Some(other) = c.options.iter().find(|o| o.value != c.current).cloned() else { continue };
+        backend.send(Cmd::SetChoice { thread: thread.clone(), kind, via: c.via.clone(), value: other.value.clone() });
+        pump(&backend, &mut state, |s| s.thread(&thread).unwrap().choices.get(kind).is_some_and(|c| c.current == other.value));
+        println!("{kind:?}: switched to {:?}", other.name);
+    }
+    for i in &state.thread(&thread).unwrap().items {
+        if let Item::Notice(n) = i {
+            panic!("notice: {n}");
+        }
+    }
+}

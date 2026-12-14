@@ -1306,11 +1306,20 @@ impl App {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let Some(t) = self.state.thread(id) else { return };
                     let status = if t.connecting { tr("connecting…") } else if t.busy { tr("working…") } else if t.live { tr("connected") } else if t.session.is_some() { tr("not connected. Resumes on your next message") } else { tr("not connected") };
+                    // the maker's mark, with a small dot for the connection state in its corner
+                    let names: Vec<&str> = conn_id.as_deref().and_then(|c| self.state.connection(c)).map(|c| vec![c.agent.as_str(), c.name.as_str()]).unwrap_or_default();
+                    let brand = icons::Brand::detect(&names);
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                    icons::paint_brand(ui.painter(), brand, r.center(), 16.0, p.text);
                     let color = if t.live { p.ok } else { p.weak };
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 3.5, color);
-                    let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| format!("   {}", p.path)).unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(format!("{status}{project}")).small().color(p.weak)).truncate());
+                    let dot = r.center() + egui::vec2(7.0, 7.0);
+                    ui.painter().circle_filled(dot, 4.5, p.bg);
+                    ui.painter().circle_filled(dot, 3.0, color);
+                    resp.on_hover_text(status);
+                    let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone()).unwrap_or_default();
+                    if !project.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(project).small().color(p.weak)).truncate());
+                    }
                 });
             });
         });
@@ -1607,31 +1616,73 @@ fn probe_text(r: &str) -> String {
     }
 }
 
-/// A quiet "Sonnet 5.5 ⌄" button that opens the options the agent offers for `kind`.
+static DEMO_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A quiet "Sonnet 5.5" button that opens, above it, the options the agent offers for `kind`:
+/// the first four with their number keys, the rest under a submenu.
 fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, actions: &mut Vec<Action>, p: &theme::Palette) {
     let current = c.current_name();
     let current = if current.chars().count() > 28 { format!("{}…", current.chars().take(27).collect::<String>()) } else { current.to_string() };
     let resp = ui
-        .add(egui::Button::new(RichText::new(format!("{current}  ⌄")).small().color(p.weak)).frame(false))
+        .add(egui::Button::new(RichText::new(current).small().color(p.weak)).frame(false))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(label);
-    egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(220.0);
-        for o in &c.options {
-            let selected = o.value == c.current;
-            let text = if selected { format!("✓  {}", o.name) } else { format!("    {}", o.name) };
-            let mut r = ui.add(egui::Button::new(text).frame(false));
-            if !o.description.is_empty() {
-                r = r.on_hover_text(&o.description);
-            }
-            if r.clicked() {
-                if !selected {
-                    actions.push(Action::SetChoice { thread: thread.to_string(), kind, via: c.via.clone(), value: o.value.clone() });
-                }
+    if kind == ChoiceKind::Model && std::env::var_os("V9_DEMO_MENU").is_some() && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
+    }
+    const SHOWN: usize = 4;
+    const KEYS: [Key; SHOWN] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
+    let mut pick: Option<usize> = None;
+    let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
+    egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
+        ui.set_width(250.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (n, o) in c.options.iter().take(SHOWN).enumerate() {
+            if choice_row(ui, &o.name, &o.description, o.value == c.current, Some(n + 1), p) || ui.input_mut(|i| i.consume_key(Modifiers::NONE, KEYS[n])) {
+                pick = Some(n);
                 ui.close();
             }
         }
+        if c.options.len() > SHOWN {
+            ui.separator();
+            ui.menu_button(tr("More"), |ui| {
+                ui.set_width(230.0);
+                for (n, o) in c.options.iter().enumerate().skip(SHOWN) {
+                    if choice_row(ui, &o.name, &o.description, o.value == c.current, None, p) {
+                        pick = Some(n);
+                        ui.close();
+                    }
+                }
+            });
+        }
     });
+    if let Some(n) = pick {
+        let o = &c.options[n];
+        if o.value != c.current {
+            actions.push(Action::SetChoice { thread: thread.to_string(), kind, via: c.via.clone(), value: o.value.clone() });
+        }
+    }
+}
+
+/// One roomy menu row: the name on the left, a blue check (current) or its number key on the right.
+fn choice_row(ui: &mut egui::Ui, name: &str, description: &str, current: bool, number: Option<usize>, p: &theme::Palette) -> bool {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(400.0), 32.0), egui::Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !description.is_empty() {
+        resp = resp.on_hover_text(description);
+    }
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, p.bubble);
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.painter().text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, name, font.clone(), p.text);
+    let right = rect.right_center() - egui::vec2(12.0, 0.0);
+    if current {
+        icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(right - egui::vec2(4.0, 0.0), egui::vec2(16.0, 16.0)), p.accent);
+    } else if let Some(n) = number {
+        ui.painter().text(right, egui::Align2::RIGHT_CENTER, n.to_string(), font, p.weak);
+    }
+    resp.clicked()
 }
 
 /// 47 -> "47s", 167 -> "2m 47s", 3700 -> "1h 1m".
