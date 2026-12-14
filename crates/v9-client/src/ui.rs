@@ -883,12 +883,7 @@ impl App {
             self.start_terminal(&thread);
         }
         let Some(t) = self.state.thread(&id) else { return };
-        let pal = theme::pal(ui);
         {
-            if let Some(cwd) = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone()) {
-                ui.add(egui::Label::new(RichText::new(cwd).small().color(pal.weak)).truncate());
-                ui.add_space(4.0);
-            }
             let Some(term) = &t.terminal else {
                 ui.add_space(8.0);
                 let msg = match (&t.terminal_error, t.live) {
@@ -1468,13 +1463,6 @@ impl App {
                         }
                     }
                 }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let Some(t) = self.state.thread(id) else { return };
-                    let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone()).unwrap_or_default();
-                    if !project.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(project).small().color(p.weak)).truncate());
-                    }
-                });
             });
         });
     }
