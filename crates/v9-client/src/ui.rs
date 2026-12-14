@@ -282,6 +282,8 @@ struct Draft {
     search: String,
     new_connection: Option<String>,
     new_project: Option<String>,
+    /// What is typed in the project menu's search box.
+    project_search: String,
 }
 
 pub struct App {
@@ -1146,7 +1148,48 @@ impl App {
         let mut remove = None;
         let mut pick: Option<Option<String>> = None;
         let current = self.target_project(target);
-        for pr in self.state.projects.clone() {
+        // search box; focused when the menu opens
+        let focus_key = egui::Id::NULL.with("project_search_focus");
+        egui::Frame::new().fill(p.side).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(9).inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| {
+            ui.set_height(30.0);
+            ui.horizontal_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                icons::paint(ui.painter(), Icon::Search, r, p.weak);
+                ui.add_space(4.0);
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.draft.project_search).hint_text(tr("Search folders…")).frame(egui::Frame::new()).desired_width(f32::INFINITY));
+                if ui.ctx().data_mut(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false) {
+                    edit.request_focus();
+                    ui.ctx().data_mut(|d| d.insert_temp(focus_key, false));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if menu_row(ui, Icon::Close, tr("No project"), p) {
+            pick = Some(None);
+            ui.close();
+        }
+        // most recently used first: the newest thread of a project says when it was last used
+        let needle = self.draft.project_search.trim().to_lowercase();
+        let mut projects: Vec<(i64, crate::model::Project)> = self
+            .state
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(i, pr)| {
+                let used = self.state.threads.iter().rposition(|t| t.project.as_deref() == Some(pr.id.as_str())).map_or(-1, |n| n as i64);
+                (used * 1000 + i as i64, pr.clone())
+            })
+            .filter(|(_, pr)| needle.is_empty() || pr.name.to_lowercase().contains(&needle) || pr.path.to_lowercase().contains(&needle))
+            .collect();
+        projects.sort_by(|a, b| b.0.cmp(&a.0));
+        if !projects.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(tr("Recent")).small().color(p.weak));
+        } else if !needle.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(tr("No matching folder")).small().color(p.weak));
+        }
+        for (_, pr) in projects {
             let selected = current.as_deref() == Some(pr.id.as_str());
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&pr.path);
@@ -1171,10 +1214,8 @@ impl App {
                 }
             }
         }
-        if current.is_some() && menu_row(ui, Icon::Close, tr("No project"), p) {
-            pick = Some(None);
-            ui.close();
-        }
+        ui.add_space(4.0);
+        ui.separator();
         if menu_row(ui, Icon::Plus, tr("Add project…"), p) {
             self.adding_project = true;
             ui.close();
@@ -1548,6 +1589,10 @@ impl App {
         let resp = chip(ui, Icon::Folder, &name, tr("Project for this thread"));
         if std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("menu") && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
+        }
+        if resp.clicked() {
+            self.draft.project_search.clear();
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("project_search_focus"), true));
         }
         egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| self.project_menu(ui, p, id));
     }
