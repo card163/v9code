@@ -1639,8 +1639,14 @@ impl App {
             row_frame(ui, p, |ui| {
                 split_row(ui, 0.6, |ui| {
                     ui.horizontal(|ui| {
-                        dot(ui, color, result.is_some());
-                        ui.add_space(4.0);
+                        // the agent's mark, with the test result as a dot in its corner
+                        let brand = icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()]);
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                        icons::paint_brand(ui.painter(), brand, r.center(), 20.0, p.text);
+                        let corner = r.center() + egui::vec2(9.0, 9.0);
+                        ui.painter().circle_filled(corner, 5.0, p.bg);
+                        ui.painter().circle_filled(corner, 3.5, color);
+                        ui.add_space(6.0);
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&c.name).size(15.0));
                             ui.add_space(2.0);
