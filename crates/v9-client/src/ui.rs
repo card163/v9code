@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Margin, Modifiers, RichText};
 
+use crate::attach;
 use crate::i18n::{self, tr, trf};
-use v9_core::acp::ChoiceKind;
+use v9_core::acp::{self, ChoiceKind};
 use crate::icons::{self, Icon};
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
@@ -276,9 +277,21 @@ pub enum Compare {
     Checkpoint(String),
 }
 
+/// An image pasted into the composer, waiting to be sent with the message.
+struct Pasted {
+    image: acp::Image,
+    thumb: egui::TextureHandle,
+    size: [usize; 2],
+}
+
+/// A message held back while the agent is busy.
+type Queued = (String, Vec<Pasted>);
+
 #[derive(Default)]
 struct Draft {
     text: String,
+    /// Images pasted into the box, sent with the next message.
+    images: Vec<Pasted>,
     search: String,
     new_connection: Option<String>,
     new_project: Option<String>,
@@ -307,10 +320,12 @@ pub struct App {
     jump_bottom: bool,
     /// When each running thread started its turn, for the elapsed-time line.
     busy_since: HashMap<String, Instant>,
-    /// Messages typed while a thread is busy; each is sent when the turn ends.
+    /// Why the last pasted image was refused, shown in the box until the next paste.
+    paste_error: Option<String>,
     /// Threads whose agent the app has already tried to start by itself.
     started: std::collections::HashSet<String>,
-    queue: HashMap<String, Vec<String>>,
+    /// Messages typed while a thread is busy; each is sent when the turn ends.
+    queue: HashMap<String, Vec<Queued>>,
     demo: Option<Demo>,
     /// The right-hand pane is shown (its tabs keep their state while it is hidden).
     pane_open: bool,
@@ -352,6 +367,7 @@ impl App {
             scroll_down: false,
             jump_bottom: false,
             busy_since: HashMap::new(),
+            paste_error: None,
             started: Default::default(),
             queue: HashMap::new(),
             demo: Demo::from_env(),
@@ -413,6 +429,7 @@ impl App {
                     let p = self.draft.new_project.clone().filter(|p| self.state.project(p).is_some());
                     self.state.new_thread(&c, p.as_deref());
                     self.draft.text.clear();
+                    self.draft.images.clear();
                 }
             }
             Action::Select(id) => self.state.selected = Some(id),
@@ -436,7 +453,9 @@ impl App {
             }
             Action::Send(thread) => self.send(&thread),
             Action::StartThread => {
+                let (text, images) = (std::mem::take(&mut self.draft.text), std::mem::take(&mut self.draft.images));
                 self.apply(Action::NewThread);
+                (self.draft.text, self.draft.images) = (text, images);
                 if let Some(id) = self.state.selected.clone() {
                     self.send(&id);
                 }
@@ -652,10 +671,12 @@ impl App {
             if !idle {
                 continue;
             }
-            let Some(text) = self.queue.get_mut(&id).filter(|q| !q.is_empty()).map(|q| q.remove(0)) else { continue };
+            let Some((text, images)) = self.queue.get_mut(&id).filter(|q| !q.is_empty()).map(|q| q.remove(0)) else { continue };
             let saved = std::mem::replace(&mut self.draft.text, text);
+            let saved_images = std::mem::replace(&mut self.draft.images, images);
             self.send(&id);
             self.draft.text = saved;
+            self.draft.images = saved_images;
         }
         self.queue.retain(|_, q| !q.is_empty());
     }
@@ -679,20 +700,24 @@ impl App {
         if let Some(t) = self.state.thread_mut(&id) {
             t.connecting = true;
         }
-        self.backend.send(Cmd::Open { thread: id, link, cwd, prompt: None, resume });
+        self.backend.send(Cmd::Open { thread: id, link, cwd, prompt: None, images: vec![], resume });
     }
 
     fn send(&mut self, thread: &str) {
         let text = self.draft.text.trim().to_string();
         let Some(t) = self.state.thread(thread) else { return };
-        if text.is_empty() || t.busy {
+        if (text.is_empty() && self.draft.images.is_empty()) || t.busy {
             return;
         }
         let (live, connecting, connection, project, resume) = (t.live, t.connecting, t.connection.clone(), t.project.clone(), t.session.clone());
         self.draft.text.clear();
-        self.state.push_user(thread, &text);
+        let images: Vec<acp::Image> = std::mem::take(&mut self.draft.images).into_iter().map(|p| p.image).collect();
+        // the thread shows "[Image #1]" where an image went, as Claude Code does
+        let marks: Vec<String> = (1..=images.len()).map(|n| format!("[Image #{n}]")).collect();
+        let shown = [marks.join(" "), text.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        self.state.push_user(thread, &shown);
         if live {
-            self.backend.send(Cmd::Prompt { thread: thread.into(), text });
+            self.backend.send(Cmd::Prompt { thread: thread.into(), text, images });
         } else if !connecting {
             let Some(link) = self.state.connection(&connection).map(Connection::link) else {
                 self.state.apply(Event::OpenFailed { thread: thread.into(), error: "This thread's connection was removed.".into() });
@@ -702,7 +727,7 @@ impl App {
             if let Some(t) = self.state.thread_mut(thread) {
                 t.connecting = true;
             }
-            self.backend.send(Cmd::Open { thread: thread.into(), link, cwd, prompt: Some(text), resume });
+            self.backend.send(Cmd::Open { thread: thread.into(), link, cwd, prompt: Some(text), images, resume });
         }
     }
 }
@@ -1441,9 +1466,64 @@ impl App {
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let stroke = egui::Stroke::new(1.0, if focused { p.accent.gamma_multiply(0.7) } else { p.line });
         let mut go = enter;
+        // a screenshot or copied picture: egui reports it as PasteImage when the clipboard has no text
+        if focused {
+            let pasted: Vec<Arc<egui::ColorImage>> = ui.input_mut(|i| {
+                let mut got = Vec::new();
+                i.events.retain(|e| match e {
+                    egui::Event::PasteImage(img) => {
+                        got.push(img.clone());
+                        false
+                    }
+                    _ => true,
+                });
+                got
+            });
+            if !pasted.is_empty() {
+                self.paste_error = None;
+            }
+            for img in pasted {
+                match attach::encode(&img) {
+                    Ok(e) => {
+                        let thumb = ui.ctx().load_texture("pasted-image", img.as_ref().clone(), egui::TextureOptions::LINEAR);
+                        self.draft.images.push(Pasted { image: e.image, thumb, size: e.size });
+                    }
+                    Err(err) => self.paste_error = Some(err),
+                }
+            }
+        }
         let hint = if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
         egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 10 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if !self.draft.images.is_empty() {
+                let mut remove = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (n, img) in self.draft.images.iter().enumerate() {
+                        let h = 64.0;
+                        let w = (h * img.size[0] as f32 / img.size[1].max(1) as f32).clamp(24.0, 160.0);
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+                        egui::Image::new((img.thumb.id(), rect.size())).corner_radius(8).paint_at(ui, rect);
+                        ui.painter().rect_stroke(rect, 8, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+                        let cross = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-9.0, 9.0), egui::vec2(18.0, 18.0));
+                        let resp = ui.interact(cross, ui.make_persistent_id(("remove-image", id, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove image"));
+                        ui.painter().circle_filled(cross.center(), 8.0, Color32::from_black_alpha(if resp.hovered() { 200 } else { 140 }));
+                        let st = egui::Stroke::new(1.5, Color32::WHITE);
+                        for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
+                            ui.painter().line_segment([cross.center() - d * 3.0, cross.center() + d * 3.0], st);
+                        }
+                        if resp.clicked() {
+                            remove = Some(n);
+                        }
+                    }
+                });
+                if let Some(n) = remove {
+                    self.draft.images.remove(n);
+                }
+                ui.add_space(8.0);
+            }
+            if let Some(err) = &self.paste_error {
+                ui.label(RichText::new(trf("Could not use the pasted image: {}", &[err.as_str()])).small().color(p.weak));
+            }
             egui::ScrollArea::vertical().max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut self.draft.text)
@@ -1477,7 +1557,7 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
-                    let typed = !self.draft.text.trim().is_empty();
+                    let typed = !self.draft.text.trim().is_empty() || !self.draft.images.is_empty();
                     let can = busy || (typed && (!start || self.connection_for_new().is_some()));
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy { tr("Stop") } else { tr("Send (Enter)") });
                     let fill = if can { p.accent } else { p.bubble };
@@ -1507,8 +1587,9 @@ impl App {
             if busy {
                 // a turn is running: keep the message for when it ends
                 let text = std::mem::take(&mut self.draft.text);
-                if !text.trim().is_empty() {
-                    self.queue.entry(id.to_string()).or_default().push(text.trim().to_string());
+                let images = std::mem::take(&mut self.draft.images);
+                if !text.trim().is_empty() || !images.is_empty() {
+                    self.queue.entry(id.to_string()).or_default().push((text.trim().to_string(), images));
                 }
             } else {
                 actions.push(if start { Action::StartThread } else { Action::Send(id.to_string()) });

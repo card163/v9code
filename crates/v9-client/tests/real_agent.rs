@@ -43,7 +43,7 @@ fn run(backend: &Backend, state: &mut State, thread: &str, text: &str, resume: O
     t.live = false;
     t.busy = false;
     state.push_user(thread, text);
-    backend.send(Cmd::Open { thread: thread.into(), link, cwd: std::env::temp_dir().to_str().unwrap().into(), prompt: Some(text.into()), resume });
+    backend.send(Cmd::Open { thread: thread.into(), link, cwd: std::env::temp_dir().to_str().unwrap().into(), prompt: Some(text.into()), images: vec![], resume });
     pump(backend, state, |s| {
         let t = s.thread(thread).unwrap();
         t.live && !t.busy
@@ -93,7 +93,7 @@ fn a_real_agent_switches_model_and_mode() {
     let thread = state.new_thread("c", None);
     let backend = Backend::start(Arc::new(|| {}));
     let link = state.connection("c").unwrap().link();
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: std::env::temp_dir().to_str().unwrap().into(), prompt: None, resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: std::env::temp_dir().to_str().unwrap().into(), prompt: None, images: vec![], resume: None });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().choices.is_empty());
     // no prompt is sent: switching costs no quota
     for kind in [ChoiceKind::Model, ChoiceKind::Effort, ChoiceKind::Mode] {
@@ -140,7 +140,7 @@ fn a_remote_proxy_opens_a_session_switches_choices_and_runs_a_shell() {
     let thread = state.new_thread("c", None);
     let link = state.connection("c").unwrap().link();
     let started = std::time::Instant::now();
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, images: vec![], resume: None });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
     println!("session open after {:?}: {:?}", started.elapsed(), state.thread(&thread).unwrap().session);
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().choices.is_empty());

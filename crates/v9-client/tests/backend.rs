@@ -73,19 +73,19 @@ fn a_thread_streams_replies_tools_and_permissions() {
 
     state.push_user(&thread, "echo:hello from the client");
     state.thread_mut(&thread).unwrap().connecting = true;
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hello from the client".into()), resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hello from the client".into()), images: vec![], resume: None });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy && s.thread(&thread).unwrap().live);
     assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Agent("hello from the client".into())));
 
     state.push_user(&thread, "tool");
-    backend.send(Cmd::Prompt { thread: thread.clone(), text: "tool".into() });
+    backend.send(Cmd::Prompt { thread: thread.clone(), text: "tool".into(), images: vec![] });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
     let items = &state.thread(&thread).unwrap().items;
     let tool = items.iter().find_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).unwrap();
     assert_eq!((tool.title.as_str(), tool.status.as_str(), tool.text.as_str()), ("Read Cargo.toml", "completed", "[workspace]"));
 
     state.push_user(&thread, "permission");
-    backend.send(Cmd::Prompt { thread: thread.clone(), text: "permission".into() });
+    backend.send(Cmd::Prompt { thread: thread.clone(), text: "permission".into(), images: vec![] });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().items.iter().any(|i| matches!(i, Item::Permission { .. })));
     let (req, title) = state.thread(&thread).unwrap().items.iter().find_map(|i| match i {
         Item::Permission { req, title, .. } => Some((req.clone(), title.clone())),
@@ -102,7 +102,7 @@ fn a_bad_token_is_reported_on_the_thread() {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, "not-the-right-token-at-all");
     state.thread_mut(&thread).unwrap().connecting = true;
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, images: vec![], resume: None });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().connecting);
     let Some(Item::Notice(n)) = state.thread(&thread).unwrap().items.last() else { panic!() };
     assert!(n.contains("401"), "{n}");
@@ -112,7 +112,7 @@ fn a_bad_token_is_reported_on_the_thread() {
 fn prompting_a_thread_that_is_not_open_says_so() {
     let (backend, mut state, thread, _) = setup("127.0.0.1:1".parse().unwrap(), TOKEN);
     state.push_user(&thread, "hi");
-    backend.send(Cmd::Prompt { thread: thread.clone(), text: "hi".into() });
+    backend.send(Cmd::Prompt { thread: thread.clone(), text: "hi".into(), images: vec![] });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
     assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Notice("Not connected.".into())));
 }
@@ -152,7 +152,7 @@ fn changes_since_a_prompt_can_be_viewed_and_restored() {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.push_user(&thread, "echo:go");
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: Some("echo:go".into()), resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: Some("echo:go".into()), images: vec![], resume: None });
     pump(&backend, &mut state, |s| {
         let t = s.thread(&thread).unwrap();
         !t.busy && t.live && !t.checkpoints.is_empty()
@@ -187,7 +187,7 @@ fn a_terminal_runs_on_this_computer_and_renders_in_the_model() {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.push_user(&thread, "echo:hi");
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hi".into()), resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:hi".into()), images: vec![], resume: None });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
 
     backend.send(Cmd::TermOpen { thread: thread.clone(), cols: 80, rows: 24 });
@@ -205,7 +205,7 @@ fn a_terminal_runs_on_this_computer_and_renders_in_the_model() {
 fn first_run(addr: std::net::SocketAddr) -> (State, String, String) {
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.push_user(&thread, "echo:remember me");
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:remember me".into()), resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:remember me".into()), images: vec![], resume: None });
     pump(&backend, &mut state, |s| {
         let t = s.thread(&thread).unwrap();
         t.live && !t.busy
@@ -223,7 +223,7 @@ fn second_run(addr: std::net::SocketAddr, state: &mut State, thread: &str, resum
     let backend = Backend::start(Arc::new(|| {}));
     let _ = addr;
     state.push_user(thread, "echo:again");
-    backend.send(Cmd::Open { thread: thread.into(), link, cwd: "/tmp".into(), prompt: Some("echo:again".into()), resume });
+    backend.send(Cmd::Open { thread: thread.into(), link, cwd: "/tmp".into(), prompt: Some("echo:again".into()), images: vec![], resume });
     pump(&backend, state, |s| {
         let t = s.thread(thread).unwrap();
         t.live && !t.busy
@@ -278,7 +278,7 @@ fn switch_choices(args: &'static str, expect_config: bool) {
     let addr = serve_with(args);
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.thread_mut(&thread).unwrap().connecting = true;
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, images: vec![], resume: None });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().choices.mode.is_some());
     let choices = state.thread(&thread).unwrap().choices.clone();
     let (mode, model) = (choices.mode.unwrap(), choices.model.unwrap());
@@ -298,7 +298,7 @@ fn switch_choices(args: &'static str, expect_config: bool) {
         c.mode.as_ref().is_some_and(|m| m.current == "plan") && c.model.as_ref().is_some_and(|m| m.current == "mock-large") && (!expect_config || c.effort.as_ref().is_some_and(|e| e.current == "high"))
     });
     state.push_user(&thread, "state?");
-    backend.send(Cmd::Prompt { thread: thread.clone(), text: "state?".into() });
+    backend.send(Cmd::Prompt { thread: thread.clone(), text: "state?".into(), images: vec![] });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
     assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Agent(format!("mode=plan model=mock-large effort={}", if expect_config { "high" } else { "medium" }))));
 }
@@ -318,7 +318,7 @@ fn an_agent_that_offers_no_choices_shows_none() {
     let addr = serve_with("--no-choices");
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.thread_mut(&thread).unwrap().connecting = true;
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:x".into()), resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:x".into()), images: vec![], resume: None });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live && !s.thread(&thread).unwrap().busy && s.thread(&thread).unwrap().items.len() > 0);
     assert!(state.thread(&thread).unwrap().choices.is_empty());
 }
@@ -328,14 +328,14 @@ fn open_in(dir: &std::path::Path) -> (Backend, State, String) {
     let addr = serve();
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.thread_mut(&thread).unwrap().connecting = true;
-    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: None, resume: None });
+    backend.send(Cmd::Open { thread: thread.clone(), link, cwd: dir.to_str().unwrap().into(), prompt: None, images: vec![], resume: None });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
     (backend, state, thread)
 }
 
 fn say(backend: &Backend, state: &mut State, thread: &str, text: &str) -> String {
     state.push_user(thread, text);
-    backend.send(Cmd::Prompt { thread: thread.into(), text: text.into() });
+    backend.send(Cmd::Prompt { thread: thread.into(), text: text.into(), images: vec![] });
     pump(backend, state, |s| !s.thread(thread).unwrap().busy);
     match state.thread(thread).unwrap().items.last() {
         Some(Item::Agent(t)) => t.clone(),

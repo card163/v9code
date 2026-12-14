@@ -24,7 +24,26 @@ pub fn new_session_params(cwd: &str, mcp_servers: Vec<Value>) -> Value {
 }
 
 pub fn prompt_params(session_id: &str, text: &str) -> Value {
-    json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]})
+    prompt_params_with(session_id, text, &[])
+}
+
+/// An image attached to a prompt: base64 data and its MIME type (ACP `image` content block).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub mime_type: String,
+    pub data: String,
+}
+
+/// A prompt of text followed by images. The text block is left out when there is only images.
+pub fn prompt_params_with(session_id: &str, text: &str, images: &[Image]) -> Value {
+    let mut blocks = Vec::new();
+    if !text.is_empty() || images.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    for i in images {
+        blocks.push(json!({"type": "image", "mimeType": i.mime_type, "data": i.data}));
+    }
+    json!({"sessionId": session_id, "prompt": blocks})
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -191,6 +210,18 @@ pub fn pick_option<'a>(options: &'a [PermOption], kinds: &[&str]) -> Option<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_with_images_adds_image_blocks() {
+        let img = Image { mime_type: "image/png".into(), data: "AAAA".into() };
+        let v = prompt_params_with("s", "look", std::slice::from_ref(&img));
+        assert_eq!(v["prompt"][0], json!({"type": "text", "text": "look"}));
+        assert_eq!(v["prompt"][1], json!({"type": "image", "mimeType": "image/png", "data": "AAAA"}));
+        // images alone: no empty text block
+        let v = prompt_params_with("s", "", &[img]);
+        assert_eq!(v["prompt"].as_array().unwrap().len(), 1);
+        assert_eq!(v["prompt"][0]["type"], "image");
+    }
 
     #[test]
     fn reads_message_and_tool_updates() {

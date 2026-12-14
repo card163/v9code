@@ -3754,6 +3754,7 @@ dependencies = [
  "base64",
  "dirs",
  "eframe",
+ "image",
  "portable-pty",
  "rfd",
  "serde",

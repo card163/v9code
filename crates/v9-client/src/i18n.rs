@@ -187,6 +187,8 @@ fn zh(text: &str) -> Option<&'static str> {
         "Working…" => "工作中…",
         "{} queued" => "{} 条排队中",
         "Enter to queue the next message" => "按 Enter 排队下一条消息",
+        "Remove image" => "移除图片",
+        "Could not use the pasted image: {}" => "无法使用粘贴的图片：{}",
         "Actions" => "操作",
         "More models" => "更多模型",
         "Effort" => "推理强度",

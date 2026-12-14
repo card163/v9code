@@ -23,8 +23,8 @@ use crate::model::{CheckpointRow, DiffState, Event, FileRow, OptionRow};
 pub enum Cmd {
     /// Connects, opens an ACP session and optionally sends the first prompt.
     /// `resume` is the ACP session id of an earlier run of this thread, if there is one.
-    Open { thread: String, link: ProxyLink, cwd: String, prompt: Option<String>, resume: Option<String> },
-    Prompt { thread: String, text: String },
+    Open { thread: String, link: ProxyLink, cwd: String, prompt: Option<String>, images: Vec<acp::Image>, resume: Option<String> },
+    Prompt { thread: String, text: String, images: Vec<acp::Image> },
     Cancel { thread: String },
     /// `None` declines (cancels) the request.
     Answer { thread: String, req: String, option: Option<String> },
@@ -53,7 +53,7 @@ pub enum Out {
 
 enum ThreadCmd {
     Ext(Cmd),
-    Prompt(String),
+    Prompt(String, Vec<acp::Image>),
     Cancel,
     Answer(String, Option<String>),
 }
@@ -99,12 +99,12 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
     while let Some(cmd) = rx.recv().await {
         threads.retain(|_, t| !t.is_closed());
         match cmd {
-            Cmd::Open { thread, link, cwd, prompt, resume } => {
+            Cmd::Open { thread, link, cwd, prompt, images, resume } => {
                 let (tx, trx) = tmpsc::unbounded_channel();
                 threads.insert(thread.clone(), tx);
-                tokio::spawn(run_thread(thread, link, cwd, prompt, resume, trx, emit.clone()));
+                tokio::spawn(run_thread(thread, link, cwd, prompt.map(|t| (t, images)), resume, trx, emit.clone()));
             }
-            Cmd::Prompt { thread, text } => forward(&threads, &thread, ThreadCmd::Prompt(text), &emit),
+            Cmd::Prompt { thread, text, images } => forward(&threads, &thread, ThreadCmd::Prompt(text, images), &emit),
             Cmd::Cancel { thread } => forward(&threads, &thread, ThreadCmd::Cancel, &emit),
             Cmd::Answer { thread, req, option } => forward(&threads, &thread, ThreadCmd::Answer(req, option), &emit),
             Cmd::Checkpoints { ref thread }
@@ -196,7 +196,7 @@ async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>, workspa
     Ok((client, incoming, id, tried, acp::parse_choices(&s)))
 }
 
-async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<String>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
+async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<(String, Vec<acp::Image>)>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
     let root = local::workspace(&cwd);
     let (client, mut incoming, session, restored, choices) = match open_session(&link, &cwd, resume.as_deref(), root.is_some()).await {
         Ok(v) => v,
@@ -213,7 +213,7 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
 
     let shells = Arc::new(Shells::default());
     let agent_terms = Arc::new(AgentTerms::default());
-    let prompt = |text: String| {
+    let prompt = |text: String, images: Vec<acp::Image>| {
         let (client, done_tx, session, root, emit, thread) = (client.clone(), done_tx.clone(), session.clone(), root.clone(), emit.clone(), thread.clone());
         tokio::spawn(async move {
             // a checkpoint of the project before every prompt, so what the agent changes can be seen and undone
@@ -223,15 +223,15 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                 }
             }
             let result = client
-                .request("session/prompt", acp::prompt_params(&session, &text))
+                .request("session/prompt", acp::prompt_params_with(&session, &text, &images))
                 .await
                 .map(|r| r["stopReason"].as_str().unwrap_or("end_turn").to_string())
                 .map_err(|e| e.to_string());
             let _ = done_tx.send(result);
         });
     };
-    if let Some(text) = first {
-        prompt(text);
+    if let Some((text, images)) = first {
+        prompt(text, images);
     }
 
     // Returns false when the connection is gone.
@@ -282,7 +282,7 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
         tokio::select! {
             cmd = cmds.recv() => match cmd {
                 None => break,
-                Some(ThreadCmd::Prompt(text)) => prompt(text),
+                Some(ThreadCmd::Prompt(text, images)) => prompt(text, images),
                 Some(ThreadCmd::Ext(cmd)) => {
                     let (client, emit, thread, session, root, shells) = (client.clone(), emit.clone(), thread.clone(), session.clone(), root.clone(), shells.clone());
                     tokio::spawn(async move { run_ext(cmd, client, session, thread, root, shells, emit).await });
