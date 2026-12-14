@@ -65,7 +65,7 @@ export class ThreadServerNotRunningError extends Schema.TaggedError<ThreadServer
 ) {
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
-    return `No running T3 Code server uses ${this.baseDir}. Start T3 Code, then retry.`;
+    return `No running V9 Code server uses ${this.baseDir}. Start V9 Code, then retry.`;
   }
 }
 
@@ -76,7 +76,7 @@ export class ThreadServerUnreachableError extends Schema.TaggedError<ThreadServe
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
     const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
-    return `Could not reach the T3 Code server at ${this.origin}.${reason}`;
+    return `Could not reach the V9 Code server at ${this.origin}.${reason}`;
   }
 }
 
@@ -97,7 +97,7 @@ class ThreadToolMissingError extends Schema.TaggedError<ThreadToolMissingError>(
 ) {
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
-    return `This T3 Code server has no ${this.tool} tool. Update T3 Code, then retry.`;
+    return `This V9 Code server has no ${this.tool} tool. Update V9 Code, then retry.`;
   }
 }
 
@@ -117,7 +117,7 @@ export class ThreadProjectNotFoundError extends Schema.TaggedError<ThreadProject
 ) {
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
-    return `No T3 Code project matches '${this.identifier}'. Pass a project id or a path inside a project.`;
+    return `No V9 Code project matches '${this.identifier}'. Pass a project id or a path inside a project.`;
   }
 }
 
@@ -130,7 +130,7 @@ export class ThreadNeedsInputError extends Schema.TaggedError<ThreadNeedsInputEr
   override readonly [Runtime.errorExitCode] = 2;
 
   override get message(): string {
-    return `Thread ${this.threadId} is waiting for an answer. Open it in T3 Code to respond.`;
+    return `Thread ${this.threadId} is waiting for an answer. Open it in V9 Code to respond.`;
   }
 }
 
@@ -1131,7 +1131,7 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
   if (requestId === undefined) return null;
   if (others.length > 0) {
     return yield* new ThreadUsageError({
-      detail: `Thread ${threadId} is waiting on ${requestIds.length} questions. Answer them in T3 Code.`,
+      detail: `Thread ${threadId} is waiting on ${requestIds.length} questions. Answer them in V9 Code.`,
     });
   }
   const { questions } = yield* tools.call(
@@ -1141,7 +1141,7 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
   );
   if (questions.length > 1) {
     return yield* new ThreadUsageError({
-      detail: `Thread ${threadId} is waiting on ${questions.length} questions. Answer them in T3 Code.`,
+      detail: `Thread ${threadId} is waiting on ${questions.length} questions. Answer them in V9 Code.`,
     });
   }
   yield* tools.call(

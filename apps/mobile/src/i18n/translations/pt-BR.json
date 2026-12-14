@@ -273,12 +273,12 @@
   "82bcca755b3375da": "O túnel de pré-visualização está desativado lá, então seus servidores locais só abrem no navegador transmitido.",
   "02149a5e94cf92b9": "Este dispositivo não consegue abrir páginas de localhost",
   "01e9eeba94f16e47": [["reason"], " Você ainda pode usar o navegador transmitido para esta aba."],
-  "dfeb121b3d5b58c6": ["Atualize o T3 Code em ", ["environment"]],
+  "9b13f1da66374c4e": ["Atualize o V9 Code em ", ["environment"]],
   "75468727bc97f171": ["Sem conexão com ", ["environment"]],
   "ef0966762e0bc8a2": ["Não é possível acessar ", ["host"]],
-  "af5b12bdf2165f3d": [
+  "6e6edf14e7464e0d": [
     ["environment"],
-    " executa uma versão do T3 Code que não consegue abrir as páginas de localhost dele neste dispositivo. Atualize-o lá e tente novamente."
+    " executa uma versão do V9 Code que não consegue abrir as páginas de localhost dele neste dispositivo. Atualize-o lá e tente novamente."
   ],
   "e0024a2eaf9b5531": [
     "As páginas do localhost de ",
@@ -335,13 +335,13 @@
       }
     ]
   ],
-  "dc169b011b0738a6": [
+  "0c8a17c069201127": [
     ["device"],
     " se conectou pelo ",
     ["product"],
-    ". Se não foi você, remova-o em Configurações → Acesso no T3 Code desse computador."
+    ". Se não foi você, remova-o em Configurações → Acesso no V9 Code desse computador."
   ],
-  "c8b9648b261cadc6": [
+  "e8d286a7a6c7cfb8": [
     [
       "count",
       "plural",
@@ -352,15 +352,15 @@
     ],
     " pelo ",
     ["product"],
-    ". Se não foi você, remova-os em Configurações → Acesso no T3 Code desse computador."
+    ". Se não foi você, remova-os em Configurações → Acesso no V9 Code desse computador."
   ],
-  "264a434905bff2fe": [
+  "462e4e8d3c92b9af": [
     ["device"],
     " se conectou pelo ",
     ["product"],
-    ". Se não foi você, remova-o em Configurações → Acesso no T3 Code de cada computador."
+    ". Se não foi você, remova-o em Configurações → Acesso no V9 Code de cada computador."
   ],
-  "6d9f3fb9c7f97392": [
+  "54c324fd8d0953aa": [
     [
       "count",
       "plural",
@@ -371,7 +371,7 @@
     ],
     " pelo ",
     ["product"],
-    ". Se não foi você, remova-os em Configurações → Acesso no T3 Code de cada computador."
+    ". Se não foi você, remova-os em Configurações → Acesso no V9 Code de cada computador."
   ],
   "1b724aa461039271": "Negar",
   "24cb27df6ff1c9fc": "Aprovar",
@@ -629,10 +629,10 @@
   "20de429f218cecde": [["name"], " está sobrecarregado"],
   "cc68f10e6c5a1150": "Os agentes ficam esperando enquanto o sistema libera memória, então podem parar de responder. Parar o maior agente ajuda os demais.",
   "86bfd4007360f1b2": "Os agentes falham quando o disco enche. Remova os worktrees de que você não precisa mais.",
-  "54088d2b7b56b87b": [
+  "7e290feda8a3e30c": [
     "Restam ",
     ["free"],
-    " onde o T3 Code guarda seus dados e worktrees. Os agentes falham quando ele enche. Remova os worktrees de que você não precisa mais."
+    " onde o V9 Code guarda seus dados e worktrees. Os agentes falham quando ele enche. Remova os worktrees de que você não precisa mais."
   ],
   "79c1175191d93fb9": "O trabalho espera por uma CPU livre a maior parte do tempo, então agentes e builds ficam lentos.",
   "a6932d527b6e3772": "O trabalho espera por leituras e gravações no disco a maior parte do tempo, então os agentes ficam lentos.",
@@ -890,7 +890,7 @@
   "06f372b474ad4cc7": "Ambiente offline",
   "d499607681259951": "Reconecte para carregar as issues.",
   "9d4dd7d1d3c2c1bf": "Issues indisponíveis",
-  "129754340233135d": "Atualize o servidor do T3 Code do ambiente para navegar pelas issues.",
+  "cb3939d4a29dd15f": "Atualize o servidor do V9 Code do ambiente para navegar pelas issues.",
   "a20baba0c6f9c47f": "Conectar um ambiente",
   "6302509a41c43566": "Adicione um ambiente em Configurações para navegar pelas issues dele.",
   "ee07a37a7d4fa36f": "Falha ao carregar a próxima página.",
@@ -2433,7 +2433,7 @@
   "67b629d0f2dcabdb": "Quando eu pedir",
   "0c642bfe7530bfda": "Quando você pede, vê um breve relatório e o envia se aprovar.",
   "7649181bd2173f19": "Automático",
-  "1c3550ca6f3e631a": "Os agentes também relatam por conta própria os problemas que encontram no T3 Code.",
+  "4ed49800ca65d460": "Os agentes também relatam por conta própria os problemas que encontram no V9 Code.",
   "7f4410b72f4ab572": ["Beta: ", ["feature"]],
   "eaa192350a5a77de": "Checkout rápido de worktree",
   "852caba091be79ab": "No Mac, clona novos worktrees a partir de um checkout em cache na pasta T3 home em vez de gravar cada arquivo. Usa o checkout normal do Git quando não consegue. Desativar exclui o cache.",
@@ -2870,7 +2870,7 @@
   "ed2b58aa84b4ca1c": "Manter ativo enquanto os agentes trabalham",
   "6422aaf10e826a7a": "Impede que o computador entre em repouso enquanto os agentes trabalham. Fechar a tampa do notebook ainda o coloca em repouso.",
   "b35682794f0edef1": "Conexões",
-  "e629567149ce1724": "Conta T3",
+  "1ca501de86ef58b6": "Conta T3",
   "d29aa6295b2ed960": "entrar",
   "15368ca423bc9cd5": "sair",
   "d84e696bb1658803": "login",
@@ -3652,7 +3652,7 @@
   "08ace06c89b1257e": "Concluir login",
   "702686f194689cec": "Não perguntar novamente",
   "688280f8a1e75025": "Desativar",
-  "6a8ce5846e51d3bd": ["Desativar ", ["server"], " para os agentes no T3 Code"],
+  "83655a3e8ad43345": ["Desativar ", ["server"], " para os agentes no V9 Code"],
   "2f534072153fe558": "Desativado",
   "a10f79215faceff5": [["preview"], ", desativado"],
   "9fe86c1eda93d28b": ["Imagem indisponível. ", ["detail"]],
@@ -3673,7 +3673,7 @@
   "6d49600afc9dede2": "Nenhuma mensagem aguardando nesta fila.",
   "509a461bc24d0107": "Anexos",
   "7ac271fd763812bc": "Mensagem na fila",
-  "202218c66cf95127": "Enviado pelo T3 Code",
+  "68806a625b74dc85": "Enviado pelo V9 Code",
   "79dc8f0e03d92a29": "Editando",
   "a4a5a4c55a65e00d": ["Ações da mensagem da fila ", ["number"]],
   "30acc752519ca54c": "Enviar agora",
@@ -4503,10 +4503,10 @@
   "ece7c59acc26a52f": "Resolvendo deltas",
   "72ff7998c0bc5796": "Fazendo checkout dos arquivos",
   "f999afca00c8768e": "Travado",
-  "1c0b60942485e277": [["organization"], " gerencia as atualizações do T3 Code."],
-  "3790963245580be2": [
+  "e72ae8d0b607682f": [["organization"], " gerencia as atualizações do V9 Code."],
+  "7c3ae1c865d2f9d3": [
     ["organization"],
-    " gerencia as atualizações do T3 Code. Só é possível instalar versões estáveis."
+    " gerencia as atualizações do V9 Code. Só é possível instalar versões estáveis."
   ],
   "78f24f0bffc911e5": [["organization"], " limita as threads a Supervisionado."],
   "3d01047596ba4f86": [["organization"], " limita as threads a Aceitar edições automaticamente."],
@@ -4521,7 +4521,7 @@
     ["organization"],
     " não permite conexões de outros dispositivos."
   ],
-  "9f63780fba436eaf": ["A política de ", ["organization"], " não permite o T3 Connect."],
+  "060a7f3e2dce868f": ["A política de ", ["organization"], " não permite o V9 Connect."],
   "ce3cd163937e0408": ["A política de ", ["organization"], " não permite tarefas de webhook."],
   "dd55ffa14363ed2b": [
     "A política de ",
@@ -4550,7 +4550,7 @@
   "173fdc5b4643db9d": "Não instalado nesta máquina.",
   "844111bf06abda7b": "Precisa de acesso ao Keychain para ler os cookies.",
   "5200d1e06ba2b6af": "Não há chave de criptografia no seu Keychain. Entre nesse navegador uma vez e tente novamente.",
-  "5ca851d41763ed6e": "Dê ao T3 Code Acesso Total ao Disco em Ajustes do Sistema → Privacidade e Segurança e tente novamente.",
+  "48a4b05433d3ff36": "Dê ao V9 Code Acesso Total ao Disco em Ajustes do Sistema → Privacidade e Segurança e tente novamente.",
   "0014fd338f658c7e": "Feche o navegador primeiro para que o banco de dados de cookies possa ser lido.",
   "a9c9b92f663fa340": "Não é possível importar deste navegador nesta plataforma.",
   "d8429a8868b599d8": "Não foi possível acessar o keyring do sistema. Verifique se o keyring da área de trabalho está em execução e desbloqueado e tente novamente.",
@@ -7129,9 +7129,9 @@
   "01072a167f10eb08": "Compactando…",
   "cd7b04b6cf312a8e": "Compactado automaticamente antes de o cache expirar",
   "29996e99c60908c9": "Contexto compactado antes do envio",
-  "b4dc01021faf4127": "Vincule este ambiente ao T3 Connect para ter uma URL pública.",
-  "c197c95f5ed66584": "Só este computador pode acessar este endereço. Vincule o T3 Connect para ter uma URL pública.",
-  "656bc2938fa43ab7": "Funciona onde o endereço deste ambiente for acessível, por exemplo pelo Tailscale ou pelo seu próprio proxy. Vincule o T3 Connect para ter uma URL pública.",
+  "7ed7aabce8c024b9": "Vincule este ambiente ao V9 Connect para ter uma URL pública.",
+  "80ca45499d92c8fa": "Só este computador pode acessar este endereço. Vincule o V9 Connect para ter uma URL pública.",
+  "460d3d648d416f79": "Funciona onde o endereço deste ambiente for acessível, por exemplo pelo Tailscale ou pelo seu próprio proxy. Vincule o V9 Connect para ter uma URL pública.",
   "50bf2c8a1914d74d": "Não está mais registrado neste servidor",
   "ff740b9a85183f7a": "Executa como parte de outros workflows",
   "3a22d6e521b377c5": "Iniciado manualmente",
@@ -7167,7 +7167,7 @@
   ],
   "f2364cf2e915fb11": "Não foi possível criar a prova de autorização do websocket.",
   "fa218ed09d743bea": "Seu login na nuvem mudou. Entre novamente para autorizar o ambiente.",
-  "b333695edbedd54d": "Aguardando o login do T3 Connect carregar.",
+  "c8e442dc38fae9ea": "Aguardando o login do V9 Connect carregar.",
   "84d2e00915e85ac4": "Não foi possível criar a prova de autorização do ambiente.",
   "bb92b468263bf828": "Não foi possível carregar a chave de autorização do ambiente.",
   "10a08bee0ec77b65": "Tempo esgotado ao renovar a credencial do ambiente.",
@@ -7176,42 +7176,42 @@
     ["host"],
     "."
   ],
-  "c74f5d4944999841": [
-    "Este cliente exige um servidor mais recente. Atualize o T3 Code em ",
+  "2441070c5bc4dc95": [
+    "Este cliente exige um servidor mais recente. Atualize o V9 Code em ",
     ["host"],
     " para se conectar."
   ],
   "061db4286660c980": "Este dispositivo está offline",
-  "7ada273df5553bca": "Este dispositivo ainda está carregando o login do T3 Connect",
+  "35aa70f7aca55d6e": "Este dispositivo ainda está carregando o login do V9 Connect",
   "bc1e9f13486ec3a5": [["host"], " está aguardando alguém aprovar este dispositivo"],
-  "48914c27b7c236c1": [["host"], " usa uma versão antiga do T3 Code"],
+  "1dc95fc338638768": [["host"], " usa uma versão antiga do V9 Code"],
   "1264a8595d7f54c0": "O relógio deste dispositivo está errado",
-  "7f1fbbeca06af652": [["host"], " não está vinculado à sua conta do T3 Connect"],
-  "a74cb03733de05dd": "O T3 Connect retornou um erro",
+  "b41fbbf2485b6ee3": [["host"], " não está vinculado à sua conta do V9 Connect"],
+  "c067bf2b62db3504": "O V9 Connect retornou um erro",
   "9cb566bb725d2984": ["O túnel de ", ["host"], " ainda está sendo configurado"],
-  "57dea97fc7fb406f": ["O T3 Connect não está ativado em ", ["host"]],
+  "6306f8d1b97d9f51": ["O V9 Connect não está ativado em ", ["host"]],
   "ec84381209552a7a": ["O túnel de ", ["host"], " está offline"],
-  "ff7dd3aab2eb7853": ["O túnel funciona, mas o T3 Code em ", ["host"], " não respondeu"],
-  "d5e292bd317ce0f5": ["O T3 Code em ", ["host"], " enviou uma resposta inesperada"],
+  "830ea9ec8c5edc60": ["O túnel funciona, mas o V9 Code em ", ["host"], " não respondeu"],
+  "c76fb3369fdb10c5": ["O V9 Code em ", ["host"], " enviou uma resposta inesperada"],
   "1eaee247ae41504e": ["O endereço do túnel de ", ["host"], " não foi resolvido"],
   "e10f24b8aaffb6cc": ["A conexão segura com o túnel de ", ["host"], " falhou"],
   "89afd6fd3f7e1da0": ["O túnel de ", ["host"], " recusou a conexão"],
   "b55a208cde6310e5": [["host"], " não respondeu a tempo"],
   "0e7c41f9168ff3d4": "Este dispositivo não conseguiu preparar a conexão",
-  "232d79ff914c910d": "O T3 Connect não aceitou o login deste dispositivo",
-  "c987a6d0235cc6c4": "Este dispositivo não consegue acessar o T3 Connect",
+  "2b8ed266e1798881": "O V9 Connect não aceitou o login deste dispositivo",
+  "eb9bc949bc90634e": "Este dispositivo não consegue acessar o V9 Connect",
   "8f820ec6dbabefd2": ["Este dispositivo não consegue acessar o túnel de ", ["host"]],
-  "5ec39810fe974f5c": ["O T3 Connect não conseguiu acessar o túnel de ", ["host"]],
-  "51ae508ed80acee6": ["O T3 Code em ", ["host"], " não aceitou este dispositivo"],
-  "0bdc021cb93821d7": ["O T3 Code em ", ["host"], " não respondeu"],
+  "36cfa3aaf33e5caa": ["O V9 Connect não conseguiu acessar o túnel de ", ["host"]],
+  "fc559e3d7b7f17d8": ["O V9 Code em ", ["host"], " não aceitou este dispositivo"],
+  "e68f438f682e58c3": ["O V9 Code em ", ["host"], " não respondeu"],
   "bb54c41bcdcd711b": [
     "Em ",
     ["host"],
     ", verifique Configurações > Compartilhamento e acesso ou execute `t3 connect status`."
   ],
-  "b3fb340aca1c3cf1": "Conecte este dispositivo à internet. O T3 Code se reconecta sozinho.",
-  "6c121f1343c70355": "Aguarde um momento. O T3 Code tenta novamente sozinho.",
-  "50aa3d832d08ed63": "Se continuar aguardando, recarregue ou reinicie o T3 Code neste dispositivo.",
+  "77796dc123529cf1": "Conecte este dispositivo à internet. O V9 Code se reconecta sozinho.",
+  "f1ea7ebef3b6d5d2": "Aguarde um momento. O V9 Code tenta novamente sozinho.",
+  "96e260d8cbd29389": "Se continuar aguardando, recarregue ou reinicie o V9 Code neste dispositivo.",
   "d8acbd125d2486c5": [
     "Em um dispositivo já conectado a ",
     ["host"],
@@ -7231,38 +7231,38 @@
     ["host"],
     "."
   ],
-  "2cdb53a074eaf3e2": ["Atualize o T3 Code em ", ["host"], "."],
+  "af32e8872a8b2f7c": ["Atualize o V9 Code em ", ["host"], "."],
   "1bac9f2b328d0f1a": [
     "Ative data e hora automáticas neste dispositivo e em ",
     ["host"],
     " e tente novamente."
   ],
-  "959db46811a67482": "Verifique se este dispositivo está conectado à mesma conta do T3 Connect que o host.",
-  "08623649139481e8": [
+  "4be0357ef90c8d74": "Verifique se este dispositivo está conectado à mesma conta do V9 Connect que o host.",
+  "ca4a139fab4a5b63": [
     "Em ",
     ["host"],
-    ", abra Configurações > Compartilhamento e acesso e ative o T3 Connect."
+    ", abra Configurações > Compartilhamento e acesso e ative o V9 Connect."
   ],
-  "5aa542d96a0586e4": "Aguarde um minuto. O T3 Code tenta novamente sozinho.",
-  "da20a85d67fc4a71": "Aguarde alguns minutos. O T3 Code tenta novamente sozinho.",
+  "95614c18fc681ecc": "Aguarde um minuto. O V9 Code tenta novamente sozinho.",
+  "d82e5c5dc8eb3527": "Aguarde alguns minutos. O V9 Code tenta novamente sozinho.",
   "e3f82d69d5f4af68": "Se continuar falhando, copie o diagnóstico e relate o problema.",
-  "22c061bbf746d551": ["Verifique se ", ["host"], " está ativo e com o T3 Code em execução."],
+  "f950e80fb6084985": ["Verifique se ", ["host"], " está ativo e com o V9 Code em execução."],
   "39eb7a38b5f05efa": [
     "Uma VPN ou um exit node do Tailscale em ",
     ["host"],
     " pode bloquear o túnel (porta 7844). Desative-o ou libere o túnel."
   ],
-  "3819e28f9f4791d8": ["Abra ou reinicie o T3 Code em ", ["host"], "."],
+  "21b7d7fd9ea75545": ["Abra ou reinicie o V9 Code em ", ["host"], "."],
   "9bf7e48e6694d2cf": ["Verifique se ", ["host"], " está ativo e online."],
-  "66be29976146fa46": "Reinicie o T3 Code neste dispositivo.",
+  "47c8d705c31cceb6": "Reinicie o V9 Code neste dispositivo.",
   "a06bdd94d9a766d7": [
     "Se continuar falhando, remova ",
     ["host"],
     " deste dispositivo e adicione-o novamente."
   ],
-  "a300aff809415eee": "Saia do T3 Connect e entre novamente.",
+  "f2697a7122187dc1": "Saia do V9 Connect e entre novamente.",
   "e074b845dd506894": "Verifique a conexão com a internet deste dispositivo.",
-  "886730f4461ac81a": "Uma VPN, um firewall ou um bloqueador de anúncios neste dispositivo pode bloquear o T3 Connect.",
+  "5ba9fb247060b614": "Uma VPN, um firewall ou um bloqueador de anúncios neste dispositivo pode bloquear o V9 Connect.",
   "78e71c35396e1200": "Uma VPN, um firewall ou um filtro de DNS neste dispositivo pode bloquear o túnel.",
   "1a91e028fcc66d25": "Tente outra rede ou adicione uma rota direta, como um endereço do Tailscale.",
   "a13e24621d73dee1": [
@@ -7272,10 +7272,10 @@
     ["host"],
     "."
   ],
-  "af6e26f55b8534f4": ["Verifique se o T3 Code está em execução em ", ["host"], "."],
+  "5fcb41bc467c6a18": ["Verifique se o V9 Code está em execução em ", ["host"], "."],
   "908211dc25baaa25": "Tente novamente. Se continuar falhando, copie o diagnóstico.",
   "febd60fc49e52e52": ["Túnel de ", ["host"]],
-  "77cf0dd437e97fc8": ["T3 Code em ", ["host"]],
+  "a1046c4d41405e78": ["V9 Code em ", ["host"]],
   "19525502f7f9d83d": "Causa",
   "142615b813f083e3": "Status HTTP",
   "5097e97ca9105f0b": "Tentativas",
@@ -7289,8 +7289,8 @@
   "1a0b465bc6ae14a6": [["host"], " não respondeu em nenhuma rota salva."],
   "f5ab5f07f6647836": ["O perfil de conexão ", ["connectionId"], " não está disponível."],
   "1b71a62f4551088c": ["A credencial de conexão ", ["connectionId"], " não está disponível."],
-  "14c3786a3f156c23": [
-    "Este endereço agora executa outra instalação do T3 Code (",
+  "93c9ab2394cde1f1": [
+    "Este endereço agora executa outra instalação do V9 Code (",
     ["actual"],
     ", não ",
     ["expected"],
@@ -7317,7 +7317,7 @@
     ],
     ")."
   ],
-  "c8b5aa11f271a13f": ["O T3 Code em ", ["host"], " estava ocupado demais para responder."],
+  "e124e305e48d9b38": ["O V9 Code em ", ["host"], " estava ocupado demais para responder."],
   "8abbb805af80b2a5": "Os detalhes de pareamento são inválidos.",
   "f0d1a3ad1f6a872f": [
     "Esse endereço leva a ",
@@ -7327,12 +7327,12 @@
   "9e0bfb0117e752dd": "A URL do ambiente é inválida.",
   "78b74c9039fcde9a": "Só é possível editar ambientes bearer salvos.",
   "3aebd53b885b54da": "A credencial bearer salva não está disponível.",
-  "b621c5f18bf15dbe": [
-    "Atualize o T3 Code em ",
+  "245110da55949d66": [
+    "Atualize o V9 Code em ",
     ["host"],
     " manualmente; ele não consegue se atualizar sozinho."
   ],
-  "eb5348123c451d7e": [["host"], " não voltou em uma versão compatível do T3 Code."],
+  "d69fd4a0f4766cb2": [["host"], " não voltou em uma versão compatível do V9 Code."],
   "967e098b5f1cd486": "Disponível",
   "e5178e2feb17b236": "Conectando...",
   "fc6c336587b4276a": "Aguardando aprovação no host",
@@ -7396,7 +7396,7 @@
   "4f334daae8d6f5fd": "Este navegador não consegue receber o stream WebRTC do dispositivo.",
   "f1b60a28c714227b": "Este navegador não consegue decodificar o stream do Android (WebCodecs indisponível).",
   "65dacd78e64ee408": "Este navegador não consegue decodificar o stream deste dispositivo (WebCodecs indisponível).",
-  "d3136d981487784d": "Seu DNS ou firewall pode estar bloqueando o T3 Connect. Tente outra rede, como outro Wi-Fi ou dados móveis.",
+  "719868259b216f00": "Seu DNS ou firewall pode estar bloqueando o V9 Connect. Tente outra rede, como outro Wi-Fi ou dados móveis.",
   "6fe2a1d2cdd2b639": "Ele pode estar sobrecarregado, em repouso ou fora da rede.",
   "94bf1f38fc8b649e": [["host"], " não confirmou a mensagem em 60 segundos."],
   "43f8b64a91308514": "URL do Git",
@@ -7431,9 +7431,9 @@
   "c0f95819f7b40c4a": "O relay rejeitou a solicitação autenticada.",
   "d97bd3895f42af39": "O relay rejeitou uma prova de vínculo de ambiente expirada.",
   "ef1c3cc4ca798ef0": ["O relay rejeitou a prova de vínculo do ambiente (", ["reason"], ")."],
-  "f1d9007e232392b0": "O relay não tem vínculo ativo para este ambiente. Se ele foi removido do T3 Connect, vincule-o novamente naquela máquina.",
-  "8589743dd6d95593": "O túnel do T3 Connect do ambiente ainda está sendo configurado.",
-  "7ce2293d65777d54": "Este ambiente está vinculado apenas para publicar a atividade dos agentes, então não aceita conexões. Naquele computador, abra Configurações > Compartilhamento e acesso e ative o T3 Connect.",
+  "bb2b6e0e6529ca8b": "O relay não tem vínculo ativo para este ambiente. Se ele foi removido do V9 Connect, vincule-o novamente naquela máquina.",
+  "2e42c7381495496b": "O túnel do V9 Connect do ambiente ainda está sendo configurado.",
+  "8fd65e03b1fa929e": "Este ambiente está vinculado apenas para publicar a atividade dos agentes, então não aceita conexões. Naquele computador, abra Configurações > Compartilhamento e acesso e ative o V9 Connect.",
   "0185144978496216": ["O relay rejeitou a solicitação de conexão do ambiente (", ["reason"], ")."],
   "7862e9408c2e2094": "O relay rejeitou a solicitação de conexão do ambiente.",
   "a7ae4d73f8f95762": ["O relay não conseguiu acessar o endpoint do ambiente (", ["reason"], ")."],
@@ -7451,10 +7451,10 @@
     ["reason"],
     ")."
   ],
-  "9d908d3bc33e3492": [
+  "77fcd912986098ed": [
     "O relay recusou o vínculo: esta conta já atingiu o máximo de ",
     ["maxTunnels"],
-    " túneis gerenciados. Desvincule um ambiente ou vincule uma conta paga do T3 Chat nas configurações da sua conta do T3 Connect na web ou no desktop. O Pro aumenta o limite padrão para ",
+    " túneis gerenciados. Desvincule um ambiente ou vincule uma conta paga do T3 Chat nas configurações da sua conta do V9 Connect na web ou no desktop. O Pro aumenta o limite padrão para ",
     ["pro"],
     " e o Premier para ",
     ["premier"],
@@ -7474,7 +7474,7 @@
   "95690dfe04bff138": ["O relay encontrou um erro interno (", ["reason"], ")."],
   "451052f59781a678": "O relay atingiu o tempo limite antes de concluir a solicitação (HTTP 504). Tente novamente em alguns minutos. Se continuar falhando, copie o ID de rastreamento ao relatar o problema.",
   "cd1b7f7fe4209f60": ["O relay retornou um HTTP ", ["status"], " inesperado."],
-  "9aaa21da01497d8d": "Ficou offline por um tempo, então o túnel do T3 Connect foi removido. Inicie o T3 Code naquele computador e atualize-o para a versão mais recente para reconectar.",
+  "099dd6e633ff7905": "Ficou offline por um tempo, então o túnel do V9 Connect foi removido. Inicie o V9 Code naquele computador e atualize-o para a versão mais recente para reconectar.",
   "2047a3b7ca77f365": "Não foi possível carregar a chave de prova DPoP do relay.",
   "9516251633488486": "A troca do token de acesso DPoP do relay atingiu o tempo limite.",
   "1860144bdea16f13": "A listagem de ambientes do relay atingiu o tempo limite.",
@@ -7525,14 +7525,14 @@
   "732a89aba392f0e2": "O relay concedeu escopos inesperados ao token de acesso DPoP.",
   "5f452876d6f22e93": "Não foi possível criar a prova DPoP do token do relay.",
   "5ccb5d6ac62fb4c4": "Não foi possível criar a prova DPoP da solicitação ao relay.",
-  "6901989f53524711": "Não foi possível obter o token de sessão do T3 Connect.",
-  "33a1468c910c1c59": "Tempo esgotado ao obter o token de sessão do T3 Connect.",
-  "8d8c6560ae7c6983": "O token de sessão do T3 Connect não está disponível.",
-  "5dcd1920bf4390e5": "Entre no T3 Connect antes de cancelar o registro de um ambiente.",
-  "90eecee7de5a621f": "Entre no T3 Connect antes de vincular o T3 Chat.",
-  "165d0f587b040a74": "Entre no T3 Connect antes de desvincular o T3 Chat.",
-  "4ab74e5b04bcbbdb": "Entre no T3 Connect antes de carregar os dados do relay.",
-  "f50c2c167df8c59e": "Não foi possível carregar os dados do T3 Connect.",
+  "7be821b0d38bfdf7": "Não foi possível obter o token de sessão do V9 Connect.",
+  "9274686f9f253aa0": "Tempo esgotado ao obter o token de sessão do V9 Connect.",
+  "9b6d386db1aca098": "O token de sessão do V9 Connect não está disponível.",
+  "92462e5e9094e0b3": "Entre no V9 Connect antes de cancelar o registro de um ambiente.",
+  "132e1efaf14e7deb": "Entre no V9 Connect antes de vincular o T3 Chat.",
+  "504f8073a59bda0d": "Entre no V9 Connect antes de desvincular o T3 Chat.",
+  "46f76a3c10211ca7": "Entre no V9 Connect antes de carregar os dados do relay.",
+  "aaf4726b2eadee8a": "Não foi possível carregar os dados do V9 Connect.",
   "3d04fa76db44a4c8": ["Esta conexão exige ", ["scope"], "."],
   "849d98121b8e81c5": [["host"], " não está conectado."],
   "0521142bfed308ba": [
@@ -7587,7 +7587,7 @@
     ]
   ],
   "5906e2d9c2a37c35": ["'", ["name"], "' excede o limite de anexo de ", ["size"], "."],
-  "7a852a806bf97a90": "Não foi possível acessar esse ambiente pelo T3 Connect com esta conta.",
+  "ace4c18bead28bb4": "Não foi possível acessar esse ambiente pelo V9 Connect com esta conta.",
   "2cab5cc58b8bf952": "As versões das ferramentas de dispositivo não foram verificadas.",
   "faf9a54c3da0cfa0": "Hub de dispositivos",
   "dd60f32ec278b01d": "Ferramentas do agente",
@@ -7872,12 +7872,12 @@
   "94e485621988ab44": ["Caminho: ", ["path"]],
   "ff56417bdb195448": ["Ambiente: ", ["environment"]],
   "d4c2ae84e841347e": ["Isto remove ", ["count"], " entradas de projeto agrupadas."],
-  "883dcb0264d65bf1": "Essas threads e as threads arquivadas são excluídas do T3 Code. As sessões do provedor são mantidas.",
-  "f8991a490732b907": "As threads arquivadas são excluídas do T3 Code. As sessões do provedor são mantidas.",
+  "eb57abddcc1ab916": "Essas threads e as threads arquivadas são excluídas do V9 Code. As sessões do provedor são mantidas.",
+  "15d3e312f35e22b9": "As threads arquivadas são excluídas do V9 Code. As sessões do provedor são mantidas.",
   "bebcd316dae945d9": "Isto remove apenas as entradas do projeto, não os arquivos no disco.",
   "35dbd4fa0d95b57e": "As outras entradas deste projeto agrupado não são afetadas.",
   "0e54bead1984a4c7": "Esta ação não pode ser desfeita.",
-  "fc2ffe5f298d89fa": "Esta sessão do ambiente não é mais válida (invalid_credential). Atualize a página ou feche e reabra o T3 Code.",
+  "81024b175a3f31e4": "Esta sessão do ambiente não é mais válida (invalid_credential). Atualize a página ou feche e reabra o V9 Code.",
   "f35ed412353e4761": "O ambiente não respondeu à solicitação do PR.",
   "fbd8f6c6e68baa18": "O ambiente foi removido.",
   "d08ccb18ce9f350f": "A conexão HTTP do ambiente não está pronta.",
@@ -8107,7 +8107,7 @@
   "86fd5e56fce46f08": "Hook configurado",
   "983f531acc51c3c2": "Por que estou recebendo esta pergunta?",
   "2f74dfe54d8347e3": "O acesso total ignora as aprovações, mas uma regra de pergunta nas configurações do próprio agente corresponde a esta ação, então ele ainda pergunta. Remova ou restrinja essa regra para parar esses pedidos.",
-  "ec72bcb7a2beb08b": "O acesso total ignora as aprovações, mas o agente ainda para em algumas verificações de segurança próprias que nenhuma configuração ignora, como uma exclusão cujo caminho ele não consegue verificar. O T3 Code não consegue desativá-las, então confira a solicitação e aprove se for o que você espera.",
+  "dab4da3a7a7aa629": "O acesso total ignora as aprovações, mas o agente ainda para em algumas verificações de segurança próprias que nenhuma configuração ignora, como uma exclusão cujo caminho ele não consegue verificar. O V9 Code não consegue desativá-las, então confira a solicitação e aprove se for o que você espera.",
   "1c7d050a23500052": [
     [
       "count",
@@ -10115,9 +10115,9 @@
   "db5c97ba37b447fc": "Ver relay",
   "ab1791be94df42b5": "Inspecionar a conectividade do relay gerenciado.",
   "c4753af3e09f2b90": "Gerenciar relay",
-  "33b60e0f1fb5dd0a": "Atualize as preferências do relay ou desvincule o T3 Connect.",
+  "e1fc6f33afb4bed9": "Atualize as preferências do relay ou desvincule o V9 Connect.",
   "131302c65dab486f": "Configurar relay (admin)",
-  "e1b7c11173f4c01a": "Configure ou substitua o T3 Connect, incluindo o emissor confiável de credenciais de pareamento.",
+  "5390da1cea7a5108": "Configure ou substitua o V9 Connect, incluindo o emissor confiável de credenciais de pareamento.",
   "b71c623f6b725126": "Conecte-se a este ambiente para ver as permissões desta sessão.",
   "e15223b5e89cdd51": "Este ambiente não aceitou sua sessão. Reconecte para tentar novamente.",
   "599f8a0035749616": "Não foi possível verificar suas permissões. Tentando novamente automaticamente.",
@@ -10142,15 +10142,15 @@
   "b6696b946a92478c": [["name"], " (setup, ao concluir)"],
   "28876a1af0f91aaf": [["name"], " (setup)"],
   "88cabe9d3d76aa3c": [["name"], " (ao concluir)"],
-  "1d532ae8b2574e59": [
+  "4bca7a74f6822060": [
     "Este prompt tem mais de ",
     ["maxLength"],
-    " caracteres, então o T3 Code não o abriu."
+    " caracteres, então o V9 Code não o abriu."
   ],
-  "6c259b0d84925fb1": "Este prompt tinha apenas caracteres ocultos e pode ser malicioso. O T3 Code não o abriu.",
-  "5ce2e1997e265e92": "Este link aponta para um pull request que o T3 Code não consegue ler.",
+  "4dc4307916da23ec": "Este prompt tinha apenas caracteres ocultos e pode ser malicioso. O V9 Code não o abriu.",
+  "3bfef71eab3675e4": "Este link aponta para um pull request que o V9 Code não consegue ler.",
   "7e2a2a42f64ae9aa": "Este link não tem prompt.",
-  "a1c2c8fb58478ef7": "Este link aponta para um repositório que o T3 Code não consegue ler.",
+  "7e7092f6ff21d31c": "Este link aponta para um repositório que o V9 Code não consegue ler.",
   "f6dd82054d2c8b75": [
     "Depois que você parar, ",
     ["environment"],
@@ -10404,7 +10404,7 @@
   "359a378d204fef31": "Dev",
   "5d4dcc8a1fbee6bf": "Preview",
   "72204cfcf2944f48": "Controle móvel dos seus ambientes de programação ativos",
-  "4dff75c6cde64b6e": "T3 Code, Threads",
+  "5c5d8d5bcc6f6efa": "V9 Code, Threads",
   "fef8fba3d31d6e90": ["Tentar enviar ", ["name"], " novamente"],
   "c487d01b5d9e8bf4": ["Enviando ", ["name"], ", ", ["percent"], "%"],
   "b7fc3c8b11777d62": ["Abrir ", ["name"]],
@@ -11092,7 +11092,7 @@
       "t": "s"
     }
   },
-  "bb42e5259b4a0da4": "Ajuda a equipe do T3 Code a corrigir problemas de conexão. Os traces incluem tempos, tipos de erro, um ID desta sessão do app e a versão do app, nunca suas conversas, prompts ou código. Você pode mudar isso em Configurações > Sobre o T3 Code > Diagnóstico.",
+  "ca4e3efa4fcf62cf": "Ajuda a equipe do V9 Code a corrigir problemas de conexão. Os traces incluem tempos, tipos de erro, um ID desta sessão do app e a versão do app, nunca suas conversas, prompts ou código. Você pode mudar isso em Configurações > Sobre o V9 Code > Diagnóstico.",
   "303f9e0e53a6ce33": ["Ações de ", ["environment"]],
   "380ac33a4ff9f22e": "Carregando ambientes",
   "5db99c0d6e154509": "As conexões deste dispositivo são gerenciadas em Configurações.",
@@ -11255,14 +11255,14 @@
   "7464b878a45eda77": "Os registros de falhas na inicialização só são mantidos nas builds da loja e do TestFlight.",
   "b769ecfb64585798": "Relatórios de falhas",
   "dc7bb245682702c3": "Enviar relatórios de falhas",
-  "e98d7b1583b5057c": [
+  "d6391e173ec53bbc": [
     "Quando o app se conecta a um computador pelo ",
     ["product"],
-    ", ele envia à equipe do T3 Code quanto tempo cada etapa levou, o tipo de erro, um ID desta sessão do app e a versão do app. Os traces nunca incluem suas conversas, prompts ou código."
+    ", ele envia à equipe do V9 Code quanto tempo cada etapa levou, o tipo de erro, um ID desta sessão do app e a versão do app. Os traces nunca incluem suas conversas, prompts ou código."
   ],
   "93eb8ae0bf209025": "Lendo log de falhas…",
   "4429ccae147b2b2f": "Cole o relatório em uma issue do GitHub. Ele contém a versão do app, a mensagem de erro do JavaScript e a pilha de componentes. As mensagens de erro podem citar valores do app, então revise antes de compartilhar.",
-  "58df920ec2681250": "Quando o app falha ou encontra um erro, ele envia a mensagem de erro, o stack trace, a versão do app e o modelo e a versão do sistema do dispositivo à equipe do T3 Code. Cada inicialização também envia os tempos de inicialização. Os relatórios levam um ID aleatório desta instalação.",
+  "6560c0cde8d9a554": "Quando o app falha ou encontra um erro, ele envia a mensagem de erro, o stack trace, a versão do app e o modelo e a versão do sistema do dispositivo à equipe do V9 Code. Cada inicialização também envia os tempos de inicialização. Os relatórios levam um ID aleatório desta instalação.",
   "1dd993097b000338": "Não foi possível exibir o diff",
   "9f5803fbf9c4c9f2": "Tente carregar a visualização do diff novamente.",
   "6303d25312581389": "Tentar o diff novamente",
@@ -13115,7 +13115,7 @@
   ],
   "1f8486f9b5a75976": "Não foi possível salvar o acesso ao uso",
   "411d9136c9e0dae3": "Mostrar o uso dos agentes?",
-  "b8621dc367f22530": "O T3 Code lê isso de cada agente em todo o sistema. Escolha quais agentes permitir.",
+  "6e121c14dbe154a5": "O V9 Code lê isso de cada agente em todo o sistema. Escolha quais agentes permitir.",
   "16d1331d666983ae": "Você pode mudar isso para cada agente em Configurações → Provedores, na web ou no desktop.",
   "20b2af0ee024aed5": [["environment"], " · ", ["detail"]],
   "a4620bf76d66be52": "Permitir",
@@ -13275,7 +13275,7 @@
   "7b24d6356be51736": "Iniciar ditado",
   "6cd19936ba9f9f89": "Tentar o ditado novamente",
   "136e886dfbe5951a": "O gravador de voz não está pronto. Tente novamente.",
-  "8aa3e3ac3bbc5255": "Atualize o T3 Code para transcrever em um ambiente.",
+  "1db8f778336cc479": "Atualize o V9 Code para transcrever em um ambiente.",
   "60fbd9ca94b40a70": ["Motivo para ", ["title"]],
   "5609160185fd6322": [
     "perguntou",
@@ -13556,7 +13556,7 @@
   "d94081fe7365f85b": "Não foi possível adicionar a máquina:",
   "a91876ba6f77c9da": "Não foi possível rejeitar a máquina.",
   "9d4f6d521e23b390": "Não foi possível rejeitar a máquina:",
-  "92ec6fee3f2afee1": "Entre no T3 Connect antes de adicionar ou rejeitar uma máquina.",
+  "62e57dc1b7a86c6d": "Entre no V9 Connect antes de adicionar ou rejeitar uma máquina.",
   "53d86c6c1d6bd54c": "Adicione-a apenas se a máquina mostrar este código.",
   "ed5a32eddd489a9d": "Aguardando a máquina se conectar",
   "60886391b6fa0380": "A chave desta solicitação não corresponde. Rejeite-a.",
@@ -13588,7 +13588,14 @@
   "9f93cd2411723c4a": "Toque e segure uma thread. Escolha “Mais” → “Adicionar ao grupo” ou, se já estiver em um grupo, “Mais” → “Grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
   "3842b7c563d94e76": "Toque e segure uma thread. Em “Mais” e depois “Organizar”, se aparecer, escolha “Adicionar ao grupo” ou “Mover para o grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " thread"], "other": [["shown"], " threads"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " thread"],
+        "other": [["shown"], " threads"]
+      }
+    ]
   ],
   "079c938b15263152": [
     [
@@ -13625,14 +13632,14 @@
   "d026e4c5624bd14c": ["Fixar ", ["title"]],
   "4b3c32488aeb6888": ["A sessão deste dispositivo em ", ["host"], " expirou"],
   "4f999b756625e3c9": ["O acesso deste dispositivo a ", ["host"], " foi revogado"],
-  "2c0262f6931c8c4d": ["O T3 Code em ", ["host"], " não recebeu o login deste dispositivo"],
-  "96b19540d3b0d48b": "O T3 Connect rejeitou a prova de login deste dispositivo",
-  "133b5b6c6db541b9": ["O T3 Code em ", ["host"], " rejeitou a prova de login deste dispositivo"],
+  "1dbae0ac9c68296e": ["O V9 Code em ", ["host"], " não recebeu o login deste dispositivo"],
+  "5ff9c7fe8c22fcde": "O V9 Connect rejeitou a prova de login deste dispositivo",
+  "f1c7e844f157e041": ["O V9 Code em ", ["host"], " rejeitou a prova de login deste dispositivo"],
   "99764ff16fb386f2": ["Este dispositivo não tem permissão para acessar ", ["host"]],
-  "f121312ffb55e385": [
+  "e053310141f08504": [
     "A sessão deste dispositivo em ",
     ["host"],
-    " expirou. Tente novamente ou saia do T3 Connect e faça login novamente."
+    " expirou. Tente novamente ou saia do V9 Connect e faça login novamente."
   ],
   "296de0abdaad2844": [
     "A sessão deste dispositivo em ",
@@ -13662,16 +13669,16 @@
     ["host"],
     "."
   ],
-  "2e7dc4607c528a79": "Tente novamente. Se continuar falhando, saia do T3 Connect e faça login novamente.",
+  "ff81de7fac77f3e3": "Tente novamente. Se continuar falhando, saia do V9 Connect e faça login novamente.",
   "f6b8265f592c9ff9": [
     "Tente novamente. Se continuar falhando, verifique qualquer proxy entre este dispositivo e ",
     ["host"],
     " ou pareie este dispositivo novamente."
   ],
-  "cfce15ec99663778": [
+  "d8071cc99d43d292": [
     "O login deste dispositivo em ",
     ["host"],
-    " não concede o acesso necessário. Tente novamente ou saia do T3 Connect e faça login novamente."
+    " não concede o acesso necessário. Tente novamente ou saia do V9 Connect e faça login novamente."
   ],
   "be9c037310085460": [
     "O login deste dispositivo em ",
@@ -13680,10 +13687,10 @@
     ["host"],
     " que conceda as permissões necessárias."
   ],
-  "a424fe10a4cfed9d": [
-    "O T3 Code em ",
+  "15f8ea4683b005d9": [
+    "O V9 Code em ",
     ["host"],
-    " não aceitou o login deste dispositivo. Tente novamente ou saia do T3 Connect e faça login novamente."
+    " não aceitou o login deste dispositivo. Tente novamente ou saia do V9 Connect e faça login novamente."
   ],
   "57b997ea239b01eb": "O ambiente não recebeu credenciais para esta solicitação.",
   "4e35f20768655e8d": "A sessão do ambiente expirou.",
@@ -13758,7 +13765,7 @@
   "06159fe223ae0433": "Pular blocos de código",
   "95be9183d2878d55": "Parar prévia",
   "92d17671e6a4dff8": "Reproduzir prévia",
-  "184c28e16922152d": "Este é o T3 Code. A resposta do seu agente está pronta para ser lida em voz alta.",
+  "5d3c51c71b480c6c": "Este é o V9 Code. A resposta do seu agente está pronta para ser lida em voz alta.",
   "8ed56457c94b3078": "É executado no ambiente selecionado, então as respostas são lidas sem sair dele.",
   "635dac88b4f0e978": ["Cancelar o download de ", ["name"]],
   "f3df412f1662e110": [["percent"], "% baixado"],
@@ -13993,23 +14000,23 @@
   "56ef974c72b05473": "Tirar foto",
   "b3e9819921187846": "Não foi possível abrir a câmera.",
   "ee904ce2d9eb12e8": "Não foi possível carregar esta imagem.",
-  "3b4425712658dc07": "Permita que o T3 Code adicione fotos nos Ajustes.",
+  "abc575d3814e1b00": "Permita que o V9 Code adicione fotos nos Ajustes.",
   "9cbfb8fc9be6b579": ["Monitorando os pull requests ", ["references"]],
   "8aa9ad39cfb09049": "O relay está limitando as atualizações de atividade do agente deste ambiente.",
-  "a00650204a67f954": "Só é possível parear diretamente um endereço encontrado pelo T3 Connect.",
+  "28f0c9060b22c4a9": "Só é possível parear diretamente um endereço encontrado pelo V9 Connect.",
   "3706b4712aa54731": "Conecte-se a este ambiente antes de parear diretamente.",
-  "19ec7f443ee94399": "Atualize o T3 Code neste ambiente para parear diretamente.",
+  "d2fc917e6a10eea8": "Atualize o V9 Code neste ambiente para parear diretamente.",
   "2f27f3ecb9bf8c15": ["O ambiente não conseguiu emitir um código de pareamento: ", ["cause"]],
   "fdf05ae83a79abfe": "Este ambiente não está mais salvo.",
   "515cd49a93147b17": "Este dispositivo não conseguiu assinar a solicitação de pareamento.",
   "e0714695efb14842": "encontrado automaticamente",
   "ef47854ab3206640": "Pareando…",
   "38d7dab5d4d934bd": "Parear diretamente",
-  "4d46008614db6682": "Conecte-se a este ambiente pelo T3 Connect antes de parear diretamente.",
-  "392aee0f679754d8": "Você saiu do T3 Connect durante o pareamento.",
+  "d38b6081e72143fc": "Conecte-se a este ambiente pelo V9 Connect antes de parear diretamente.",
+  "18564d23291bc29a": "Você saiu do V9 Connect durante o pareamento.",
   "7277ba8fdbec9bf4": "pareado diretamente",
   "e5b172ccc7d67441": "Pareado diretamente",
-  "58e50732a57c3e94": "Removido quando você sai do T3 Connect ou troca de conta.",
+  "7152c3e8d1dafa98": "Removido quando você sai do V9 Connect ou troca de conta.",
   "5a6ecd53c23f1ef1": [["address"], " · pareado diretamente"],
   "d26940b4c84bc412": "Não foi possível parear diretamente",
   "cf60d69dc03bf548": "Esta rota foi alterada ou removida durante o pareamento.",
@@ -14126,8 +14133,8 @@
   "36f90da0385c22bf": ["Conectando a ", ["target"], "…"],
   "a225a064cdcfc41a": [["target"], " ainda não aprovou este dispositivo."],
   "9a0dec0467a9d35e": ["Não foi possível conectar a ", ["target"], "."],
-  "308d0f4d21435be5": [["target"], " não está online no T3 Code."],
-  "8b02d3cdb4d6ac64": "Inicie o T3 Code lá e reconecte para vincular sem um código de pareamento.",
+  "71d3dd2b2b2497c1": [["target"], " não está online no V9 Code."],
+  "3df27f9f39df96ba": "Inicie o V9 Code lá e reconecte para vincular sem um código de pareamento.",
   "652e3e4292197762": "Só quando uma thread precisar de você",
   "c484a6192b725afd": "Aprovações, perguntas e falhas. Turnos concluídos ficam em silêncio.",
   "733b1f24386eec96": "Não foi possível atualizar as notificações",

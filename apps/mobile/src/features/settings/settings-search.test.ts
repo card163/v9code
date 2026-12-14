@@ -7,7 +7,7 @@ const SECTIONS = [
   {
     title: "Connections",
     rows: [
-      { id: "account", label: "T3 Account" },
+      { id: "account", label: "V9 Account" },
       { id: "SettingsEnvironments", label: "Environments" },
     ],
   },

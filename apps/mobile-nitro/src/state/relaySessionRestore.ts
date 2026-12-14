@@ -30,7 +30,7 @@ function cancelHandoff(): void {
 export function restoreRelaySession(entries: Iterable<ConnectionCatalogEntry>): void {
   // Launch only: once Clerk has named the account, its own reader is the one to keep.
   if (restored || clerkLoaded) return;
-  // Only an environment reached through T3 Connect pays for the Keychain read.
+  // Only an environment reached through V9 Connect pays for the Keychain read.
   let usesRelay = false;
   for (const entry of entries) usesRelay ||= entry.enabled && hasRelayRoute(entry);
   if (!usesRelay) return;

@@ -485,7 +485,7 @@ export function SourceControlProviderScreen() {
   );
 }
 
-/** Signs an environment in through a forge's own app, such as T3 Code for GitHub. */
+/** Signs an environment in through a forge's own app, such as V9 Code for GitHub. */
 function AppSignInRow(props: {
   readonly environment: SettingsTarget;
   readonly definition: SourceControlDefinition;

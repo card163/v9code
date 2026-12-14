@@ -17,7 +17,7 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { textDirection } from "~/textDirection";
 
-const T3_CONNECT_NAME = "T3 Connect";
+const T3_CONNECT_NAME = "V9 Connect";
 
 export function formatDesktopSshTarget(target: DesktopSshEnvironmentTarget): string {
   const host =

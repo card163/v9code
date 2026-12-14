@@ -82,7 +82,7 @@ const layerCapabilities = Layer.effectContext(
           if (session === null) {
             return yield* new ConnectionBlockedError({
               reason: "authentication",
-              detail: m(msg`Sign in to ${{ product: "T3 Connect" }} to connect this environment.`),
+              detail: m(msg`Sign in to ${{ product: "V9 Connect" }} to connect this environment.`),
             });
           }
           const token = yield* session.readClerkToken().pipe(
@@ -97,7 +97,7 @@ const layerCapabilities = Layer.effectContext(
           if (token === null) {
             return yield* new ConnectionBlockedError({
               reason: "authentication",
-              detail: m(msg`The ${{ product: "T3 Connect" }} session is unavailable.`),
+              detail: m(msg`The ${{ product: "V9 Connect" }} session is unavailable.`),
             });
           }
           return token;

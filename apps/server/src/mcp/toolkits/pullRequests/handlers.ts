@@ -326,7 +326,7 @@ const localFailureReason = (error: unknown): PullRequestLocalFailure | undefined
   const reason = git?.reason ?? chain.find(isGitManagerError)?.reason;
   if (reason !== undefined) return reason;
   if (chain.some(isPushHooksUnapproved)) return "push-hooks-unapproved";
-  // No provider has this kind: the remote is no forge T3 Code knows, so no host was asked.
+  // No provider has this kind: the remote is no forge V9 Code knows, so no host was asked.
   if (chain.some((cause) => isSourceControlProviderError(cause) && cause.provider === "unknown")) {
     return "unknown-host";
   }
@@ -354,7 +354,7 @@ const createFailure = (error: { readonly message: string }, detail = error.messa
 const PUSH_HOOKS_DECLINED =
   "The person declined to run this repository's push hooks. Nothing was pushed and no PR was opened.";
 const PUSH_HOOKS_UNCONFIRMED =
-  "T3 Code has no approval from the person for this repository's push hooks. Nothing was pushed and no PR was opened. Call again to ask.";
+  "V9 Code has no approval from the person for this repository's push hooks. Nothing was pushed and no PR was opened. Call again to ask.";
 const PUSH_HOOKS_KEPT_CHANGING =
   "This repository's push hooks kept changing while approval was asked. Nothing was pushed.";
 const LABELS_NOT_ADDED =

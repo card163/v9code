@@ -42,7 +42,7 @@ export interface CloudAccount {
   readonly email: string | null;
 }
 
-/** The signed-in T3 Connect account, or `null`. Read with `useAtomValue`. */
+/** The signed-in V9 Connect account, or `null`. Read with `useAtomValue`. */
 export const cloudAccountAtom = Atom.make<CloudAccount | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("nitro:cloud-account"),
@@ -70,7 +70,7 @@ export const cloudAccountLoadedAtom = Atom.make(false).pipe(
   Atom.withLabel("nitro:cloud-account-loaded"),
 );
 
-/** The account's registered servers, for the T3 Connect profile page. */
+/** The account's registered servers, for the V9 Connect profile page. */
 export const managedRelayQueries = createManagedRelayQueryManager(relayAtomRuntime, {
   onHostLinked: (registry) =>
     void runAtomCommand(registry, relayEnvironmentDiscovery.refreshAfterMutation, undefined),
@@ -189,8 +189,8 @@ export function startCloudAccount(): Promise<void> {
 }
 
 /**
- * Presents the T3 Account sheet (Clerk's sign-in, then its profile with `connectPage` as the
- * "T3 Connect" page). Signing out from the profile drops this device's relay state too.
+ * Presents the V9 Account sheet (Clerk's sign-in, then its profile with `connectPage` as the
+ * "V9 Connect" page). Signing out from the profile drops this device's relay state too.
  * `onAccountSignedIn` runs once the sheet closes on an account that signed in while it was open.
  */
 export async function presentCloudAccount(

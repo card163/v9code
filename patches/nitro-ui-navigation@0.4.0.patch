@@ -759,7 +759,7 @@ index 261bc62209f17ba4ab25d13182aa0fde731b2ac1..45b05c36a1fb943c33f4b8358cdd56d8
  
    func attachTo(parent: any HybridViewControllerSpec) throws {
      let parentController = parent.viewController
-+    // T3 Code draws its own tab bar on iPad (T3UIKit's ComposeTab) and hides this one, but only
++    // V9 Code draws its own tab bar on iPad (T3UIKit's ComposeTab) and hides this one, but only
 +    // once it finds the controller. A split view that appears under the bar first keeps the bar's
 +    // height in its columns' safe area, and tabs remounted on screen appear before that.
 +    if #available(iOS 18.0, *), UIDevice.current.userInterfaceIdiom == .pad {
@@ -2677,7 +2677,7 @@ index 7172c64a884fa4a2a4fc9e09fa18da6716f00a50..63ed8351c647b9d5f01107adc2c12e0d
  export type { TabBarIcon, TabBarSymbol, TabNavigationOptions } from './TabNavigationOptions'
  export type { TabNavigationProp } from './TabNavigationProp'
  export { useSplitView, type SplitView } from './useSplitView'
-+// T3 Code: the stack and split parts, for apps/mobile-nitro's navigators that present routes as sheets.
++// V9 Code: the stack and split parts, for apps/mobile-nitro's navigators that present routes as sheets.
 +export { createNavigatorFactory, NavigationProvider, useNavigationBuilder, type DefaultNavigatorOptions, type ParamListBase, type TypedNavigator } from '@react-navigation/core'
 +export { StackActions, StackRouter, type StackActionHelpers, type StackNavigationState, type StackRouterOptions } from '@react-navigation/routers'
 +export { NativeStackHost } from './NativeStackHost'

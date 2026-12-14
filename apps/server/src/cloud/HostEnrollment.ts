@@ -84,7 +84,7 @@ const terminalStatusForRefusal = (
     : null;
 };
 
-/** True when this machine holds a T3 Connect link that was not revoked. */
+/** True when this machine holds a V9 Connect link that was not revoked. */
 export const isLinkedLocally = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const [linkedUser, revoked] = yield* Effect.all([
@@ -229,7 +229,7 @@ const signHostProof = Effect.fn("cloud.host_enrollment.sign_proof")(function* (
 
 const unreachable = (cause: unknown) =>
   new HostEnrollmentUnavailableError({
-    message: "Could not reach T3 Connect. Check this machine's network connection.",
+    message: "Could not reach V9 Connect. Check this machine's network connection.",
     cause,
   });
 
@@ -248,7 +248,7 @@ const postHostProof = Effect.fn("cloud.host_enrollment.post")(
         Effect.mapError(
           (cause) =>
             new HostEnrollmentUnavailableError({
-              message: "T3 Connect returned an unexpected response.",
+              message: "V9 Connect returned an unexpected response.",
               cause,
             }),
         ),
@@ -259,7 +259,7 @@ const postHostProof = Effect.fn("cloud.host_enrollment.post")(
     );
     if (response.status >= 500 || response.status === 408 || Option.isNone(decoded)) {
       return yield* new HostEnrollmentUnavailableError({
-        message: `T3 Connect is unavailable (HTTP ${response.status}). Retry later.`,
+        message: `V9 Connect is unavailable (HTTP ${response.status}). Retry later.`,
       });
     }
     const error = decoded.value;
@@ -395,7 +395,7 @@ export const stepHostEnrollment = Effect.fn("cloud.host_enrollment.step")(functi
   if (linked._tag === "Failure") {
     const error = Cause.squash(linked.cause);
     yield* update({ lastError: error instanceof Error ? error.message : "Linking failed." });
-    yield* Effect.logWarning("T3 Connect host enrollment could not link yet", {
+    yield* Effect.logWarning("V9 Connect host enrollment could not link yet", {
       requestId: record.requestId,
       cause: linked.cause,
     });
@@ -421,7 +421,7 @@ export const runHostEnrollment = Effect.fn("cloud.host_enrollment.run")(function
       Effect.catchCause((cause) =>
         Cause.hasInterrupts(cause)
           ? Effect.interrupt
-          : Effect.logWarning("T3 Connect host enrollment poll failed", { cause }).pipe(
+          : Effect.logWarning("V9 Connect host enrollment poll failed", { cause }).pipe(
               Effect.as(true),
             ),
       ),

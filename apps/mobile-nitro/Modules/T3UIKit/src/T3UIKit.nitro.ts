@@ -169,7 +169,7 @@ export declare class T3UIKit extends HybridObject {
 
   /**
    * Saves an image or video URL (remote HTTP(S) or local file) to Photos on iOS, or to
-   * Pictures/T3 Code or Movies/T3 Code on Android 10+. Shows `toastMessage` on Android when non-empty.
+   * Pictures/V9 Code or Movies/V9 Code on Android 10+. Shows `toastMessage` on Android when non-empty.
    */
   saveToMediaLibrary(
     url: string,

@@ -76,7 +76,7 @@ export interface SshConnectionInput {
 
 export interface DirectPairingInput {
   readonly environmentId: EnvironmentId;
-  /** A route T3 Connect found (`isRelayLearnedRoute`). */
+  /** A route V9 Connect found (`isRelayLearnedRoute`). */
   readonly routeId: string;
 }
 
@@ -101,9 +101,9 @@ export class ConnectionOnboarding extends Context.Service<
       ConnectionAttemptError | Persistence.ConnectionPersistenceError
     >;
     /**
-     * Pairs this device with an address T3 Connect found, using a code the host mints over the
+     * Pairs this device with an address V9 Connect found, using a code the host mints over the
      * live Connect session and binds to this device's key. The host lists the new session like
-     * any paired device; a T3 Connect sign-out removes it from this device.
+     * any paired device; a V9 Connect sign-out removes it from this device.
      */
     readonly pairDirectly: (
       input: DirectPairingInput,
@@ -282,7 +282,7 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       learned?._tag !== "BearerConnectionProfile"
     ) {
       return yield* directPairingError(
-        msg("Only an address T3 Connect found can be paired directly."),
+        msg("Only an address V9 Connect found can be paired directly."),
       );
     }
     const mintCode = Effect.gen(function* () {
@@ -299,12 +299,12 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       );
       if (!signsInThroughConnect(active)) {
         return yield* directPairingError(
-          msg("Connect to this environment through T3 Connect before pairing directly."),
+          msg("Connect to this environment through V9 Connect before pairing directly."),
         );
       }
       if (!supportsDirectPairing(prepared.descriptor)) {
         return yield* directPairingError(
-          msg("Update T3 Code on this environment to pair directly."),
+          msg("Update V9 Code on this environment to pair directly."),
         );
       }
       return yield* executeConnectedEnvironmentHttpRequest({
@@ -365,7 +365,7 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
     });
     const directPairing = { generation, routeId: input.routeId };
     if (!(yield* registry.register(registration, { directPairing }))) {
-      return yield* directPairingError(msg("You signed out of T3 Connect while pairing."));
+      return yield* directPairingError(msg("You signed out of V9 Connect while pairing."));
     }
   },
 );

@@ -791,7 +791,7 @@ describe("EnvironmentRegistry", () => {
   );
 
   it.effect(
-    "wakes a backed-off T3 Connect environment when discovery reports a fresh online check, and ignores offline or stale checks",
+    "wakes a backed-off V9 Connect environment when discovery reports a fresh online check, and ignores offline or stale checks",
     () =>
       Effect.gen(function* () {
         const environmentId = RELAY_TARGET.environmentId;
@@ -987,7 +987,7 @@ describe("EnvironmentRegistry", () => {
           expect((yield* entry(first))?.target).toEqual(
             new RelayConnectionTarget({ environmentId: first, label: first }),
           );
-          // A machine saved over another route gets no T3 Connect route, and an unchecked one waits.
+          // A machine saved over another route gets no V9 Connect route, and an unchecked one waits.
           expect(connectionRoutes((yield* entry(BEARER_TARGET.environmentId))!)).toHaveLength(1);
           expect(yield* entry(second)).toBeUndefined();
 
@@ -1878,7 +1878,7 @@ describe("EnvironmentRegistry routes", () => {
   const lanRegistration = (target = LAN_TARGET, profile = LAN_PROFILE) =>
     new BearerConnectionRegistration({ target, profile, credential: BEARER_CREDENTIAL });
 
-  it.effect("adds a paired LAN route ahead of T3 Connect instead of replacing it", () =>
+  it.effect("adds a paired LAN route ahead of V9 Connect instead of replacing it", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness([RELAY_TARGET]);
       yield* Effect.gen(function* () {
@@ -1924,7 +1924,7 @@ describe("EnvironmentRegistry routes", () => {
     }),
   );
 
-  it.effect("signing out of T3 Connect keeps an environment that still has a LAN route", () =>
+  it.effect("signing out of V9 Connect keeps an environment that still has a LAN route", () =>
     Effect.gen(function* () {
       // Paired with a code minted over Connect, so it belongs to the signed-in account.
       const pairedOverConnect = new BearerConnectionTarget({

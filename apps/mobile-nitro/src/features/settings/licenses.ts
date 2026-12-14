@@ -102,7 +102,7 @@ export const NITRO_LICENSES: ReadonlyArray<LicenseEntry> = [
     version: "1.2.0-t3.20",
     license: "MIT",
     source: "https://github.com/juliusmarminge/enriched-markdown",
-    noticeText: mitNotice("Copyright (c) Software Mansion and T3 Code contributors"),
+    noticeText: mitNotice("Copyright (c) Software Mansion and V9 Code contributors"),
   },
   {
     key: "tree-sitter",
