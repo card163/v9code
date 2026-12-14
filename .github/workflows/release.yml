@@ -4,7 +4,15 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # build again and add to an existing release: pick the tag, e.g. v0.0.1
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -16,7 +24,7 @@ jobs:
       fail-fast: false # one platform failing must not stop the others
       matrix:
         include:
-          - { os: macos-14, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
           - { os: macos-15-intel, target: x86_64-apple-darwin, name: macos-x64 }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: linux-x64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
@@ -26,6 +34,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,7 +62,7 @@ jobs:
 
       - name: Package
         run: |
-          VERSION="${GITHUB_REF_NAME}"
+          VERSION="$TAG"
           NAME="${{ matrix.name }}"
           T="target/${{ matrix.target }}/release"
           mkdir -p dist
@@ -95,11 +105,9 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           cd dist
           ls -la
-          sha256sum * > SHA256SUMS.txt
           cat > ../notes.md <<'NOTES'
           ## V9 Code
 
@@ -108,4 +116,13 @@ jobs:
           - `SHA256SUMS.txt` lists the checksums.
           NOTES
           sed -i 's/^          //' ../notes.md
-          gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --title "V9 Code $TAG" --notes-file ../notes.md --verify-tag
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # the release exists (a platform was added later): upload, then redo the checksums over everything
+            gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
+            mkdir ../all && gh release download "$TAG" --dir ../all --clobber --repo "$GITHUB_REPOSITORY" --pattern '*'
+            (cd ../all && rm -f SHA256SUMS.txt && sha256sum * > SHA256SUMS.txt)
+            gh release upload "$TAG" ../all/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            sha256sum * > SHA256SUMS.txt
+            gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --title "V9 Code $TAG" --notes-file ../notes.md --verify-tag
+          fi
