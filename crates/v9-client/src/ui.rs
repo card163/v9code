@@ -20,6 +20,8 @@ pub enum Block {
     Heading(u8, String),
     Code(String),
     Bullet(String),
+    /// `1. text`: the number as written, then the text.
+    Numbered(String, String),
     Para(String),
 }
 
@@ -55,6 +57,9 @@ pub fn blocks(text: &str) -> Vec<Block> {
         } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
             flush(&mut para, &mut out);
             out.push(Block::Bullet(b.to_string()));
+        } else if let Some((n, rest)) = numbered(t) {
+            flush(&mut para, &mut out);
+            out.push(Block::Numbered(n.to_string(), rest.to_string()));
         } else if t.is_empty() {
             flush(&mut para, &mut out);
         } else {
@@ -67,6 +72,84 @@ pub fn blocks(text: &str) -> Vec<Block> {
     }
     flush(&mut para, &mut out);
     out
+}
+
+/// `12. text` -> ("12", "text").
+fn numbered(line: &str) -> Option<(&str, &str)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 3 {
+        return None;
+    }
+    let rest = line[digits..].strip_prefix(". ")?;
+    Some((&line[..digits], rest))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Style {
+    Plain,
+    Bold,
+    Italic,
+    Code,
+}
+
+/// Splits one line of text into styled runs: `code`, **bold**, *italic*. A marker without a
+/// partner stays literal, so half-streamed text never flickers into odd shapes.
+pub fn inline(text: &str) -> Vec<(Style, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(Style, String)> = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    let find = |from: usize, pat: &[char]| -> Option<usize> { (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..j + pat.len()] == *pat) };
+    while i < chars.len() {
+        let (marker, style): (&[char], Style) = if chars[i] == '`' {
+            (&['`'], Style::Code)
+        } else if chars[i..].starts_with(&['*', '*']) {
+            (&['*', '*'], Style::Bold)
+        } else if chars[i] == '*' {
+            (&['*'], Style::Italic)
+        } else {
+            plain.push(chars[i]);
+            i += 1;
+            continue;
+        };
+        let start = i + marker.len();
+        // the content must not start or end with a space, and must not be empty
+        let end = find(start, marker).filter(|&e| e > start && !chars[start].is_whitespace() && !chars[e - 1].is_whitespace());
+        match end {
+            Some(e) => {
+                if !plain.is_empty() {
+                    out.push((Style::Plain, std::mem::take(&mut plain)));
+                }
+                out.push((style, chars[start..e].iter().collect()));
+                i = e + marker.len();
+            }
+            None => {
+                plain.extend(marker);
+                i = start;
+            }
+        }
+    }
+    if !plain.is_empty() {
+        out.push((Style::Plain, plain));
+    }
+    out
+}
+
+fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
+    use egui::text::{LayoutJob, TextFormat};
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    let strong = if ui.visuals().dark_mode { Color32::WHITE } else { Color32::BLACK };
+    for (style, run) in inline(text) {
+        let fmt = match style {
+            Style::Plain => TextFormat::simple(body.clone(), p.text),
+            Style::Bold => TextFormat::simple(body.clone(), strong),
+            Style::Italic => TextFormat { italics: true, ..TextFormat::simple(body.clone(), p.text) },
+            Style::Code => TextFormat { background: p.code, ..TextFormat::simple(egui::FontId::monospace(13.0), p.text) },
+        };
+        job.append(&run, 0.0, fmt);
+    }
+    ui.add(egui::Label::new(job).wrap());
 }
 
 fn heading(line: &str) -> Option<Block> {
@@ -84,23 +167,45 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
                 ui.add_space(4.0);
                 ui.label(RichText::new(t).strong().size(size));
             }
-            Block::Code(c) => {
-                egui::Frame::new().fill(p.code).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(c).monospace());
-                });
-            }
+            Block::Code(c) => code_block(ui, &c, &p),
             Block::Bullet(t) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("•").color(p.weak));
-                    ui.label(t);
+                    inline_label(ui, &t, &p);
                 });
             }
-            Block::Para(t) => {
-                ui.label(t);
+            Block::Numbered(n, t) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{n}.")).color(p.weak));
+                    inline_label(ui, &t, &p);
+                });
             }
+            Block::Para(t) => inline_label(ui, &t, &p),
         }
     }
+}
+
+/// A code block with a Copy button that says "Copied" for a moment.
+fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
+    egui::Frame::new().fill(p.code).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let key = ui.make_persistent_id(("copied", code));
+        let now = ui.input(|i| i.time);
+        let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(key));
+        let recent = copied_at.is_some_and(|t| now - t < 1.5);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if recent { "Copied" } else { "Copy" };
+                let r = ui.add(egui::Button::new(RichText::new(label).small().color(p.weak)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    ui.ctx().copy_text(code.to_string());
+                    ui.ctx().data_mut(|d| d.insert_temp(key, now));
+                    ui.ctx().request_repaint_after(Duration::from_millis(1600));
+                }
+            });
+        });
+        ui.add(egui::Label::new(RichText::new(code).monospace()).wrap());
+    });
 }
 
 // ---------------------------------------------------------------- app
@@ -113,6 +218,8 @@ enum Action {
     Answer { thread: String, req: String, option: Option<String>, label: String },
     DeleteThread(String),
     ToggleChanges,
+    /// Send from the start page: a new thread, then its first message.
+    StartThread,
     ToggleTerminal,
     TermInput { thread: String, id: String, data: Vec<u8> },
     TermResize { thread: String, id: String, cols: u16, rows: u16 },
@@ -282,6 +389,12 @@ impl App {
                 self.backend.send(Cmd::Answer { thread, req, option });
             }
             Action::Send(thread) => self.send(&thread),
+            Action::StartThread => {
+                self.apply(Action::NewThread);
+                if let Some(id) = self.state.selected.clone() {
+                    self.send(&id);
+                }
+            }
             Action::ToggleChanges => {
                 self.changes_open = !self.changes_open;
                 self.want_diff = self.changes_open;
@@ -331,6 +444,12 @@ impl App {
                 self.probes.insert(c.id.clone(), "Testing…".into());
                 self.backend.send(Cmd::Probe { connection: c.id.clone(), link: c.link() });
             }
+        }
+        if d.frame == 3 && self.state.threads.is_empty() {
+            // nothing to drive: just show the start page
+            d.sent = d.prompts.len();
+            d.typed = true;
+            d.frame = 40;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
         let thread = self.state.threads.first().map(|t| t.id.clone());
@@ -438,6 +557,12 @@ impl eframe::App for App {
         self.drain();
         self.run_demo(ui.ctx());
         let mut actions = Vec::new();
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            actions.push(Action::NewThread);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.settings_open = !self.settings_open;
+        }
         if self.want_diff && self.changes_open {
             self.request_diff();
         }
@@ -470,7 +595,7 @@ impl App {
             let conn = self.connection_for_new();
             ui.horizontal(|ui| {
                 let w = ui.available_width() - 34.0;
-                if ui.add_enabled(conn.is_some(), egui::Button::new(RichText::new("+  New thread").strong()).min_size(egui::vec2(w, 32.0)).fill(p.card).stroke(egui::Stroke::new(1.0, p.line))).clicked() {
+                if ui.add_enabled(conn.is_some(), egui::Button::new(RichText::new("+  New thread").strong()).min_size(egui::vec2(w, 32.0)).fill(p.card).stroke(egui::Stroke::new(1.0, p.line))).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("New thread (Cmd+N)").clicked() {
                     actions.push(Action::NewThread);
                 }
                 // where the next thread goes
@@ -801,14 +926,21 @@ impl App {
         let Some(id) = selected else {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() / 3.0);
-                    ui.label(RichText::new("What should we build?").size(28.0));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(if self.state.connections.is_empty() {
-                        "Add a connection in Settings: the proxy address and its access token."
+                    ui.add_space((ui.available_height() / 3.0 - 40.0).max(20.0));
+                    ui.label(RichText::new("What should we build?").size(30.0));
+                    ui.add_space(14.0);
+                    if self.state.connections.is_empty() {
+                        ui.label(RichText::new("Add a connection first: the proxy address and its access token.").color(p.weak));
+                        ui.add_space(8.0);
+                        if ui.add(egui::Button::new(RichText::new("Add a connection").color(Color32::WHITE)).fill(p.accent).min_size(egui::vec2(0.0, 34.0))).clicked() {
+                            self.settings_open = true;
+                        }
                     } else {
-                        "Start a new thread from the sidebar."
-                    }).color(p.weak));
+                        let col = ui.available_width().min(680.0);
+                        ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, "", actions, &p));
+                        let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone());
+                        ui.label(RichText::new(match project { Some(n) => format!("in {n}"), None => "no project selected (the ▾ next to New thread picks one)".into() }).small().color(p.weak));
+                    }
                 });
             });
             return;
@@ -830,10 +962,10 @@ impl App {
             ui.horizontal(|ui| {
                 // buttons keep their place; the title gives way when space is short
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(self.terminal_open, "Terminal").clicked() {
+                    if ui.selectable_label(self.terminal_open, "Terminal").on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("A shell on the agent's machine").clicked() {
                         actions.push(Action::ToggleTerminal);
                     }
-                    if ui.selectable_label(self.changes_open, "Changes").clicked() {
+                    if ui.selectable_label(self.changes_open, "Changes").on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("What the agent changed in the project").clicked() {
                         actions.push(Action::ToggleChanges);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -877,7 +1009,9 @@ impl App {
 
     /// The rounded input box with the send/stop button, and a quiet status line under it.
     fn composer(&mut self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette) {
-        let busy = self.state.thread(id).is_some_and(|t| t.busy);
+        // an empty id is the start page: sending makes a new thread
+        let start = id.is_empty();
+        let busy = !start && self.state.thread(id).is_some_and(|t| t.busy);
         let box_id = ui.make_persistent_id(("composer", id));
         let focused = ui.ctx().memory(|m| m.has_focus(box_id));
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -894,13 +1028,15 @@ impl App {
                     .hint_text("Ask anything. Shift+Enter for a new line."),
             );
             ui.horizontal(|ui| {
-                if let Some(t) = self.state.thread(id) {
-                    let agent = self.state.connection(&t.connection).map(|c| if c.agent.is_empty() { c.name.clone() } else { format!("{} · {}", c.name, c.agent) }).unwrap_or_default();
+                let conn_id = if start { self.connection_for_new() } else { self.state.thread(id).map(|t| t.connection.clone()) };
+                if let Some(c) = conn_id.as_deref().and_then(|c| self.state.connection(c)) {
+                    let agent = if c.agent.is_empty() { c.name.clone() } else { format!("{} · {}", c.name, c.agent) };
                     ui.label(RichText::new(agent).small().color(p.weak));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-                    let can = busy || !self.draft.text.trim().is_empty();
+                    let can = busy || (!self.draft.text.trim().is_empty() && (!start || self.connection_for_new().is_some()));
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy { "Stop" } else { "Send (Enter)" });
                     let fill = if can { p.accent } else { p.line };
                     let fill = if resp.hovered() && can { fill.gamma_multiply(0.85) } else { fill };
                     let c = rect.center();
@@ -925,7 +1061,7 @@ impl App {
             });
         });
         if go && !busy {
-            actions.push(Action::Send(id.to_string()));
+            actions.push(if start { Action::StartThread } else { Action::Send(id.to_string()) });
         }
         if let Some(t) = self.state.thread(id) {
             let status = if t.connecting { "connecting…" } else if t.busy { "working…" } else if t.live { "connected" } else if t.session.is_some() { "not connected · resumes on your next message" } else { "not connected" };
@@ -1185,7 +1321,7 @@ fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, busy: bool, p: &theme
     if busy {
         ui.painter().circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 3.5, p.accent);
     }
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn tool_color(status: &str, p: &theme::Palette) -> Color32 {
@@ -1249,7 +1385,9 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                     ui.set_max_width(col * 0.82);
-                    ui.add(egui::Label::new(t.as_str()).wrap());
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(t.as_str()).wrap());
+                    });
                 });
             });
         }
@@ -1351,6 +1489,34 @@ mod tests {
                 Block::Para("after".into()),
             ]
         );
+    }
+
+    #[test]
+    fn numbered_lists_and_inline_runs() {
+        assert_eq!(blocks("1. one\n12. twelve\n1.5 not a list"), vec![
+            Block::Numbered("1".into(), "one".into()),
+            Block::Numbered("12".into(), "twelve".into()),
+            Block::Para("1.5 not a list".into()),
+        ]);
+        let runs = inline("use `<=` or **both** and *soft*");
+        assert_eq!(runs, vec![
+            (Style::Plain, "use ".into()),
+            (Style::Code, "<=".into()),
+            (Style::Plain, " or ".into()),
+            (Style::Bold, "both".into()),
+            (Style::Plain, " and ".into()),
+            (Style::Italic, "soft".into()),
+        ]);
+    }
+
+    #[test]
+    fn unpaired_markers_stay_literal() {
+        assert_eq!(inline("a * b * c"), vec![(Style::Plain, "a * b * c".into())]);
+        assert_eq!(inline("half `open"), vec![(Style::Plain, "half `open".into())]);
+        assert_eq!(inline("**bold"), vec![(Style::Plain, "**bold".into())]);
+        assert_eq!(inline("2 ** 3 ** 4"), vec![(Style::Plain, "2 ** 3 ** 4".into())]);
+        assert_eq!(inline(""), vec![]);
+        assert_eq!(inline("héllo `ü`"), vec![(Style::Plain, "héllo ".into()), (Style::Code, "ü".into())]);
     }
 
     #[test]
