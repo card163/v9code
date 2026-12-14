@@ -177,6 +177,8 @@ fn zh(text: &str) -> Option<&'static str> {
         "Failed: {}" => "失败：{}",
         "in {}" => "在 {}",
         "no project" => "无项目",
+        "Open a panel" => "打开面板",
+        "Side panel: changes and terminal" => "侧边面板：更改和终端",
         "no project selected (the chevron next to New thread picks one)" => "未选择项目（新建线程旁的箭头可以选择）",
         _ => return None,
     })

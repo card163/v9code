@@ -17,6 +17,13 @@ use crate::theme;
 
 // ---------------------------------------------------------------- markdown-lite
 
+/// The tabs of the right-hand pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pane {
+    Changes,
+    Terminal,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Block {
     Heading(u8, String),
@@ -219,6 +226,9 @@ enum Action {
     Answer { thread: String, req: String, option: Option<String>, label: String },
     DeleteThread(String),
     ToggleChanges,
+    TogglePane,
+    OpenTab(Pane),
+    CloseTab(Pane),
     /// Send from the start page: a new thread, then its first message.
     StartThread,
     ToggleTerminal,
@@ -285,8 +295,12 @@ pub struct App {
     /// Set by the jump-to-latest button: scroll to the end on the next frame.
     jump_bottom: bool,
     demo: Option<Demo>,
+    /// The right-hand pane is shown (its tabs keep their state while it is hidden).
+    pane_open: bool,
+    /// Which tabs are open, and which one is in front.
     changes_open: bool,
     terminal_open: bool,
+    active: Pane,
     compare: Compare,
     want_diff: bool,
     confirm_restore: Option<(String, String, String)>,
@@ -317,8 +331,10 @@ impl App {
             scroll_down: false,
             jump_bottom: false,
             demo: Demo::from_env(),
+            pane_open: false,
             changes_open: false,
             terminal_open: false,
+            active: Pane::Changes,
             compare: Compare::default(),
             want_diff: false,
             confirm_restore: None,
@@ -400,18 +416,11 @@ impl App {
                     self.send(&id);
                 }
             }
-            Action::ToggleChanges => {
-                self.changes_open = !self.changes_open;
-                self.want_diff = self.changes_open;
-            }
-            Action::ToggleTerminal => {
-                self.terminal_open = !self.terminal_open;
-                if self.terminal_open {
-                    if let Some(id) = self.state.selected.clone() {
-                        self.start_terminal(&id);
-                    }
-                }
-            }
+            Action::ToggleChanges => self.toggle_tab(Pane::Changes),
+            Action::ToggleTerminal => self.toggle_tab(Pane::Terminal),
+            Action::TogglePane => self.pane_open = !self.pane_open,
+            Action::OpenTab(pane) => self.show_tab(pane),
+            Action::CloseTab(pane) => self.close_tab(pane),
             Action::TermRestart(thread) => {
                 if let Some(old) = self.state.thread_mut(&thread).and_then(|t| t.terminal.take()) {
                     self.backend.send(Cmd::TermClose { thread: thread.clone(), id: old.id });
@@ -471,8 +480,19 @@ impl App {
                 self.state.selected = Some(id.clone());
                 self.changes_open = true;
                 self.terminal_open = true;
+                self.pane_open = true;
+                self.active = if std::env::var("V9_DEMO_TAB").as_deref() == Ok("terminal") { Pane::Terminal } else { Pane::Changes };
                 self.compare = Compare::Head;
                 self.want_diff = true;
+                if std::env::var("V9_DEMO_TAB").as_deref() == Ok("none") {
+                    // the launcher an empty pane shows
+                    self.changes_open = false;
+                    self.terminal_open = false;
+                    d.typed = true;
+                } else {
+                    // the demo types into the shell whichever tab is in front
+                    self.start_terminal(&id);
+                }
             }
             // one prompt after another, each once the previous turn is over
             let (busy, connecting) = self.state.thread(&id).map(|t| (t.busy, t.connecting)).unwrap_or_default();
@@ -482,6 +502,9 @@ impl App {
                 d.sent += 1;
             }
             let live = self.state.thread(&id).is_some_and(|t| t.live);
+            if live && !d.typed && self.state.thread(&id).is_some_and(|t| t.terminal.is_none() && t.terminal_error.is_none()) {
+                self.start_terminal(&id);
+            }
             if live && d.frame > 3 && d.sent == d.prompts.len() {
                 self.want_diff = self.want_diff || d.frame % 10 == 0;
                 if let Some(term) = self.state.thread(&id).and_then(|t| t.terminal.as_ref()).filter(|t| !d.typed && !t.parser.lock().unwrap().screen().contents().trim().is_empty()) {
@@ -512,6 +535,55 @@ impl App {
     }
 
     /// Opens a shell for the thread unless it has a running one.
+    /// Opens a tab (if it is not open), brings it to the front and shows the pane.
+    fn show_tab(&mut self, pane: Pane) {
+        self.pane_open = true;
+        self.active = pane;
+        match pane {
+            Pane::Changes => {
+                self.changes_open = true;
+                self.want_diff = true;
+            }
+            Pane::Terminal => {
+                self.terminal_open = true;
+                if let Some(id) = self.state.selected.clone() {
+                    self.start_terminal(&id);
+                }
+            }
+        }
+    }
+
+    fn close_tab(&mut self, pane: Pane) {
+        match pane {
+            Pane::Changes => self.changes_open = false,
+            Pane::Terminal => self.terminal_open = false,
+        }
+        if self.active == pane {
+            // fall back to the other tab when it is open
+            self.active = match pane {
+                Pane::Changes if self.terminal_open => Pane::Terminal,
+                Pane::Terminal if self.changes_open => Pane::Changes,
+                other => other,
+            };
+        }
+    }
+
+    /// The keyboard shortcuts: show the tab, or close it when it is already in front.
+    fn toggle_tab(&mut self, pane: Pane) {
+        let open = match pane {
+            Pane::Changes => self.changes_open,
+            Pane::Terminal => self.terminal_open,
+        };
+        if self.pane_open && open && self.active == pane {
+            self.close_tab(pane);
+            if !(self.changes_open || self.terminal_open) {
+                self.pane_open = false;
+            }
+        } else {
+            self.show_tab(pane);
+        }
+    }
+
     fn start_terminal(&mut self, thread: &str) {
         let Some(t) = self.state.thread_mut(thread) else { return };
         if t.live && t.terminal.as_ref().is_none_or(|x| x.exit.is_some()) {
@@ -576,12 +648,17 @@ impl eframe::App for App {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.settings_open = !self.settings_open;
         }
-        if self.want_diff && self.changes_open {
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::D)) {
+            actions.push(Action::ToggleChanges);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) {
+            actions.push(Action::ToggleTerminal);
+        }
+        if self.want_diff && self.changes_open && self.pane_open {
             self.request_diff();
         }
         self.sidebar(ui, &mut actions);
-        self.changes_panel(ui, &mut actions);
-        self.terminal_panel(ui, &mut actions);
+        self.side_pane(ui, &mut actions);
         self.main_panel(ui, &mut actions);
         self.restore_dialog(ui.ctx(), &mut actions);
         self.settings(ui.ctx());
@@ -693,8 +770,49 @@ impl App {
         });
     }
 
-    fn terminal_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let Some(id) = self.state.selected.clone().filter(|_| self.terminal_open) else { return };
+    /// The right-hand pane: a tab strip with a "+" launcher, the front tab below it, or the
+    /// launcher itself when no tab is open.
+    fn side_pane(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(id) = self.state.selected.clone().filter(|s| self.pane_open && self.state.thread(s).is_some()) else { return };
+        let p = theme::pal(ui);
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 12 });
+        egui::Panel::right("pane").frame(frame).resizable(true).default_size(480.0).size_range(320.0..=900.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (pane, icon, label, open) in [(Pane::Changes, Icon::Diff, "Changes", self.changes_open), (Pane::Terminal, Icon::Terminal, "Terminal", self.terminal_open)] {
+                    if !open {
+                        continue;
+                    }
+                    match tab(ui, icon, tr(label), self.active == pane, &p) {
+                        TabClick::Select => actions.push(Action::OpenTab(pane)),
+                        TabClick::Close => actions.push(Action::CloseTab(pane)),
+                        TabClick::None => {}
+                    }
+                }
+                let plus = icons::button(ui, Icon::Plus, tr("Open a panel"), false, &p);
+                egui::Popup::menu(&plus).show(|ui| {
+                    ui.set_min_width(250.0);
+                    launcher(ui, actions, &p);
+                });
+            });
+            ui.add_space(6.0);
+            if !(self.changes_open || self.terminal_open) {
+                ui.add_space((ui.available_height() / 3.0 - 60.0).max(10.0));
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(260.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| launcher(ui, actions, &p));
+                });
+                return;
+            }
+            match self.active {
+                Pane::Changes if self.changes_open => self.changes_body(ui, actions, &id),
+                Pane::Terminal if self.terminal_open => self.terminal_body(ui, actions, &id),
+                _ => {}
+            }
+        });
+    }
+
+    fn terminal_body(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, id: &str) {
+        let id = id.to_string();
         let Some(t) = self.state.thread(&id) else { return };
         // a thread that connected after the panel was opened gets its shell now
         if t.live && t.terminal.is_none() && t.terminal_error.is_none() {
@@ -703,22 +821,11 @@ impl App {
         }
         let Some(t) = self.state.thread(&id) else { return };
         let pal = theme::pal(ui);
-        let frame = egui::Frame::new().fill(pal.bg).inner_margin(Margin { left: 16, right: 16, top: 8, bottom: 14 });
-        egui::Panel::bottom("terminal").frame(frame).resizable(true).default_size(260.0).size_range(120.0..=700.0).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, Icon::Close, tr("Hide terminal"), false, &pal).clicked() {
-                        actions.push(Action::ToggleTerminal);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(tr("Terminal")).strong());
-                        let cwd = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone());
-                        if let Some(cwd) = cwd {
-                            ui.add(egui::Label::new(RichText::new(cwd).small().color(pal.weak)).truncate());
-                        }
-                    });
-                });
-            });
+        {
+            if let Some(cwd) = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone()) {
+                ui.add(egui::Label::new(RichText::new(cwd).small().color(pal.weak)).truncate());
+                ui.add_space(4.0);
+            }
             let Some(term) = &t.terminal else {
                 ui.add_space(8.0);
                 let msg = match (&t.terminal_error, t.live) {
@@ -817,17 +924,15 @@ impl App {
                 }
                 ui.input_mut(|i| i.events = keep);
             }
-        });
+        }
     }
 
-    fn changes_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let Some(id) = self.state.selected.clone().filter(|_| self.changes_open) else { return };
+    fn changes_body(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, id: &str) {
+        let id = id.to_string();
         let Some(t) = self.state.thread(&id) else { return };
         let p = theme::pal(ui);
-        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14, 12));
-        egui::Panel::right("changes").frame(frame).default_size(480.0).size_range(320.0..=900.0).show(ui, |ui| {
+        {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("Changes")).strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(t.live, egui::Button::new(RichText::new(tr("Checkpoint")).small())).clicked() {
                         actions.push(Action::Checkpoint(id.clone()));
@@ -937,7 +1042,7 @@ impl App {
                     });
                 }
             }
-        });
+        }
     }
 
     fn restore_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -1001,11 +1106,8 @@ impl App {
             ui.horizontal(|ui| {
                 // buttons keep their place; the title gives way when space is short
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, Icon::Terminal, tr("Terminal: a shell on the agent's machine"), self.terminal_open, &p).clicked() {
-                        actions.push(Action::ToggleTerminal);
-                    }
-                    if icons::button(ui, Icon::Diff, tr("Changes: what the agent changed in the project"), self.changes_open, &p).clicked() {
-                        actions.push(Action::ToggleChanges);
+                    if icons::button(ui, Icon::PaneRight, tr("Side panel: changes and terminal"), self.pane_open, &p).clicked() {
+                        actions.push(Action::TogglePane);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&t.title).strong().size(15.0)).truncate());
@@ -1314,6 +1416,60 @@ pub fn apply_theme(ctx: &egui::Context, pref: &str) {
         "dark" => egui::ThemePreference::Dark,
         _ => egui::ThemePreference::System,
     });
+}
+
+enum TabClick {
+    None,
+    Select,
+    Close,
+}
+
+/// One tab of the side pane: icon, name and a close cross that shows on hover or when in front.
+fn tab(ui: &mut egui::Ui, icon: Icon, label: &str, active: bool, p: &theme::Palette) -> TabClick {
+    let font = egui::FontId::proportional(13.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
+    let size = egui::vec2(12.0 + 16.0 + 6.0 + galley.size().x + 8.0 + 18.0 + 8.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if active || resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, if active { p.bubble } else { p.bubble.gamma_multiply(0.55) });
+    }
+    let color = if active { p.text } else { p.weak };
+    icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(16.0, 16.0)), color);
+    ui.painter().galley(egui::pos2(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0), galley.clone(), color);
+    let cross = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(18.0, 18.0));
+    let over_cross = ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| cross.contains(pos));
+    if active || resp.hovered() {
+        if over_cross {
+            ui.painter().rect_filled(cross, 5.0, p.line);
+        }
+        icons::paint(ui.painter(), Icon::Close, cross, if over_cross { p.text } else { p.weak });
+    }
+    if resp.clicked() {
+        if over_cross { TabClick::Close } else { TabClick::Select }
+    } else if resp.middle_clicked() {
+        TabClick::Close
+    } else {
+        TabClick::None
+    }
+}
+
+/// The list of panels that can be opened, each with its shortcut.
+fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
+    for (pane, icon, label, keys) in [(Pane::Changes, Icon::Diff, "Changes", "Cmd+Shift+D"), (Pane::Terminal, Icon::Terminal, "Terminal", "Cmd+J")] {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 8.0, p.bubble.gamma_multiply(0.7));
+        }
+        icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(16.0, 16.0)), p.text);
+        ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr(label), egui::FontId::proportional(14.0), p.text);
+        ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(12.0), p.weak);
+        if resp.clicked() {
+            actions.push(Action::OpenTab(pane));
+            ui.close();
+        }
+    }
 }
 
 /// The filled call-to-action button; true when clicked. A disabled one is drawn by hand so its

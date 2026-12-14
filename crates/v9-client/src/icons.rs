@@ -18,6 +18,7 @@ pub enum Icon {
     Terminal,
     Diff,
     Sidebar,
+    PaneRight,
     More,
     Folder,
     ArrowDown,
@@ -77,6 +78,10 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
         Icon::Sidebar => {
             p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
             line(p, &[at(-3.0, -6.0), at(-3.0, 6.0)], s);
+        }
+        Icon::PaneRight => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
+            line(p, &[at(3.0, -6.0), at(3.0, 6.0)], s);
         }
         Icon::More => {
             for dx in [-5.0, 0.0, 5.0] {
