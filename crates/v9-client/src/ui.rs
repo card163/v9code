@@ -424,6 +424,8 @@ pub struct App {
     paste_error: Option<String>,
     /// The right-click menu of a message, while it is open.
     ctx_menu: Option<CtxMenu>,
+    /// Code mode: the explorer and the editor tabs.
+    code: crate::code::CodeView,
     /// Where the composer box was drawn last frame: the + menu opens above it.
     box_rect: Option<egui::Rect>,
     /// Threads whose agent the app has already tried to start by itself.
@@ -474,6 +476,14 @@ impl App {
             busy_since: HashMap::new(),
             paste_error: None,
             ctx_menu: None,
+            code: {
+                // developer aid: V9_DEMO_CODE=<file> starts in code mode with that file open
+                let mut v = crate::code::CodeView::default();
+                if let Some(f) = std::env::var_os("V9_DEMO_CODE") {
+                    v.open(std::path::Path::new(&f));
+                }
+                v
+            },
             box_rect: None,
             started: Default::default(),
             reconnect: HashMap::new(),
@@ -933,8 +943,12 @@ impl eframe::App for App {
             self.request_diff();
         }
         self.sidebar(ui, &mut actions);
-        self.side_pane(ui, &mut actions);
-        self.main_panel(ui, &mut actions);
+        if self.state.code_mode {
+            self.code_panel(ui);
+        } else {
+            self.side_pane(ui, &mut actions);
+            self.main_panel(ui, &mut actions);
+        }
         self.restore_dialog(ui.ctx(), &mut actions);
         self.settings(ui.ctx());
         self.add_project_dialog(ui.ctx());
@@ -958,6 +972,16 @@ impl App {
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.side).inner_margin(Margin::symmetric(10, 12));
         egui::Panel::left("sidebar").exact_size(268.0).frame(frame).show(ui, |ui| {
+            // chat or code, top left
+            if let Some(code) = mode_switch(ui, self.state.code_mode, &p) {
+                self.state.code_mode = code;
+                self.dirty = true;
+            }
+            ui.add_space(10.0);
+            if self.state.code_mode {
+                self.code_sidebar(ui, &p);
+                return;
+            }
             let conn = self.connection_for_new();
             ui.horizontal(|ui| {
                 let w = ui.available_width();
@@ -1025,6 +1049,82 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The project whose folder code mode shows: the chosen one, else the open thread's, else the first.
+    fn code_project(&mut self) -> Option<crate::model::Project> {
+        let valid = |id: &String| self.state.project(id).is_some();
+        let id = self.code.project.clone().filter(valid).or_else(|| self.state.selected.as_ref().and_then(|t| self.state.thread(t)).and_then(|t| t.project.clone()).filter(valid)).or_else(|| self.state.projects.first().map(|p| p.id.clone()));
+        self.code.set_project(id.clone());
+        id.and_then(|id| self.state.project(&id).cloned())
+    }
+
+    /// Code mode, left: the project and its files.
+    fn code_sidebar(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let project = self.code_project();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Explorer")).small().strong().color(p.weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Refresh, tr("Refresh"), false, p).clicked() {
+                    self.code.refresh();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        // which project's folder
+        let name = project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| tr("No project").to_string());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        ui.painter().rect(rect, 9.0, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(15.0, 15.0)), p.accent);
+        ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, &name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+        icons::paint(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(12.0, 12.0)), p.weak);
+        let mut pick = None;
+        let mut add = false;
+        egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).show(|ui| {
+            ui.set_width(240.0);
+            for pr in &self.state.projects {
+                if ui.selectable_label(project.as_ref().is_some_and(|c| c.id == pr.id), &pr.name).clicked() {
+                    pick = Some(pr.id.clone());
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button(tr("Add project…")).clicked() {
+                add = true;
+                ui.close();
+            }
+        });
+        if let Some(id) = pick {
+            self.code.set_project(Some(id.clone()));
+            self.code.project = Some(id);
+        }
+        if add {
+            self.adding_project = true;
+        }
+        ui.add_space(8.0);
+        match &project {
+            Some(pr) => {
+                let root = std::path::PathBuf::from(&pr.path);
+                ui.allocate_ui(egui::vec2(ui.available_width(), (ui.available_height() - 44.0).max(60.0)), |ui| self.code.explorer(ui, &root, p));
+            }
+            None => {
+                ui.label(RichText::new(tr("Add a project to browse its files.")).color(p.weak));
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            if icons::labelled_row(ui, Icon::Gear, tr("Settings"), p).on_hover_text(tr("Settings (Cmd+,)")).clicked() {
+                self.settings_open = true;
+            }
+        });
+    }
+
+    /// Code mode, centre: the editor.
+    fn code_panel(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let root = self.code_project().map(|pr| std::path::PathBuf::from(pr.path));
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 });
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| self.code.editor(ui, root.as_deref(), &p));
     }
 
     /// The right-hand pane: a tab strip with a "+" launcher, the front tab below it, or the
@@ -2565,6 +2665,28 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
             actions.push(Action::SetChoice { thread: thread.to_string(), kind, via: c.via.clone(), value: o.value.clone() });
         }
     }
+}
+
+/// The chat / code switch: two icon buttons in a pill. Returns the new mode when one is clicked.
+fn mode_switch(ui: &mut egui::Ui, code: bool, p: &theme::Palette) -> Option<bool> {
+    let mut picked = None;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 32.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, p.bubble);
+    for (n, (icon, tip, is_code)) in [(Icon::Chat, tr("Chat"), false), (Icon::Code, tr("Code"), true)].into_iter().enumerate() {
+        let cell = egui::Rect::from_min_size(rect.min + egui::vec2(3.0 + n as f32 * 39.0, 3.0), egui::vec2(39.0, 26.0));
+        let resp = ui.interact(cell, ui.make_persistent_id(("mode", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        let on = code == is_code;
+        if on {
+            ui.painter().rect(cell, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(cell, 8.0, p.line.gamma_multiply(0.5));
+        }
+        icons::paint(ui.painter(), icon, cell, if on { p.text } else { p.weak });
+        if resp.clicked() && !on {
+            picked = Some(is_code);
+        }
+    }
+    picked
 }
 
 /// 53_000 -> "53k", 1_200_000 -> "1.2M".

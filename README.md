@@ -104,6 +104,10 @@ For development, `V9_SNAPSHOT=out.ppm V9_DEMO_PROMPT='first|second|…'` (prompt
 (opens both panels, types into the shell) and writes a screenshot of the window, then exits. It saves state
 like a normal run, so point `V9_STATE` at a scratch file.
 
+## Code mode
+
+The switch at the top left of the sidebar changes the window between chat and code. Code mode shows the files of a project folder on this computer (explorer, with a project picker) and opens them in tabs: line numbers, colours for Rust, JavaScript/TypeScript, Python, C-like languages, JSON, TOML, YAML, Markdown and shell, Cmd+S to save, and a prompt before closing a tab with unsaved changes. Files above 2 MB or that are not UTF-8 are not opened.
+
 ## Mode and model
 
 Under the message box, the client shows the permission mode and the model the agent offers for the

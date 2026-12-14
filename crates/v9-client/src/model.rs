@@ -125,6 +125,9 @@ pub struct State {
     /// Every model an agent has offered so far, `(id, name)`, so Settings can list them offline.
     #[serde(default)]
     pub seen_models: Vec<(String, String)>,
+    /// The window shows the code editor instead of the chat.
+    #[serde(default)]
+    pub code_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

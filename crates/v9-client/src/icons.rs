@@ -30,6 +30,12 @@ pub enum Icon {
     EyeOff,
     /// A paperclip: add files.
     Attach,
+    /// A speech bubble: chat mode.
+    Chat,
+    /// `</>`: code mode.
+    Code,
+    /// A page with a folded corner.
+    File,
     /// A plug: plugins and tool servers.
     Plug,
     /// A square with a slash: slash commands.
@@ -130,6 +136,18 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[r(2.5, -7.0), r(2.5, -3.5)], s);
             line(p, &[r(-4.5, -3.5), r(4.5, -3.5), r(4.5, 1.5), r(2.5, 4.0), r(-2.5, 4.0), r(-4.5, 1.5), r(-4.5, -3.5)], s);
             line(p, &[r(0.0, 4.0), r(0.0, 8.0)], s);
+        }
+        Icon::Chat => {
+            line(p, &[at(-6.5, -5.0), at(6.5, -5.0), at(6.5, 3.0), at(1.0, 3.0), at(-3.0, 6.5), at(-3.0, 3.0), at(-6.5, 3.0), at(-6.5, -5.0)], s);
+        }
+        Icon::Code => {
+            line(p, &[at(-3.5, -4.5), at(-8.0, 0.0), at(-3.5, 4.5)], s);
+            line(p, &[at(3.5, -4.5), at(8.0, 0.0), at(3.5, 4.5)], s);
+            line(p, &[at(1.5, -6.0), at(-1.5, 6.0)], s);
+        }
+        Icon::File => {
+            line(p, &[at(-5.0, -7.0), at(2.0, -7.0), at(5.5, -3.5), at(5.5, 7.0), at(-5.0, 7.0), at(-5.0, -7.0)], s);
+            line(p, &[at(2.0, -7.0), at(2.0, -3.5), at(5.5, -3.5)], s);
         }
         Icon::Slash => {
             line(p, &[at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0), at(-6.0, -6.0)], s);
