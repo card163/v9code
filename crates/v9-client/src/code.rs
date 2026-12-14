@@ -55,6 +55,7 @@ pub struct OpenFile {
     pub lang: Lang,
     tokens: Vec<(usize, usize, Kind)>,
     blocks: Vec<Block>,
+    pub diags: Vec<crate::check::Diag>,
     tokens_of: (usize, u64),
 }
 
@@ -118,7 +119,7 @@ impl OpenFile {
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not a UTF-8 text file"))?;
-        Ok(OpenFile { path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), blocks: Vec::new(), tokens_of: (usize::MAX, 0) })
+        Ok(OpenFile { path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), blocks: Vec::new(), diags: Vec::new(), tokens_of: (usize::MAX, 0) })
     }
 
     pub fn dirty(&self) -> bool {
@@ -148,6 +149,7 @@ impl OpenFile {
         if self.tokens_of != key {
             self.tokens = if self.text.len() > MAX_HIGHLIGHT { Vec::new() } else { tokens(&self.text, self.lang) };
             self.blocks = minimap_blocks(&self.text, &self.tokens);
+            self.diags = if self.text.len() > MAX_HIGHLIGHT { Vec::new() } else { crate::check::check(&self.text, self.lang, &self.tokens) };
             self.tokens_of = key;
         }
     }
@@ -160,7 +162,9 @@ pub enum Lang {
     Rust,
     Script, // JavaScript / TypeScript
     Python,
-    CLike, // C, C++, Java, Go, Swift, Kotlin, C#
+    CLike, // C, C++, Go, Swift, Kotlin, C#
+    Java,
+    Php,
     Json,
     Toml,
     Yaml,
@@ -177,7 +181,9 @@ impl Lang {
             "rs" => Lang::Rust,
             "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => Lang::Script,
             "py" => Lang::Python,
-            "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "go" | "swift" | "kt" | "cs" => Lang::CLike,
+            "java" => Lang::Java,
+            "php" | "phtml" | "php5" | "php7" | "phps" => Lang::Php,
+            "c" | "h" | "cc" | "cpp" | "hpp" | "go" | "swift" | "kt" | "cs" => Lang::CLike,
             "json" | "jsonc" => Lang::Json,
             "toml" => Lang::Toml,
             "yml" | "yaml" => Lang::Yaml,
@@ -194,6 +200,8 @@ impl Lang {
             Lang::Script => "JavaScript / TypeScript",
             Lang::Python => "Python",
             Lang::CLike => "C-like",
+            Lang::Java => "Java",
+            Lang::Php => "PHP",
             Lang::Json => "JSON",
             Lang::Toml => "TOML",
             Lang::Yaml => "YAML",
@@ -222,23 +230,35 @@ impl Lang {
                 "break", "case", "catch", "class", "const", "continue", "default", "do", "else", "enum", "false", "final", "for", "func", "go", "if", "import", "interface", "namespace", "new", "null", "package", "private", "public",
                 "return", "static", "struct", "switch", "this", "throw", "true", "try", "var", "void", "while",
             ],
+            Lang::Java => &[
+                "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extends", "false", "final", "finally", "float", "for", "if",
+                "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "null", "package", "private", "protected", "public", "return", "short", "static", "super", "switch", "synchronized", "this", "throw",
+                "throws", "transient", "true", "try", "var", "void", "volatile", "while", "record", "yield",
+            ],
+            Lang::Php => &[
+                "abstract", "and", "array", "as", "break", "callable", "case", "catch", "class", "clone", "const", "continue", "declare", "default", "do", "echo", "else", "elseif", "empty", "enddeclare", "endfor", "endforeach",
+                "endif", "endswitch", "endwhile", "enum", "extends", "false", "final", "finally", "fn", "for", "foreach", "function", "global", "if", "implements", "include", "include_once", "instanceof", "insteadof", "interface",
+                "isset", "list", "match", "namespace", "new", "null", "or", "print", "private", "protected", "public", "readonly", "require", "require_once", "return", "static", "switch", "throw", "trait", "true", "try", "unset",
+                "use", "var", "while", "xor", "yield",
+            ],
             Lang::Json | Lang::Toml | Lang::Yaml => &["true", "false", "null"],
             Lang::Shell => &["case", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in", "then", "while", "export", "local", "return"],
             Lang::Markdown | Lang::Web | Lang::Plain => &[],
         }
     }
 
-    fn line_comment(self) -> Option<&'static str> {
+    fn line_comments(self) -> &'static [&'static str] {
         match self {
-            Lang::Rust | Lang::Script | Lang::CLike => Some("//"),
-            Lang::Python | Lang::Toml | Lang::Yaml | Lang::Shell => Some("#"),
-            _ => None,
+            Lang::Rust | Lang::Script | Lang::CLike | Lang::Java => &["//"],
+            Lang::Php => &["//", "#"],
+            Lang::Python | Lang::Toml | Lang::Yaml | Lang::Shell => &["#"],
+            _ => &[],
         }
     }
 
     fn block_comment(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Lang::Rust | Lang::Script | Lang::CLike => Some(("/*", "*/")),
+            Lang::Rust | Lang::Script | Lang::CLike | Lang::Java | Lang::Php => Some(("/*", "*/")),
             Lang::Web => Some(("<!--", "-->")),
             _ => None,
         }
@@ -285,9 +305,9 @@ pub fn tokens(text: &str, lang: Lang) -> Vec<(usize, usize, Kind)> {
                 continue;
             }
         }
-        if let Some(lc) = lang.line_comment() {
-            // `#` starts a comment only at a word boundary in shell, and `//` is not one in a URL
-            if starts(i, lc) && !(lc == "//" && i > 0 && b[i - 1] == b':') {
+        if let Some(lc) = lang.line_comments().iter().find(|lc| starts(i, lc)) {
+            // `//` is not a comment in a URL
+            if !(*lc == "//" && i > 0 && b[i - 1] == b':') {
                 let end = text[i..].find('\n').map(|e| i + e).unwrap_or(b.len());
                 out.push((i, end, Kind::Comment));
                 i = end;
@@ -296,7 +316,7 @@ pub fn tokens(text: &str, lang: Lang) -> Vec<(usize, usize, Kind)> {
         }
         match c {
             b'"' | b'`' | b'\'' => {
-                if lang == Lang::Python && (starts(i, "\"\"\"") || starts(i, "'''")) {
+                if (lang == Lang::Python && (starts(i, "\"\"\"") || starts(i, "'''"))) || (lang == Lang::Java && starts(i, "\"\"\"")) {
                     let q = &text[i..i + 3];
                     let end = text[i + 3..].find(q).map(|e| i + 3 + e + 3).unwrap_or(b.len());
                     out.push((i, end, Kind::Str));
@@ -325,7 +345,7 @@ pub fn tokens(text: &str, lang: Lang) -> Vec<(usize, usize, Kind)> {
                     continue;
                 }
                 let mut j = i + 1;
-                while j < b.len() && b[j] != c && (b[j] != b'\n' || c == b'`') {
+                while j < b.len() && b[j] != c && (b[j] != b'\n' || c == b'`' || matches!(lang, Lang::Rust | Lang::Php)) {
                     j += if b[j] == b'\\' { 2 } else { 1 };
                 }
                 let end = (j + 1).min(b.len());
@@ -347,7 +367,9 @@ pub fn tokens(text: &str, lang: Lang) -> Vec<(usize, usize, Kind)> {
                     j += 1;
                 }
                 let word = &text[i..j];
-                if lang.keywords().contains(&word) {
+                if lang == Lang::Php && i > 0 && b[i - 1] == b'$' {
+                    // a variable, whatever its name
+                } else if lang.keywords().contains(&word) {
                     out.push((i, j, Kind::Keyword));
                 } else if c.is_ascii_uppercase() && !matches!(lang, Lang::Json | Lang::Toml | Lang::Yaml | Lang::Shell | Lang::Plain | Lang::Web) && word.bytes().any(|x| x.is_ascii_lowercase()) {
                     out.push((i, j, Kind::Type));
@@ -951,12 +973,26 @@ impl CodeView {
             state.store(&ctx, edit_id);
         }
 
+        // ---- problems found in the text
+        file.tokens();
+        let diags: Vec<crate::check::Diag> = file.diags.clone();
+        let mut goto_problem = None;
         // ---- status line first, so the text gets what is left
         let (cursor_ln, cursor_col) = (self.cursor.0.max(1), self.cursor.1.max(1));
         let carets = 1 + self.extras.len();
         egui::Panel::bottom("code_status").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 0 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(trf("Ln {}, Col {}", &[&cursor_ln.to_string(), &cursor_col.to_string()])).small().color(p.weak));
+                if diags.is_empty() {
+                    ui.label(RichText::new(tr("No problems")).small().color(p.weak));
+                } else {
+                    let caret = prim.range().0;
+                    let next = diags.iter().find(|d| d.start > caret).or(diags.first()).map(|d| d.start);
+                    let r = ui.add(egui::Label::new(RichText::new(trf("{} problems", &[&diags.len().to_string()])).small().color(p.bad)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(diags.iter().take(1).map(|d| format!("{}:{}  {}", d.line, d.col, d.msg)).collect::<String>());
+                    if r.clicked() {
+                        goto_problem = next;
+                    }
+                }
                 if carets > 1 {
                     ui.label(RichText::new(trf("{} cursors", &[&carets.to_string()])).small().color(p.accent));
                 }
@@ -996,6 +1032,12 @@ impl CodeView {
                     let color = b.kind.map(|k| kind_color(k, dark)).unwrap_or(plain);
                     painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, (pitch * 0.8).max(1.0))), 0.0, color);
                 }
+                for d in &diags {
+                    let y = rect.top() + (d.line - 1) as f32 * pitch;
+                    if y <= rect.bottom() {
+                        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.right() - 4.0, y), egui::vec2(3.0, (pitch).max(2.0))), 0.0, p.bad);
+                    }
+                }
                 if ch > vh && ch > 0.0 {
                     let ratio = used / ch;
                     let top = rect.top() + off * ratio;
@@ -1019,6 +1061,7 @@ impl CodeView {
         let plain = p.text;
         let jump = self.jump.take();
         let matches = &self.matches;
+        let diags = &diags;
         let extras = &mut self.extras;
         let mut new_cursor = None;
         let mut area = egui::ScrollArea::both().id_salt(("code_text", file.path.clone())).auto_shrink([false, false]);
@@ -1052,7 +1095,7 @@ impl CodeView {
                 let offset = out.galley_pos.to_vec2();
                 let total = file.text.chars().count();
                 let mut starts = vec![0usize];
-                if !extras.is_empty() || !matches.is_empty() {
+                if !extras.is_empty() || !matches.is_empty() || !diags.is_empty() {
                     starts.extend(file.text.chars().enumerate().filter(|(_, c)| *c == '\n').map(|(i, _)| i + 1));
                 }
                 let clip = ui.clip_rect();
@@ -1070,6 +1113,27 @@ impl CodeView {
                         let on = current == Some((s, e));
                         let c = if on { egui::Color32::from_rgba_unmultiplied(255, 150, 0, 110) } else { egui::Color32::from_rgba_unmultiplied(255, 200, 0, 70) };
                         ui.painter().rect_filled(r, 2.0, c);
+                    }
+                }
+                // problems: a red wave under the text, the message on hover
+                for (n, d) in diags.iter().enumerate() {
+                    for r in range_rects(&out.galley, &starts, d.start, d.end, total) {
+                        let r = r.translate(offset);
+                        if r.bottom() < clip.top() || r.top() > clip.bottom() {
+                            continue;
+                        }
+                        let y = r.bottom() - 1.0;
+                        let mut pts = Vec::new();
+                        let mut x = r.left();
+                        let mut up = false;
+                        while x < r.right() {
+                            pts.push(egui::pos2(x, if up { y - 2.0 } else { y }));
+                            x += 2.0;
+                            up = !up;
+                        }
+                        pts.push(egui::pos2(r.right(), y));
+                        ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.2, p.bad)));
+                        ui.interact(r, ui.make_persistent_id(("diag", n)), egui::Sense::hover()).on_hover_text(RichText::new(&d.msg).color(p.bad));
                     }
                 }
                 // the other carets
@@ -1109,6 +1173,10 @@ impl CodeView {
         self.scroll = (sa.state.clamped_offset().y, sa.inner_rect.height(), sa.content_size.y);
         if let Some(c) = new_cursor {
             self.cursor = c;
+        }
+        if let Some(at) = goto_problem {
+            self.select = Some((at, at));
+            self.jump = Some(at);
         }
     }
 
@@ -1283,7 +1351,7 @@ mod tests {
 
     #[test]
     fn block_comments_and_unterminated_strings_stop_where_they_should() {
-        let k = kinds("a /* x\ny */ b \"open\nnext", Lang::Rust);
+        let k = kinds("a /* x\ny */ b \"open\nnext", Lang::Script);
         assert!(k.contains(&("/* x\ny */", Kind::Comment)));
         assert!(k.contains(&("\"open", Kind::Str)), "a string ends at the line: {k:?}");
         let k = kinds("let url = \"http://x\"; // c", Lang::Rust);
@@ -1409,5 +1477,25 @@ mod tests {
         assert!(!d.join("lib").exists());
         assert!(v.tabs.iter().all(|t| !t.path.starts_with(d.join("lib"))));
         assert!(v.active < v.tabs.len());
+    }
+}
+
+#[cfg(test)]
+mod lang_tests {
+    use super::*;
+
+    #[test]
+    fn java_and_php_are_recognised_and_coloured() {
+        assert_eq!(Lang::of(Path::new("A.java")), Lang::Java);
+        assert_eq!(Lang::of(Path::new("index.php")), Lang::Php);
+        let src = "public class Foo { private int n = 3; // x\n  @Override String s = \"hi\"; }";
+        let k: Vec<_> = tokens(src, Lang::Java).into_iter().map(|(s, e, k)| (&src[s..e], k)).collect();
+        assert!(k.contains(&("public", Kind::Keyword)) && k.contains(&("int", Kind::Keyword)) && k.contains(&("Foo", Kind::Type)));
+        assert!(k.contains(&("// x", Kind::Comment)) && k.contains(&("\"hi\"", Kind::Str)) && k.contains(&("3", Kind::Number)));
+        let src = "<?php\n# note\n$class = 'x'; // y\nfunction f() { return $class; }\n";
+        let k: Vec<_> = tokens(src, Lang::Php).into_iter().map(|(s, e, k)| (&src[s..e], k)).collect();
+        assert!(k.contains(&("# note", Kind::Comment)) && k.contains(&("// y", Kind::Comment)));
+        assert!(k.contains(&("function", Kind::Keyword)) && k.contains(&("return", Kind::Keyword)));
+        assert!(!k.contains(&("class", Kind::Keyword)), "$class is a variable: {k:?}");
     }
 }

@@ -106,9 +106,9 @@ like a normal run, so point `V9_STATE` at a scratch file.
 
 ## Code mode
 
-The switch at the top left of the sidebar changes the window between chat and code. Code mode shows the files of a project folder on this computer (explorer, with a project picker) and opens them in tabs: line numbers, colours for Rust, JavaScript/TypeScript, Python, C-like languages, JSON, TOML, YAML, Markdown and shell, Cmd+S to save, and a prompt before closing a tab with unsaved changes. Files above 2 MB or that are not UTF-8 are not opened.
+The switch at the top left of the sidebar changes the window between chat and code. Code mode shows the files of a project folder on this computer (explorer, with a project picker) and opens them in tabs: line numbers, colours for Rust, JavaScript/TypeScript, Python, Java, PHP, C-like languages, JSON, TOML, YAML, Markdown and shell, Cmd+S to save, and a prompt before closing a tab with unsaved changes. Files above 2 MB or that are not UTF-8 are not opened.
 
-The editor also has a minimap on the right (click or drag to scroll), find and replace (Cmd+F; match case, previous/next, replace one or all), multiple cursors (Cmd+D adds the next occurrence of the selection, Cmd+Shift+L selects every occurrence, Alt+click adds a caret; typing, Backspace, Delete, Enter and paste go to all of them, arrow keys or Esc go back to one), and file management in the explorer (new file and new folder from the header or the right-click menu, rename, delete; deleting is permanent and asks first).
+The editor also has a minimap on the right (click or drag to scroll), find and replace (Cmd+F; match case, previous/next, replace one or all), multiple cursors (Cmd+D adds the next occurrence of the selection, Cmd+Shift+L selects every occurrence, Alt+click adds a caret; typing, Backspace, Delete, Enter and paste go to all of them, arrow keys or Esc go back to one), a syntax check (red wave under unbalanced or mismatched brackets, unterminated strings and comments, a missing `:` in Python, and JSON that does not parse; the message shows on hover, the status bar counts the problems and jumps to the next one), and file management in the explorer (new file and new folder from the header or the right-click menu, rename, delete; deleting is permanent and asks first).
 
 ## Mode and model
 
