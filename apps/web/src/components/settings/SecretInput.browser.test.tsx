@@ -28,4 +28,9 @@ describe("SecretInput", () => {
     expect(onCommit).toHaveBeenCalledExactlyOnceWith("replacement");
     expect(input(screen).value).toBe("");
   });
+
+  it("can render a native password field", async () => {
+    await using screen = await render(<SecretInput nativePassword value="" onCommit={vi.fn()} />);
+    expect(input(screen).type).toBe("password");
+  });
 });

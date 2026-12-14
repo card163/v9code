@@ -8,23 +8,26 @@ import { Input, type InputProps } from "../ui/input";
 type SecretInputProps = Omit<InputProps, "type" | "autoComplete" | "defaultValue" | "value"> & {
   /** Pass only the replacement draft as `value`. */
   readonly configured?: boolean;
+  /** Render a native password field instead of the CSS-masked text field. */
+  readonly nativePassword?: boolean;
   readonly value: string;
   readonly onCommit?: DraftInputProps["onCommit"];
 };
 
 export function SecretInput({
   configured = false,
+  nativePassword = false,
   placeholder,
   onCommit,
   ...props
 }: SecretInputProps) {
   const gt = useGT();
-  // Masked with CSS instead of type="password", as t3chat does, so browsers and password managers
-  // do not offer to save an API key as a site password. The placeholder stays readable.
+  // Masked with CSS by default, as t3chat does, so browsers and password managers do not offer to
+  // save an API key as a site password. The placeholder stays readable.
   const shared = {
     ...props,
-    type: "text" as const,
-    autoComplete: "off",
+    type: nativePassword ? ("password" as const) : ("text" as const),
+    autoComplete: nativePassword ? "new-password" : "off",
     spellCheck: false,
     autoCapitalize: "off",
     autoCorrect: "off",
@@ -32,7 +35,8 @@ export function SecretInput({
     "data-lpignore": "true",
     "data-bwignore": true,
     className: cn(
-      "[&:has(input:not(:placeholder-shown))]:[-webkit-text-security:disc] [&:has(input:not(:placeholder-shown))]:[text-security:disc]",
+      !nativePassword &&
+        "[&:has(input:not(:placeholder-shown))]:[-webkit-text-security:disc] [&:has(input:not(:placeholder-shown))]:[text-security:disc]",
       props.className,
     ),
     placeholder: configured

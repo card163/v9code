@@ -609,6 +609,7 @@ function SecretSettingsControl({
         className="min-w-0 flex-1"
         value={reference ?? ""}
         configured={reference === undefined && configured}
+        nativePassword={field.control === "password"}
         sources={sources}
         environmentId={environmentId}
         onCommit={(next) => onChange(nextProviderConfigWithFieldValue(value, field, next))}
@@ -819,6 +820,7 @@ function ProviderSettingsFieldRow({
             size="sm"
             className="min-w-0 flex-1"
             configured={secretConfigured}
+            nativePassword={field.control === "password"}
             value=""
             onCommit={(next) => onChange(nextProviderConfigWithFieldValue(value, field, next))}
           />
@@ -931,6 +933,7 @@ function ProviderSettingsFieldRow({
             size="sm"
             className="mt-1.5"
             type={field.secret ? undefined : type}
+            {...(field.secret && field.control === "password" ? { nativePassword: true } : {})}
             autoComplete={!field.secret && field.control === "password" ? "off" : undefined}
             value={readProviderConfigString(value, field.key)}
             onCommit={(next) => onChange(nextProviderConfigWithFieldValue(value, field, next))}
@@ -941,6 +944,7 @@ function ProviderSettingsFieldRow({
           <ControlledInput
             id={inputId}
             type={field.secret ? undefined : type}
+            {...(field.secret && field.control === "password" ? { nativePassword: true } : {})}
             autoComplete={!field.secret && field.control === "password" ? "off" : undefined}
             value={readProviderConfigString(value, field.key)}
             onChange={(event) =>
