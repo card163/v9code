@@ -37,6 +37,13 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      # a manual run builds the tag's code with the packaging scripts of the branch it was started from
+      - name: Use this branch's packaging scripts
+        if: inputs.tag != ''
+        run: |
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD -- assets
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
