@@ -324,6 +324,8 @@ pub struct App {
     paste_error: Option<String>,
     /// Threads whose agent the app has already tried to start by itself.
     started: std::collections::HashSet<String>,
+    /// Threads whose connection dropped: the attempt about to be made and when.
+    reconnect: HashMap<String, (u32, Instant)>,
     /// Messages typed while a thread is busy; each is sent when the turn ends.
     queue: HashMap<String, Vec<Queued>>,
     demo: Option<Demo>,
@@ -369,6 +371,7 @@ impl App {
             busy_since: HashMap::new(),
             paste_error: None,
             started: Default::default(),
+            reconnect: HashMap::new(),
             queue: HashMap::new(),
             demo: Demo::from_env(),
             pane_open: false,
@@ -394,6 +397,25 @@ impl App {
                         _ => false,
                     };
                     self.want_diff |= refresh && self.changes_open;
+                    match &e {
+                        // a live connection that ends by itself is brought back
+                        Event::Closed { thread } if self.state.thread(thread).is_some_and(|t| t.live || t.connecting) => {
+                            self.reconnect.insert(thread.clone(), (1, Instant::now() + backoff(1)));
+                        }
+                        Event::OpenFailed { thread, .. } => {
+                            if let Some(&(n, _)) = self.reconnect.get(thread) {
+                                if n >= RECONNECT_TRIES {
+                                    self.reconnect.remove(thread);
+                                } else {
+                                    self.reconnect.insert(thread.clone(), (n + 1, Instant::now() + backoff(n + 1)));
+                                }
+                            }
+                        }
+                        Event::Opened { thread, .. } => {
+                            self.reconnect.remove(thread);
+                        }
+                        _ => {}
+                    }
                     self.state.apply(e);
                 }
                 Out::Probe { connection, result } => {
@@ -663,6 +685,38 @@ impl App {
         }
     }
 
+    /// Brings dropped connections back: each try waits a little longer than the one before, and
+    /// the agent picks its session up again, so the conversation goes on where it was.
+    fn reconnect_tick(&mut self, ctx: &egui::Context) {
+        let due: Vec<String> = self.reconnect.iter().filter(|(_, (_, at))| *at <= Instant::now()).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            let Some(t) = self.state.thread(&id) else {
+                self.reconnect.remove(&id);
+                continue;
+            };
+            if t.live {
+                self.reconnect.remove(&id);
+                continue;
+            }
+            if t.connecting {
+                continue;
+            }
+            let (connection, project, resume) = (t.connection.clone(), t.project.clone(), t.session.clone());
+            let Some(link) = self.state.connection(&connection).map(Connection::link) else {
+                self.reconnect.remove(&id);
+                continue;
+            };
+            let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| "/".into());
+            if let Some(t) = self.state.thread_mut(&id) {
+                t.connecting = true;
+            }
+            self.backend.send(Cmd::Open { thread: id, link, cwd, prompt: None, images: vec![], resume });
+        }
+        if let Some(next) = self.reconnect.values().map(|(_, at)| *at).min() {
+            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()).max(Duration::from_millis(200)));
+        }
+    }
+
     /// Sends the next queued message of every thread whose turn has ended.
     fn send_queued(&mut self) {
         let ids: Vec<String> = self.queue.iter().filter(|(_, q)| !q.is_empty()).map(|(id, _)| id.clone()).collect();
@@ -710,6 +764,13 @@ impl App {
             return;
         }
         let (live, connecting, connection, project, resume) = (t.live, t.connecting, t.connection.clone(), t.project.clone(), t.session.clone());
+        // still (re)connecting: hold the message until the agent is there
+        if connecting && !live {
+            let images = std::mem::take(&mut self.draft.images);
+            self.draft.text.clear();
+            self.queue.entry(thread.to_string()).or_default().push((text, images));
+            return;
+        }
         // pictures the agent would refuse stay behind
         if t.takes_images == Some(false) {
             self.draft.images.clear();
@@ -744,6 +805,7 @@ impl eframe::App for App {
         self.drain();
         self.send_queued();
         self.autostart();
+        self.reconnect_tick(ui.ctx());
         self.run_demo(ui.ctx());
         let mut actions = Vec::new();
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
@@ -1468,6 +1530,14 @@ impl App {
         }
         if busy {
             self.activity_line(ui, id, p);
+        } else if let Some(&(n, _)) = self.reconnect.get(id) {
+            // the connection dropped and is being brought back
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.label(RichText::new(trf("Connection lost. Reconnecting… (try {} of {})", &[&n.to_string(), &RECONNECT_TRIES.to_string()])).color(p.weak));
+            });
+            ui.add_space(6.0);
         }
         let box_id = ui.make_persistent_id(("composer", id));
         let focused = ui.ctx().memory(|m| m.has_focus(box_id));
@@ -2080,6 +2150,14 @@ fn segmented(ui: &mut egui::Ui, p: &theme::Palette, current: &mut String, option
     });
 }
 
+/// How many times a dropped connection is retried before the thread waits for the next message.
+const RECONNECT_TRIES: u32 = 6;
+
+/// 1s, 2s, 4s, 8s, 16s, then 30s.
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.saturating_sub(1).min(5)).min(30))
+}
+
 fn palette_of(ctx: &egui::Context) -> theme::Palette {
     theme::palette(ctx.global_style().visuals.dark_mode)
 }
@@ -2448,13 +2526,14 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], p: &theme::P
 fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32) {
     match item {
         Item::User(t) => {
+            // the bubble hugs its text and sits at the right edge
+            let (pad_x, pad_y) = (14.0, 10.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let galley = ui.painter().layout(t.clone(), font, p.text, (col * 0.82 - 2.0 * pad_x).max(80.0));
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                    ui.set_max_width(col * 0.82);
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.add(egui::Label::new(t.as_str()).wrap());
-                    });
-                });
+                let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(2.0 * pad_x, 2.0 * pad_y), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 16, p.bubble);
+                ui.painter().galley(rect.min + egui::vec2(pad_x, pad_y), galley, p.text);
             });
         }
         Item::Agent(t) => markdown(ui, t),
@@ -2544,6 +2623,12 @@ pub fn install_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_waits_longer_each_time() {
+        let secs: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+    }
 
     #[test]
     fn markdown_blocks() {

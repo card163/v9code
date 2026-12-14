@@ -34,9 +34,24 @@ pub async fn connect_ws(link: &ProxyLink) -> Result<Lines, String> {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
-            if sink.send(Message::text(line)).await.is_err() {
-                break;
+        // a ping now and then keeps NATs and proxies from dropping an idle connection, and makes a dead one fail soon
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                line = out_rx.recv() => match line {
+                    Some(line) => {
+                        if sink.send(Message::text(line)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                _ = keepalive.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         let _ = sink.close().await;

@@ -189,6 +189,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "Enter to queue the next message" => "按 Enter 排队下一条消息",
         "Drop pictures to attach them" => "松开以添加图片",
         "this agent does not take images" => "这个智能体不支持图片",
+        "Connection lost. Reconnecting… (try {} of {})" => "连接已断开，正在重连…（第 {} 次，共 {} 次）",
         "Remove image" => "移除图片",
         "Could not use the pasted image: {}" => "无法使用粘贴的图片：{}",
         "Actions" => "操作",
