@@ -456,6 +456,14 @@ impl App {
             d.typed = true;
             d.frame = 40;
         }
+        if d.frame == 12 {
+            if let Ok(text) = std::env::var("V9_DEMO_DRAFT") {
+                // text already typed into the inputs, to look at how it sits in them
+                self.draft.text = text.clone();
+                self.draft.search = text.clone();
+                self.add_connection.name = text;
+            }
+        }
         ctx.request_repaint_after(Duration::from_millis(100));
         let thread = self.state.threads.first().map(|t| t.id.clone());
         if let Some(id) = thread {
@@ -1564,8 +1572,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     // sit high next to the Latin font and are nudged onto the same baseline.
     const FACES: &[(&str, u32, f32)] = &[
         ("/System/Library/Fonts/PingFang.ttc", 0, 0.0),
-        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, 0.2),
-        ("/System/Library/Fonts/STHeiti Light.ttc", 0, 0.2),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, 0.25),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 0, 0.25),
         ("C:\\Windows\\Fonts\\msyh.ttc", 0, 0.0),
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2, 0.0),
     ];
