@@ -31,9 +31,14 @@ enum Pane {
 pub enum Block {
     Heading(u8, String),
     Code(String),
-    Bullet(String),
-    /// `1. text`: the number as written, then the text.
-    Numbered(String, String),
+    /// A bullet: its nesting level (two spaces per level), then the text.
+    Bullet(usize, String),
+    /// `1. text`: nesting level, the number as written, then the text.
+    Numbered(usize, String, String),
+    /// `> text`
+    Quote(String),
+    /// `---`
+    Rule,
     Para(String),
 }
 
@@ -60,6 +65,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
             continue;
         }
         let t = line.trim_start();
+        let level = ((line.len() - t.len()) / 2).min(4);
         if t.starts_with("```") {
             flush(&mut para, &mut out);
             code = Some(Vec::new());
@@ -68,10 +74,22 @@ pub fn blocks(text: &str) -> Vec<Block> {
             out.push(h);
         } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
             flush(&mut para, &mut out);
-            out.push(Block::Bullet(b.to_string()));
+            out.push(Block::Bullet(level, b.to_string()));
         } else if let Some((n, rest)) = numbered(t) {
             flush(&mut para, &mut out);
-            out.push(Block::Numbered(n.to_string(), rest.to_string()));
+            out.push(Block::Numbered(level, n.to_string(), rest.to_string()));
+        } else if let Some(q) = t.strip_prefix("> ").or_else(|| t.strip_prefix('>')) {
+            flush(&mut para, &mut out);
+            match out.last_mut() {
+                Some(Block::Quote(s)) => {
+                    s.push('\n');
+                    s.push_str(q);
+                }
+                _ => out.push(Block::Quote(q.to_string())),
+            }
+        } else if is_rule(t) {
+            flush(&mut para, &mut out);
+            out.push(Block::Rule);
         } else if t.is_empty() {
             flush(&mut para, &mut out);
         } else {
@@ -84,6 +102,12 @@ pub fn blocks(text: &str) -> Vec<Block> {
     }
     flush(&mut para, &mut out);
     out
+}
+
+/// `---`, `***` or `___` on a line of its own.
+fn is_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3 && ['-', '*', '_'].iter().any(|c| t.chars().all(|x| x == *c))
 }
 
 /// `12. text` -> ("12", "text").
@@ -102,6 +126,8 @@ pub enum Style {
     Bold,
     Italic,
     Code,
+    /// `[text](url)`: shown as the text, underlined.
+    Link,
 }
 
 /// Splits one line of text into styled runs: `code`, **bold**, *italic*. A marker without a
@@ -113,6 +139,19 @@ pub fn inline(text: &str) -> Vec<(Style, String)> {
     let mut i = 0;
     let find = |from: usize, pat: &[char]| -> Option<usize> { (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..j + pat.len()] == *pat) };
     while i < chars.len() {
+        if chars[i] == '[' {
+            // [text](url)
+            if let Some(close) = (i + 1..chars.len()).find(|&j| chars[j] == ']').filter(|&j| j > i + 1 && chars.get(j + 1) == Some(&'(')) {
+                if let Some(end) = (close + 2..chars.len()).find(|&j| chars[j] == ')') {
+                    if !plain.is_empty() {
+                        out.push((Style::Plain, std::mem::take(&mut plain)));
+                    }
+                    out.push((Style::Link, chars[i + 1..close].iter().collect()));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
         let (marker, style): (&[char], Style) = if chars[i] == '`' {
             (&['`'], Style::Code)
         } else if chars[i..].starts_with(&['*', '*']) {
@@ -158,7 +197,9 @@ fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
             Style::Bold => TextFormat::simple(body.clone(), strong),
             Style::Italic => TextFormat { italics: true, ..TextFormat::simple(body.clone(), p.text) },
             Style::Code => TextFormat { background: p.code, ..TextFormat::simple(egui::FontId::monospace(13.0), p.text) },
+            Style::Link => TextFormat { underline: egui::Stroke::new(1.0, p.accent), ..TextFormat::simple(body.clone(), p.accent) },
         };
+        let fmt = TextFormat { line_height: Some(body.size * 1.5), valign: egui::Align::Center, ..fmt };
         job.append(&run, 0.0, fmt);
     }
     ui.add(egui::Label::new(job).wrap());
@@ -170,53 +211,101 @@ fn heading(line: &str) -> Option<Block> {
     (1..=6).contains(&level).then(|| Block::Heading(level as u8, rest.trim().to_string()))
 }
 
+/// Agent text as laid out blocks: 8px between blocks, 3px between list items, lists with a
+/// hanging indent so wrapped lines stay under their text.
 fn markdown(ui: &mut egui::Ui, text: &str) {
     let p = theme::pal(ui);
+    let mut prev: Option<bool> = None; // whether the block before was a list item
     for block in blocks(text) {
+        let item = matches!(block, Block::Bullet(..) | Block::Numbered(..));
+        if let Some(was_item) = prev {
+            ui.add_space(if was_item && item { 0.0 } else if matches!(block, Block::Heading(..)) { 12.0 } else { 8.0 });
+        }
+        prev = Some(item);
         match block {
             Block::Heading(level, t) => {
-                let size = 20.0 - f32::from(level.min(4)) * 1.5;
-                ui.add_space(4.0);
+                let size = match level {
+                    1 => 22.0,
+                    2 => 19.0,
+                    3 => 17.0,
+                    _ => 15.5,
+                };
                 ui.label(RichText::new(t).strong().size(size));
+                ui.add_space(2.0);
             }
             Block::Code(c) => code_block(ui, &c, &p),
-            Block::Bullet(t) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("•").color(p.weak));
-                    inline_label(ui, &t, &p);
+            Block::Bullet(level, t) => list_item(ui, level, if level == 0 { "•" } else { "–" }, &t, &p),
+            Block::Numbered(level, n, t) => list_item(ui, level, &format!("{n}."), &t, &p),
+            Block::Quote(t) => {
+                let top = ui.cursor().top();
+                let r = ui.horizontal_top(|ui| {
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| inline_label(ui, &t, &p));
                 });
+                let bar = egui::Rect::from_min_max(egui::pos2(r.response.rect.left() + 2.0, top), egui::pos2(r.response.rect.left() + 5.0, r.response.rect.bottom()));
+                ui.painter().rect_filled(bar, 2.0, p.line);
             }
-            Block::Numbered(n, t) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("{n}.")).color(p.weak));
-                    inline_label(ui, &t, &p);
-                });
+            Block::Rule => {
+                ui.add_space(2.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, p.line);
+                ui.add_space(2.0);
             }
             Block::Para(t) => inline_label(ui, &t, &p),
         }
     }
 }
 
+/// One list item: the marker in its own column, the text wrapping beside it.
+fn list_item(ui: &mut egui::Ui, level: usize, marker: &str, text: &str, p: &theme::Palette) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        ui.add_space(6.0 + level as f32 * 20.0);
+        let w = if marker.len() > 2 { 26.0 } else { 18.0 };
+        ui.allocate_ui_with_layout(egui::vec2(w, 22.0), egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(marker).color(p.weak));
+        });
+        ui.vertical(|ui| inline_label(ui, text, p));
+    });
+}
+
+/// The text of agent markdown without its markup: what "Copy message" puts on the clipboard.
+pub fn plain_text(md: &str) -> String {
+    let runs = |t: &str| inline(t).into_iter().map(|(_, s)| s).collect::<String>();
+    blocks(md)
+        .into_iter()
+        .map(|b| match b {
+            Block::Heading(_, t) | Block::Para(t) | Block::Quote(t) => runs(&t),
+            Block::Code(c) => c,
+            Block::Bullet(l, t) => format!("{}• {}", "  ".repeat(l), runs(&t)),
+            Block::Numbered(l, n, t) => format!("{}{n}. {}", "  ".repeat(l), runs(&t)),
+            Block::Rule => "---".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A code block with a Copy button that says tr("Copied") for a moment.
 fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
-    egui::Frame::new().fill(p.code).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+    let frame = egui::Frame::new().fill(p.code).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin { left: 12, right: 40, top: 10, bottom: 10 });
+    let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let key = ui.make_persistent_id(("copied", code));
-        let now = ui.input(|i| i.time);
-        let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(key));
-        let recent = copied_at.is_some_and(|t| now - t < 1.5);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = icons::button(ui, if recent { Icon::Check } else { Icon::Copy }, if recent { tr("Copied") } else { tr("Copy code") }, false, p);
-                if r.clicked() {
-                    ui.ctx().copy_text(code.to_string());
-                    ui.ctx().data_mut(|d| d.insert_temp(key, now));
-                    ui.ctx().request_repaint_after(Duration::from_millis(1600));
-                }
-            });
-        });
         ui.add(egui::Label::new(RichText::new(code).monospace()).wrap());
     });
+    // the copy button floats in the top right corner, so the code starts at the top
+    let key = ui.make_persistent_id(("copied", code));
+    let now = ui.input(|i| i.time);
+    let recent = ui.ctx().data(|d| d.get_temp::<f64>(key)).is_some_and(|t| now - t < 1.5);
+    let spot = egui::Rect::from_min_size(shown.response.rect.right_top() + egui::vec2(-36.0, 6.0), egui::vec2(30.0, 30.0));
+    // a child ui, so the parent's cursor stays below the block
+    let mut floating = ui.new_child(egui::UiBuilder::new().max_rect(spot));
+    let copy = icons::button(&mut floating, if recent { Icon::Check } else { Icon::Copy }, if recent { tr("Copied") } else { tr("Copy code") }, false, p);
+    if copy.clicked() {
+        ui.ctx().copy_text(code.to_string());
+        ui.ctx().data_mut(|d| d.insert_temp(key, now));
+        ui.ctx().request_repaint_after(Duration::from_millis(1600));
+    }
 }
 
 // ---------------------------------------------------------------- app
@@ -277,6 +366,16 @@ pub enum Compare {
     Checkpoint(String),
 }
 
+/// The right-click menu of one message.
+struct CtxMenu {
+    pos: egui::Pos2,
+    /// The message without markup, and as written.
+    plain: String,
+    markdown: String,
+    /// Some of its text was selected when the menu opened (and went to the clipboard).
+    selection: bool,
+}
+
 /// An image pasted into the composer, waiting to be sent with the message.
 struct Pasted {
     image: acp::Image,
@@ -322,6 +421,8 @@ pub struct App {
     busy_since: HashMap<String, Instant>,
     /// Why the last pasted image was refused, shown in the box until the next paste.
     paste_error: Option<String>,
+    /// The right-click menu of a message, while it is open.
+    ctx_menu: Option<CtxMenu>,
     /// Where the composer box was drawn last frame: the + menu opens above it.
     box_rect: Option<egui::Rect>,
     /// Threads whose agent the app has already tried to start by itself.
@@ -372,6 +473,7 @@ impl App {
             jump_bottom: false,
             busy_since: HashMap::new(),
             paste_error: None,
+            ctx_menu: None,
             box_rect: None,
             started: Default::default(),
             reconnect: HashMap::new(),
@@ -1474,6 +1576,7 @@ impl App {
             if std::mem::take(&mut self.jump_bottom) {
                 area = area.vertical_scroll_offset(f32::MAX);
             }
+            let mut opened: Option<CtxMenu> = None;
             let out = area.show(ui, |ui| {
                 ui.set_width(width);
                 if stick {
@@ -1494,7 +1597,22 @@ impl App {
                                 let tools: Vec<&crate::model::ToolItem> = t.items[start..n].iter().filter_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).collect();
                                 ui.push_id(start, |ui| tool_group(ui, &tools, &p));
                             } else {
-                                ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col));
+                                let shown = ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col));
+                                let text = match &t.items[n] {
+                                    Item::User(s) => Some((s.clone(), s.clone())),
+                                    Item::Agent(s) => Some((plain_text(s), s.clone())),
+                                    _ => None,
+                                };
+                                if let Some((plain, markdown)) = text {
+                                    if ui.input(|i| i.pointer.secondary_pressed()) && ui.rect_contains_pointer(shown.response.rect) {
+                                        let selection = ui.ctx().plugin_opt::<egui::text_selection::LabelSelectionState>().is_some_and(|s| s.lock().has_selection());
+                                        if selection {
+                                            // the selection is cleared by the next press: take it now
+                                            ui.input_mut(|i| i.events.push(egui::Event::Copy));
+                                        }
+                                        opened = ui.input(|i| i.pointer.interact_pos()).map(|pos| CtxMenu { pos, plain, markdown, selection });
+                                    }
+                                }
                                 n += 1;
                             }
                             ui.add_space(10.0);
@@ -1503,6 +1621,10 @@ impl App {
                     });
                 });
             });
+            if opened.is_some() {
+                self.ctx_menu = opened;
+            }
+            self.message_menu(ui.ctx(), ui.make_persistent_id("message_menu"), &p);
             // away from the end of a long conversation: a way back
             let away = out.content_size.y - (out.state.unclamped_offset().y + out.inner_rect.height()) > 80.0;
             if away {
@@ -1522,6 +1644,52 @@ impl App {
     }
 
     /// The rounded input box with the send/stop button, and a quiet status line under it.
+    /// The right-click menu of a message: copy what is selected, the message, or its markdown.
+    fn message_menu(&mut self, ctx: &egui::Context, id: egui::Id, p: &theme::Palette) {
+        let Some(menu) = &self.ctx_menu else { return };
+        let mut done = false;
+        let mut copy: Option<String> = None;
+        let frame = egui::Frame::menu(&ctx.global_style()).corner_radius(14).inner_margin(Margin::same(6));
+        let resp = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(menu.pos).constrain(true).show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(250.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let row = |ui: &mut egui::Ui, text: &str, hint: &str, enabled: bool| -> bool {
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+                    if enabled && r.hovered() {
+                        ui.painter().rect_filled(rect, 8.0, p.bubble);
+                    }
+                    let ink = if enabled { p.text } else { p.weak };
+                    ui.painter().text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), ink);
+                    if !hint.is_empty() {
+                        ui.painter().text(rect.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, hint, egui::TextStyle::Small.resolve(ui.style()), p.weak);
+                    }
+                    enabled && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                };
+                let hint = if cfg!(target_os = "macos") { "⌘C" } else { "Ctrl+C" };
+                // the selection already went to the clipboard when the menu opened
+                if row(ui, tr("Copy"), hint, menu.selection) {
+                    done = true;
+                }
+                ui.separator();
+                if row(ui, tr("Copy message"), "", true) {
+                    copy = Some(menu.plain.clone());
+                }
+                if row(ui, tr("Copy message as Markdown"), "", true) {
+                    copy = Some(menu.markdown.clone());
+                }
+            });
+        });
+        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !resp.response.rect.contains(pos)) && !ctx.input(|i| i.pointer.secondary_pressed());
+        if let Some(text) = copy {
+            ctx.copy_text(text);
+            done = true;
+        }
+        if done || outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.ctx_menu = None;
+        }
+    }
+
     /// Files and folders chosen with the + menu: pictures are attached to the message, anything
     /// inside the project is mentioned as `@path` (the agent reads it from the project).
     fn add_paths(&mut self, ctx: &egui::Context, id: &str, paths: Vec<std::path::PathBuf>) {
@@ -2770,8 +2938,8 @@ mod tests {
             vec![
                 Block::Heading(1, "Title".into()),
                 Block::Para("first line\nsecond line".into()),
-                Block::Bullet("one".into()),
-                Block::Bullet("two".into()),
+                Block::Bullet(0, "one".into()),
+                Block::Bullet(0, "two".into()),
                 Block::Code("let x = 1;\n\nlet y = 2;".into()),
                 Block::Para("after".into()),
             ]
@@ -2779,10 +2947,30 @@ mod tests {
     }
 
     #[test]
+    fn nested_lists_quotes_rules_links_and_plain_text() {
+        let md = "- a\n  - b\n    1. c\n> quoted\n> more\n---\nsee [docs](http://x) and **bold**";
+        assert_eq!(
+            blocks(md),
+            vec![
+                Block::Bullet(0, "a".into()),
+                Block::Bullet(1, "b".into()),
+                Block::Numbered(2, "1".into(), "c".into()),
+                Block::Quote("quoted\nmore".into()),
+                Block::Rule,
+                Block::Para("see [docs](http://x) and **bold**".into()),
+            ]
+        );
+        assert_eq!(inline("[docs](http://x) now"), vec![(Style::Link, "docs".into()), (Style::Plain, " now".into())]);
+        // a bracket without a link stays literal
+        assert_eq!(inline("a [b] c"), vec![(Style::Plain, "a [b] c".into())]);
+        assert_eq!(plain_text("# T\nsee [docs](http://x) and **bold** `code`\n- one\n  - two"), "T\nsee docs and bold code\n• one\n  • two");
+    }
+
+    #[test]
     fn numbered_lists_and_inline_runs() {
         assert_eq!(blocks("1. one\n12. twelve\n1.5 not a list"), vec![
-            Block::Numbered("1".into(), "one".into()),
-            Block::Numbered("12".into(), "twelve".into()),
+            Block::Numbered(0, "1".into(), "one".into()),
+            Block::Numbered(0, "12".into(), "twelve".into()),
             Block::Para("1.5 not a list".into()),
         ]);
         let runs = inline("use `<=` or **both** and *soft*");
