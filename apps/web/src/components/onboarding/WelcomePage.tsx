@@ -840,7 +840,7 @@ function AgentsSection({
                     <ACPRegistryIcon className="size-4" />
                   </RowIcon>
                   <span className="min-w-0 flex-1 text-sm text-muted-foreground">
-                    <T>More agents in the ACP Registry</T>
+                    <T>Connect an agent with an access token</T>
                   </span>
                   <Button
                     size="xs"
@@ -848,7 +848,7 @@ function AgentsSection({
                     disabled={!canManageProviders}
                     onClick={() => setAddingProvider(true)}
                   >
-                    <T>Browse</T>
+                    <T>Add</T>
                   </Button>
                 </div>
               ) : null}
@@ -873,7 +873,6 @@ function AgentsSection({
               open
               environmentId={environmentId}
               environmentLabel={label}
-              showMoreProviders
               onOpenChange={setAddingProvider}
               offerChatGptAccount={false}
               onCreated={(_instanceId, driver) => {
