@@ -290,6 +290,9 @@ pub struct App {
     path: PathBuf,
     draft: Draft,
     settings_open: bool,
+    /// Which page of the settings window is showing (index into `SETTINGS_PAGES`).
+    settings_page: usize,
+    settings_search: String,
     probes: std::collections::HashMap<String, String>,
     add_connection: Connection,
     add_credit_model: String,
@@ -329,6 +332,8 @@ impl App {
         }
         App {
             settings_open: state.connections.is_empty(),
+            settings_page: 0,
+            settings_search: String::new(),
             state,
             backend: Backend::start(repaint),
             path,
@@ -467,6 +472,7 @@ impl App {
             // look at the settings window instead of a conversation
             self.settings_open = std::env::var("V9_DEMO_PROJECT").is_err();
             self.adding_project = std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("add");
+            self.settings_page = std::env::var("V9_DEMO_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             if let Ok(address) = std::env::var("V9_DEMO_ADDRESS") {
                 self.add_connection.address = address;
                 self.add_connection.token = "not-a-real-token".into();
@@ -1475,164 +1481,120 @@ impl App {
         let p = palette_of(ctx);
         let mut open = true;
         let mut probe: Option<String> = None;
-        let frame = egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20)).shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(60) });
-        let height = (ctx.content_rect().height() - 120.0).clamp(240.0, 700.0);
+        let frame = egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::ZERO).shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(60) });
+        let screen = ctx.content_rect();
+        let size = egui::vec2((screen.width() - 80.0).clamp(420.0, 860.0), (screen.height() - 80.0).clamp(300.0, 640.0));
         if scrim(ctx, "settings_scrim") {
             open = false;
         }
-        egui::Window::new(tr("Settings")).order(egui::Order::Foreground).title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([560.0, height]).collapsible(false).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("Settings")).size(22.0).strong());
+        egui::Window::new(tr("Settings")).order(egui::Order::Foreground).title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size(size).collapsible(false).show(ctx, |ui| {
+            let nav_w = 210.0;
+            // header
+            ui.allocate_ui_with_layout(egui::vec2(size.x, 54.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(24.0);
+                ui.label(RichText::new(tr("Settings")).size(18.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr("Done")).clicked() {
+                    ui.add_space(14.0);
+                    if icons::button(ui, Icon::Close, tr("Done"), false, &p).clicked() {
                         open = false;
                     }
                 });
             });
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_width(ui.available_width() - 12.0);
-                section(ui, &p, tr("Connections"), tr("Each connection is a V9 proxy address plus its access token."));
-                let mut remove = None;
-                for c in &self.state.connections {
-                    egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let result = self.probes.get(&c.id);
-                            let color = match result.map(String::as_str) {
-                                Some(r) if r.starts_with("Connected") => p.ok,
-                                Some(r) if r.starts_with("Failed") => p.bad,
-                                Some(_) => p.accent,
-                                None => p.weak,
-                            };
-                            dot(ui, color, result.is_some());
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&c.name).strong());
-                                let agent = if c.agent.is_empty() { String::new() } else { trf(", agent {}", &[&c.agent]) };
-                                ui.label(RichText::new(format!("{}{agent}", c.address)).small().color(p.weak));
-                                if let Some(r) = result {
-                                    ui.label(RichText::new(probe_text(r)).small().color(color));
-                                }
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new(RichText::new(tr("Remove")).small().color(p.bad)).frame(false)).clicked() {
-                                    remove = Some(c.id.clone());
-                                }
-                                if ui.button(tr("Test")).clicked() {
-                                    probe = Some(c.id.clone());
-                                }
+            let y = ui.cursor().top();
+            ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
+            let body_h = size.y - 55.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                // ---- navigation
+                ui.allocate_ui_with_layout(egui::vec2(nav_w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_height(body_h);
+                    egui::Frame::new().inner_margin(Margin::same(14)).show(ui, |ui| {
+                        ui.set_width(nav_w - 28.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+                        // search
+                        egui::Frame::new().fill(p.side).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+                            ui.set_height(34.0);
+                            ui.horizontal_centered(|ui| {
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                                icons::paint(ui.painter(), Icon::Search, r, p.weak);
+                                ui.add_space(6.0);
+                                ui.add(egui::TextEdit::singleline(&mut self.settings_search).hint_text(tr("Search")).frame(egui::Frame::new()).desired_width(f32::INFINITY));
                             });
                         });
-                    });
-                    ui.add_space(6.0);
-                }
-                if let Some(id) = remove {
-                    self.state.delete_connection(&id);
-                    self.dirty = true;
-                }
-                ui.add_space(4.0);
-                icons::header(RichText::new(tr("Add a connection")).strong()).default_open(self.state.connections.is_empty()).show(ui, |ui| {
-                    field(ui, &p, tr("Name"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text(tr("Home server")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    field(ui, &p, tr("Address"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    // say why an address cannot work as soon as it is typed, not after a failed handshake
-                    let address_error = if self.add_connection.address.trim().is_empty() { None } else { v9_core::link::check_address(&self.add_connection.address).err() };
-                    if let Some(e) = &address_error {
-                        ui.label(RichText::new(i18n::address_error(e)).small().color(p.bad));
-                    }
-                    field(ui, &p, tr("Access token"), |ui| {
-                        // one id for reading and writing: a child `ui` would hand out a different one each side
-                        let key = egui::Id::NULL.with("show_token");
-                        let shown = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
-                        ui.horizontal(|ui| {
-                            let w = ui.available_width() - 40.0;
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6)));
-                            let tip = if shown { tr("Hide token") } else { tr("Show token") };
-                            if icons::button(ui, if shown { Icon::EyeOff } else { Icon::Eye }, tip, false, &p).clicked() {
-                                ui.ctx().data_mut(|d| d.insert_temp(key, !shown));
+                        ui.add_space(10.0);
+                        let query = self.settings_search.trim().to_lowercase();
+                        let mut last_group = 0;
+                        for (i, page) in SETTINGS_PAGES.iter().enumerate() {
+                            let label = tr(page.title);
+                            if !query.is_empty() && !label.to_lowercase().contains(&query) && !page.title.to_lowercase().contains(&query) {
+                                continue;
                             }
-                            r
-                        })
-                        .inner
-                    });
-                    field(ui, &p, tr("Agent name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-                    let c = &self.add_connection;
-                    let ok = !c.address.trim().is_empty() && !c.token.is_empty() && address_error.is_none();
-                    ui.add_space(4.0);
-                    if primary_button(ui, tr("Add connection"), ok, &p) {
-                        let mut c = std::mem::take(&mut self.add_connection);
-                        c.id = new_id();
-                        c.address = c.address.trim().to_string();
-                        if c.name.trim().is_empty() {
-                            c.name = c.address.clone();
-                        }
-                        self.state.connections.push(c);
-                        self.dirty = true;
-                    }
-                });
-
-                ui.add_space(18.0);
-                section(ui, &p, tr("Usage credits"), tr("Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu."));
-                let mut toggles: Vec<(String, String, bool)> = Vec::new();
-                let mut rows: Vec<(String, String)> = self.state.seen_models.clone();
-                for m in &self.state.credit_models {
-                    // marks for models no agent has offered yet (typed by hand) stay listed
-                    if !rows.iter().any(|(v, n)| m.eq_ignore_ascii_case(v) || m.eq_ignore_ascii_case(n)) {
-                        rows.push((m.clone(), m.clone()));
-                    }
-                }
-                if rows.is_empty() {
-                    ui.label(RichText::new(tr("Models appear here once a connection has offered them.")).small().color(p.weak));
-                }
-                for (value, name) in &rows {
-                    let marked = self.state.credit_models.iter().any(|m| m.eq_ignore_ascii_case(value) || m.eq_ignore_ascii_case(name));
-                    let mut on = marked;
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut on, name.as_str());
-                        if name != value {
-                            ui.label(RichText::new(value).small().color(p.weak));
+                            if page.group != last_group && last_group != 0 {
+                                ui.add_space(6.0);
+                                let y = ui.cursor().top();
+                                ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
+                                ui.add_space(8.0);
+                            }
+                            last_group = page.group;
+                            let selected = self.settings_page == i;
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+                            if selected || resp.hovered() {
+                                ui.painter().rect_filled(r, 10, if selected { p.bubble } else { p.card });
+                            }
+                            let ink = if selected { p.text } else { p.weak };
+                            icons::paint(ui.painter(), page.icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(20.0, 0.0), egui::vec2(18.0, 18.0)), ink);
+                            ui.painter().text(r.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.5), ink);
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.settings_page = i;
+                            }
                         }
                     });
-                    if on != marked {
-                        toggles.push((value.clone(), name.clone(), on));
-                    }
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let w = ui.available_width() - 90.0;
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.add_credit_model).hint_text(tr("Model id or name")).desired_width(w).margin(Margin::symmetric(8, 6)));
-                    let add = ui.add_enabled(!self.add_credit_model.trim().is_empty(), egui::Button::new(tr("Add"))).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.add_credit_model.trim().is_empty());
-                    if add {
-                        let m = std::mem::take(&mut self.add_credit_model).trim().to_string();
-                        toggles.push((m.clone(), m, true));
-                    }
                 });
-                for (value, name, on) in toggles {
-                    self.state.set_credit_model(&value, &name, on);
-                    self.dirty = true;
-                }
-
-                ui.add_space(18.0);
-                section(ui, &p, tr("Appearance"), "");
-                ui.horizontal(|ui| {
-                    for (value, label) in [("", tr("System")), ("light", tr("Light")), ("dark", tr("Dark"))] {
-                        if ui.selectable_label(self.state.theme == value, label).clicked() && self.state.theme != value {
-                            self.state.theme = value.to_string();
-                            apply_theme(ctx, value);
-                            self.dirty = true;
-                        }
-                    }
-                });
-
-                ui.add_space(18.0);
-                section(ui, &p, tr("Language"), "");
-                ui.horizontal(|ui| {
-                    for (value, label) in [("", tr("System")), ("en", "English"), ("zh", "中文")] {
-                        if ui.selectable_label(self.state.language == value, label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && self.state.language != value {
-                            self.state.language = value.to_string();
-                            i18n::apply(value);
-                            self.dirty = true;
-                        }
-                    }
+                let x = ui.cursor().left();
+                let top = ui.cursor().top();
+                ui.painter().vline(x, top..=top + body_h, egui::Stroke::new(1.0, p.line));
+                // ---- page
+                let page_w = size.x - nav_w - 1.0;
+                ui.allocate_ui_with_layout(egui::vec2(page_w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Frame::new().inner_margin(Margin { left: 30, right: 30, top: 22, bottom: 24 }).show(ui, |ui| {
+                            ui.set_width(page_w - 60.0 - 8.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let page = &SETTINGS_PAGES[self.settings_page.min(SETTINGS_PAGES.len() - 1)];
+                            ui.label(RichText::new(tr(page.title)).size(20.0).strong());
+                            if !page.hint.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(tr(page.hint)).color(p.weak));
+                            }
+                            ui.add_space(8.0);
+                            match page.title {
+                                "Connections" => self.settings_connections(ui, &p, &mut probe),
+                                "Usage credits" => self.settings_credits(ui, &p),
+                                "Appearance" => {
+                                    let mut theme = self.state.theme.clone();
+                                    setting_row(ui, &p, tr("Theme"), tr("Light, dark, or follow the system."), |ui| {
+                                        segmented(ui, &p, &mut theme, &[("", tr("System")), ("light", tr("Light")), ("dark", tr("Dark"))]);
+                                    });
+                                    if theme != self.state.theme {
+                                        self.state.theme = theme.clone();
+                                        apply_theme(ctx, &theme);
+                                        self.dirty = true;
+                                    }
+                                }
+                                _ => {
+                                    let mut lang = self.state.language.clone();
+                                    setting_row(ui, &p, tr("Display language"), tr("Used for menus and messages in V9 Code."), |ui| {
+                                        segmented(ui, &p, &mut lang, &[("", tr("System")), ("en", "English"), ("zh", "中文")]);
+                                    });
+                                    if lang != self.state.language {
+                                        self.state.language = lang.clone();
+                                        i18n::apply(&lang);
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                        });
+                    });
                 });
             });
         });
@@ -1647,6 +1609,210 @@ impl App {
         }
         self.settings_open = open;
     }
+
+    fn settings_connections(&mut self, ui: &mut egui::Ui, p: &theme::Palette, probe: &mut Option<String>) {
+        let mut remove = None;
+        for c in &self.state.connections {
+            let result = self.probes.get(&c.id);
+            let color = match result.map(String::as_str) {
+                Some(r) if r.starts_with("Connected") => p.ok,
+                Some(r) if r.starts_with("Failed") => p.bad,
+                Some(_) => p.accent,
+                None => p.weak,
+            };
+            let agent = if c.agent.is_empty() { String::new() } else { trf(", agent {}", &[&c.agent]) };
+            let desc = format!("{}{agent}", c.address);
+            row_frame(ui, p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(6.0);
+                        dot(ui, color, result.is_some());
+                    });
+                    ui.add_space(6.0);
+                    let w = ui.available_width() - 150.0;
+                    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label(RichText::new(&c.name).size(15.0));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(desc).small().color(p.weak));
+                        if let Some(r) = result {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(probe_text(r)).small().color(color));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(RichText::new(tr("Remove")).color(p.bad)).clicked() {
+                            remove = Some(c.id.clone());
+                        }
+                        if ui.button(tr("Test")).clicked() {
+                            *probe = Some(c.id.clone());
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(id) = remove {
+            self.state.delete_connection(&id);
+            self.dirty = true;
+        }
+        ui.add_space(18.0);
+        ui.label(RichText::new(tr("Add a connection")).size(15.0).strong());
+        ui.add_space(3.0);
+        ui.label(RichText::new(tr("Each connection is a V9 proxy address plus its access token.")).small().color(p.weak));
+        ui.add_space(12.0);
+        field(ui, p, tr("Name"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text(tr("Home server")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+        field(ui, p, tr("Address"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+        // say why an address cannot work as soon as it is typed, not after a failed handshake
+        let address_error = if self.add_connection.address.trim().is_empty() { None } else { v9_core::link::check_address(&self.add_connection.address).err() };
+        if let Some(e) = &address_error {
+            ui.label(RichText::new(i18n::address_error(e)).small().color(p.bad));
+        }
+        field(ui, p, tr("Access token"), |ui| {
+            // one id for reading and writing: a child `ui` would hand out a different one each side
+            let key = egui::Id::NULL.with("show_token");
+            let shown = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 40.0;
+                let r = ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6)));
+                let tip = if shown { tr("Hide token") } else { tr("Show token") };
+                if icons::button(ui, if shown { Icon::EyeOff } else { Icon::Eye }, tip, false, p).clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(key, !shown));
+                }
+                r
+            })
+            .inner
+        });
+        field(ui, p, tr("Agent name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+        let c = &self.add_connection;
+        let ok = !c.address.trim().is_empty() && !c.token.is_empty() && address_error.is_none();
+        ui.add_space(4.0);
+        if primary_button(ui, tr("Add connection"), ok, p) {
+            let mut c = std::mem::take(&mut self.add_connection);
+            c.id = new_id();
+            c.address = c.address.trim().to_string();
+            if c.name.trim().is_empty() {
+                c.name = c.address.clone();
+            }
+            self.state.connections.push(c);
+            self.dirty = true;
+        }
+    }
+
+    fn settings_credits(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let mut toggles: Vec<(String, String, bool)> = Vec::new();
+        let mut rows: Vec<(String, String)> = self.state.seen_models.clone();
+        for m in &self.state.credit_models {
+            // marks for models no agent has offered yet (typed by hand) stay listed
+            if !rows.iter().any(|(v, n)| m.eq_ignore_ascii_case(v) || m.eq_ignore_ascii_case(n)) {
+                rows.push((m.clone(), m.clone()));
+            }
+        }
+        if rows.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(tr("Models appear here once a connection has offered them.")).color(p.weak));
+        }
+        for (value, name) in &rows {
+            let marked = self.state.credit_models.iter().any(|m| m.eq_ignore_ascii_case(value) || m.eq_ignore_ascii_case(name));
+            let mut on = marked;
+            let desc = if name != value { value.clone() } else { String::new() };
+            setting_row(ui, p, name, &desc, |ui| {
+                toggle(ui, p, &mut on);
+            });
+            if on != marked {
+                toggles.push((value.clone(), name.clone(), on));
+            }
+        }
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let w = ui.available_width() - 90.0;
+            let r = ui.add(egui::TextEdit::singleline(&mut self.add_credit_model).hint_text(tr("Model id or name")).desired_width(w).margin(Margin::symmetric(8, 6)));
+            let add = ui.add_enabled(!self.add_credit_model.trim().is_empty(), egui::Button::new(tr("Add"))).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.add_credit_model.trim().is_empty());
+            if add {
+                let m = std::mem::take(&mut self.add_credit_model).trim().to_string();
+                toggles.push((m.clone(), m, true));
+            }
+        });
+        for (value, name, on) in toggles {
+            self.state.set_credit_model(&value, &name, on);
+            self.dirty = true;
+        }
+    }
+}
+
+struct SettingsPage {
+    title: &'static str,
+    hint: &'static str,
+    icon: Icon,
+    group: u8,
+}
+
+const SETTINGS_PAGES: [SettingsPage; 4] = [
+    SettingsPage { title: "Connections", hint: "", icon: Icon::Terminal, group: 1 },
+    SettingsPage { title: "Usage credits", hint: "Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu.", icon: Icon::Diff, group: 1 },
+    SettingsPage { title: "Appearance", hint: "", icon: Icon::Sidebar, group: 2 },
+    SettingsPage { title: "Language", hint: "", icon: Icon::Gear, group: 2 },
+];
+
+/// One setting: title and description on the left, its control on the right, a hairline below.
+fn setting_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
+    row_frame(ui, p, |ui| {
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() * 0.62).max(120.0);
+            ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new(title).size(15.0));
+                if !desc.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(desc).color(p.weak));
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+        });
+    });
+}
+
+/// Vertical padding and a hairline under a row.
+fn row_frame(ui: &mut egui::Ui, p: &theme::Palette, content: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(12.0);
+    content(ui);
+    ui.add_space(12.0);
+    let y = ui.cursor().top();
+    let r = ui.max_rect();
+    ui.painter().hline(r.x_range(), y, egui::Stroke::new(1.0, p.line));
+}
+
+/// A switch: accent when on.
+fn toggle(ui: &mut egui::Ui, p: &theme::Palette, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let off = if ui.visuals().dark_mode { Color32::from_gray(70) } else { Color32::from_gray(205) };
+    let fill = off.lerp_to_gamma(p.accent, t);
+    ui.painter().rect_filled(rect, 12, fill);
+    let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A row of exclusive choices in one rounded track; the chosen one is raised.
+fn segmented(ui: &mut egui::Ui, p: &theme::Palette, current: &mut String, options: &[(&str, &str)]) {
+    egui::Frame::new().fill(p.card).corner_radius(10).inner_margin(Margin::same(3)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        // right_to_left lays out backwards: add the last option first so the order reads left to right
+        for (value, label) in options.iter().rev() {
+            let selected = current.as_str() == *value;
+            let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), if selected { p.text } else { p.weak });
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 28.0, 28.0), egui::Sense::click());
+            if selected {
+                ui.painter().rect(r, 8, p.bg, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+            }
+            ui.painter().galley(r.center() - galley.size() / 2.0, galley, p.text);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *current = value.to_string();
+            }
+        }
+    });
 }
 
 fn palette_of(ctx: &egui::Context) -> theme::Palette {
@@ -1872,14 +2038,6 @@ fn elapsed(secs: u64) -> String {
         60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
         _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
     }
-}
-
-fn section(ui: &mut egui::Ui, p: &theme::Palette, title: &str, hint: &str) {
-    ui.label(RichText::new(title).size(17.0).strong());
-    if !hint.is_empty() {
-        ui.label(RichText::new(hint).small().color(p.weak));
-    }
-    ui.add_space(8.0);
 }
 
 /// A label above a full-width input.
