@@ -61,7 +61,10 @@ pub async fn repo_root(cwd: &Path) -> Result<String, String> {
 /// A tree object holding the working tree as it is now.
 async fn worktree_tree(root: &Path) -> Result<String, String> {
     let gitdir = git(root, None, &["rev-parse", "--absolute-git-dir"]).await?;
-    let index = Path::new(gitdir.trim()).join(format!("v9-index-{}", std::process::id()));
+    // one index file per call: checkpoints and diffs run at the same time in one process
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let index = Path::new(gitdir.trim()).join(format!("v9-index-{}-{n}", std::process::id()));
     let _ = std::fs::remove_file(&index);
     // start from HEAD's tree so unchanged files are not re-hashed
     let _ = git(root, Some(&index), &["read-tree", "HEAD"]).await;
@@ -250,6 +253,15 @@ mod tests {
     fn now_nanos() -> u64 {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn checkpoints_taken_at_the_same_time_do_not_collide() {
+        let d = repo().await;
+        let (a, b, c) = tokio::join!(create(&d, "s:1", "a"), create(&d, "s:1", "b"), diff(&d, "head", None));
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
     }
 
     #[tokio::test]

@@ -306,6 +306,8 @@ pub struct App {
     /// When each running thread started its turn, for the elapsed-time line.
     busy_since: HashMap<String, Instant>,
     /// Messages typed while a thread is busy; each is sent when the turn ends.
+    /// Threads whose agent the app has already tried to start by itself.
+    started: std::collections::HashSet<String>,
     queue: HashMap<String, Vec<String>>,
     demo: Option<Demo>,
     /// The right-hand pane is shown (its tabs keep their state while it is hidden).
@@ -348,6 +350,7 @@ impl App {
             scroll_down: false,
             jump_bottom: false,
             busy_since: HashMap::new(),
+            started: Default::default(),
             queue: HashMap::new(),
             demo: Demo::from_env(),
             pane_open: false,
@@ -655,6 +658,28 @@ impl App {
         self.queue.retain(|_, q| !q.is_empty());
     }
 
+    /// Starts the agent of the thread on screen as soon as it is shown, so its modes and models
+    /// are there before the first message. One try per thread: a failure is shown on the thread,
+    /// and the next message tries again.
+    fn autostart(&mut self) {
+        let Some(id) = self.state.selected.clone() else { return };
+        if self.started.contains(&id) {
+            return;
+        }
+        let Some(t) = self.state.thread(&id) else { return };
+        if t.live || t.connecting || t.busy {
+            return;
+        }
+        let (connection, project, resume) = (t.connection.clone(), t.project.clone(), t.session.clone());
+        let Some(link) = self.state.connection(&connection).map(Connection::link) else { return };
+        self.started.insert(id.clone());
+        let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| "/".into());
+        if let Some(t) = self.state.thread_mut(&id) {
+            t.connecting = true;
+        }
+        self.backend.send(Cmd::Open { thread: id, link, cwd, prompt: None, resume });
+    }
+
     fn send(&mut self, thread: &str) {
         let text = self.draft.text.trim().to_string();
         let Some(t) = self.state.thread(thread) else { return };
@@ -684,6 +709,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
         self.send_queued();
+        self.autostart();
         self.run_demo(ui.ctx());
         let mut actions = Vec::new();
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
@@ -1416,14 +1442,25 @@ impl App {
         // status on the left, the agent on the right, as a quiet line under the box
         let conn_id = if start { self.connection_for_new() } else { self.state.thread(id).map(|t| t.connection.clone()) };
         let agent = conn_id.as_deref().and_then(|c| self.state.connection(c)).map(|c| if c.agent.is_empty() { c.name.clone() } else { format!("{}, {}", c.name, c.agent) });
+        let agent = agent.unwrap_or_default();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(a) = agent {
-                    ui.label(RichText::new(a).small().color(p.weak));
+                // rightmost: the agent's mark, with a dot for the connection state in its corner
+                if let Some(t) = self.state.thread(id) {
+                    let status = if t.connecting { tr("connecting…") } else if t.busy { tr("working…") } else if t.live { tr("connected") } else if t.session.is_some() { tr("not connected. Resumes on your next message") } else { tr("not connected") };
+                    let names: Vec<&str> = conn_id.as_deref().and_then(|c| self.state.connection(c)).map(|c| vec![c.agent.as_str(), c.name.as_str()]).unwrap_or_default();
+                    let brand = icons::Brand::detect(&names);
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                    icons::paint_brand(ui.painter(), brand, r.center(), 16.0, p.text);
+                    let color = if t.live { p.ok } else if t.connecting { p.accent } else { p.weak };
+                    let dot = r.center() + egui::vec2(7.0, 7.0);
+                    ui.painter().circle_filled(dot, 4.5, p.bg);
+                    ui.painter().circle_filled(dot, 3.0, color);
+                    resp.on_hover_text(if agent.is_empty() { status.to_string() } else { format!("{agent}: {status}") });
                 }
                 if let Some(t) = self.state.thread(id) {
-                    // right to left: the mode sits next to the agent, the model left of it
+                    // right to left: the mode sits next to the agent mark, the model left of it
                     for (kind, label) in [(ChoiceKind::Mode, tr("Mode")), (ChoiceKind::Model, tr("Model"))] {
                         if let Some(c) = t.choices.get(kind) {
                             let effort = if kind == ChoiceKind::Model { t.choices.effort.as_ref() } else { None };
@@ -1433,17 +1470,6 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let Some(t) = self.state.thread(id) else { return };
-                    let status = if t.connecting { tr("connecting…") } else if t.busy { tr("working…") } else if t.live { tr("connected") } else if t.session.is_some() { tr("not connected. Resumes on your next message") } else { tr("not connected") };
-                    // the maker's mark, with a small dot for the connection state in its corner
-                    let names: Vec<&str> = conn_id.as_deref().and_then(|c| self.state.connection(c)).map(|c| vec![c.agent.as_str(), c.name.as_str()]).unwrap_or_default();
-                    let brand = icons::Brand::detect(&names);
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                    icons::paint_brand(ui.painter(), brand, r.center(), 16.0, p.text);
-                    let color = if t.live { p.ok } else { p.weak };
-                    let dot = r.center() + egui::vec2(7.0, 7.0);
-                    ui.painter().circle_filled(dot, 4.5, p.bg);
-                    ui.painter().circle_filled(dot, 3.0, color);
-                    resp.on_hover_text(status);
                     let project = t.project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.path.clone()).unwrap_or_default();
                     if !project.is_empty() {
                         ui.add(egui::Label::new(RichText::new(project).small().color(p.weak)).truncate());
@@ -1623,30 +1649,27 @@ impl App {
             let agent = if c.agent.is_empty() { String::new() } else { trf(", agent {}", &[&c.agent]) };
             let desc = format!("{}{agent}", c.address);
             row_frame(ui, p, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.add_space(6.0);
+                split_row(ui, 0.6, |ui| {
+                    ui.horizontal(|ui| {
                         dot(ui, color, result.is_some());
-                    });
-                    ui.add_space(6.0);
-                    let w = ui.available_width() - 150.0;
-                    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.label(RichText::new(&c.name).size(15.0));
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(desc).small().color(p.weak));
-                        if let Some(r) = result {
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&c.name).size(15.0));
                             ui.add_space(2.0);
-                            ui.label(RichText::new(probe_text(r)).small().color(color));
-                        }
+                            ui.label(RichText::new(&desc).small().color(p.weak));
+                            if let Some(r) = result {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(probe_text(r)).small().color(color));
+                            }
+                        });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(RichText::new(tr("Remove")).color(p.bad)).clicked() {
-                            remove = Some(c.id.clone());
-                        }
-                        if ui.button(tr("Test")).clicked() {
-                            *probe = Some(c.id.clone());
-                        }
-                    });
+                }, |ui| {
+                    if ui.button(RichText::new(tr("Remove")).color(p.bad)).clicked() {
+                        remove = Some(c.id.clone());
+                    }
+                    if ui.button(tr("Test")).clicked() {
+                        *probe = Some(c.id.clone());
+                    }
                 });
             });
         }
@@ -1670,16 +1693,16 @@ impl App {
             // one id for reading and writing: a child `ui` would hand out a different one each side
             let key = egui::Id::NULL.with("show_token");
             let shown = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
-            ui.horizontal(|ui| {
-                let w = ui.available_width() - 40.0;
-                let r = ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6)));
+            let mut input = None;
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tip = if shown { tr("Hide token") } else { tr("Show token") };
                 if icons::button(ui, if shown { Icon::EyeOff } else { Icon::Eye }, tip, false, p).clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(key, !shown));
                 }
-                r
-            })
-            .inner
+                let w = ui.available_width();
+                input = Some(ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6))));
+            });
+            input.unwrap()
         });
         field(ui, p, tr("Agent name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
         let c = &self.add_connection;
@@ -1755,17 +1778,27 @@ const SETTINGS_PAGES: [SettingsPage; 4] = [
 /// One setting: title and description on the left, its control on the right, a hairline below.
 fn setting_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
     row_frame(ui, p, |ui| {
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() * 0.62).max(120.0);
-            ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.label(RichText::new(title).size(15.0));
-                if !desc.is_empty() {
-                    ui.add_space(3.0);
-                    ui.label(RichText::new(desc).color(p.weak));
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-        });
+        split_row(ui, 0.55, |ui| {
+            ui.label(RichText::new(title).size(15.0));
+            if !desc.is_empty() {
+                ui.add_space(3.0);
+                ui.label(RichText::new(desc).color(p.weak));
+            }
+        }, control);
+    });
+}
+
+/// Text on the left (`frac` of the width), a control on the right, both centred on the row's height.
+fn split_row(ui: &mut egui::Ui, frac: f32, left: impl FnOnce(&mut egui::Ui), right: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let total = ui.available_width();
+        let left_w = (total * frac).max(120.0);
+        let h = ui.allocate_ui_with_layout(egui::vec2(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(left_w);
+            left(ui)
+        }).response.rect.height();
+        ui.allocate_ui_with_layout(egui::vec2((total - left_w - 8.0).max(0.0), h), egui::Layout::right_to_left(egui::Align::Center), right);
     });
 }
 
@@ -2043,8 +2076,9 @@ fn elapsed(secs: u64) -> String {
 /// A label above a full-width input.
 fn field(ui: &mut egui::Ui, p: &theme::Palette, label: &str, input: impl FnOnce(&mut egui::Ui) -> egui::Response) {
     ui.label(RichText::new(label).small().color(p.weak));
+    ui.add_space(4.0);
     input(ui);
-    ui.add_space(6.0);
+    ui.add_space(12.0);
 }
 
 /// A file's patch, one full-width tinted row per line, scrolling sideways for long lines.
