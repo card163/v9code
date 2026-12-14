@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Margin, Modifiers, RichText};
 
+use crate::icons::{self, Icon};
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
@@ -195,8 +196,7 @@ fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
         let recent = copied_at.is_some_and(|t| now - t < 1.5);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if recent { "Copied" } else { "Copy" };
-                let r = ui.add(egui::Button::new(RichText::new(label).small().color(p.weak)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let r = icons::button(ui, if recent { Icon::Check } else { Icon::Copy }, if recent { "Copied" } else { "Copy code" }, false, p);
                 if r.clicked() {
                     ui.ctx().copy_text(code.to_string());
                     ui.ctx().data_mut(|d| d.insert_temp(key, now));
@@ -281,6 +281,8 @@ pub struct App {
     dirty: bool,
     last_save: Instant,
     scroll_down: bool,
+    /// Set by the jump-to-latest button: scroll to the end on the next frame.
+    jump_bottom: bool,
     demo: Option<Demo>,
     changes_open: bool,
     terminal_open: bool,
@@ -311,6 +313,7 @@ impl App {
             dirty: false,
             last_save: Instant::now(),
             scroll_down: false,
+            jump_bottom: false,
             demo: Demo::from_env(),
             changes_open: false,
             terminal_open: false,
@@ -594,12 +597,21 @@ impl App {
         egui::Panel::left("sidebar").exact_size(268.0).frame(frame).show(ui, |ui| {
             let conn = self.connection_for_new();
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 34.0;
-                if ui.add_enabled(conn.is_some(), egui::Button::new(RichText::new("+  New thread").strong()).min_size(egui::vec2(w, 32.0)).fill(p.card).stroke(egui::Stroke::new(1.0, p.line))).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("New thread (Cmd+N)").clicked() {
+                let w = ui.available_width() - 38.0;
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
+                let enabled = conn.is_some();
+                let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("New thread (Cmd+N)") } else { resp };
+                let fill = if enabled && resp.hovered() { p.bubble } else { p.card };
+                ui.painter().rect(rect, 9.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+                let color = if enabled { p.text } else { p.weak };
+                icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(16.0, 16.0)), color);
+                ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, "New thread", egui::FontId::proportional(14.5), color);
+                if enabled && resp.clicked() {
                     actions.push(Action::NewThread);
                 }
                 // where the next thread goes
-                ui.menu_button("▾", |ui| {
+                let more = icons::button(ui, Icon::ChevronDown, "Connection and project for new threads", false, &p);
+                egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(220.0);
                     ui.label(RichText::new("Connection").small().color(p.weak));
                     for c in &self.state.connections {
@@ -623,7 +635,16 @@ impl App {
                 ui.label(RichText::new(format!("{name} · {project}")).small().color(p.weak));
             }
             ui.add_space(6.0);
-            ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text("Search threads").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 6)));
+            let search = ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text("Search threads").desired_width(f32::INFINITY).margin(Margin { left: 32, right: 28, top: 7, bottom: 7 }));
+            icons::paint(ui.painter(), Icon::Search, egui::Rect::from_center_size(egui::pos2(search.rect.left() + 17.0, search.rect.center().y), egui::vec2(16.0, 16.0)), p.weak);
+            if !self.draft.search.is_empty() {
+                let x = egui::Rect::from_center_size(egui::pos2(search.rect.right() - 16.0, search.rect.center().y), egui::vec2(20.0, 20.0));
+                let r = ui.interact(x, ui.make_persistent_id("search_clear"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                icons::paint(ui.painter(), Icon::Close, x, if r.hovered() { p.text } else { p.weak });
+                if r.clicked() {
+                    self.draft.search.clear();
+                }
+            }
             ui.add_space(8.0);
 
             let needle = self.draft.search.trim().to_lowercase();
@@ -635,11 +656,13 @@ impl App {
                     if threads.is_empty() {
                         continue;
                     }
-                    egui::CollapsingHeader::new(RichText::new(pname).small().color(p.weak)).id_salt(("group", &pid)).default_open(true).show(ui, |ui| {
+                    icons::header(RichText::new(pname).small().color(p.weak)).id_salt(("group", &pid)).default_open(true).show(ui, |ui| {
                         for t in threads {
                             let selected = self.state.selected.as_deref() == Some(t.id.as_str());
-                            let resp = list_row(ui, selected, &t.title, t.busy || t.connecting, &p);
-                            if resp.clicked() {
+                            let (resp, delete) = list_row(ui, selected, &t.title, t.busy || t.connecting, true, &p);
+                            if delete {
+                                actions.push(Action::DeleteThread(t.id.clone()));
+                            } else if resp.clicked() {
                                 actions.push(Action::Select(t.id.clone()));
                             }
                             resp.context_menu(|ui| {
@@ -653,7 +676,7 @@ impl App {
                 }
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                if list_row(ui, false, "Settings", false, &p).clicked() {
+                if icons::labelled_row(ui, Icon::Gear, "Settings", &p).on_hover_text("Settings (Cmd+,)").clicked() {
                     self.settings_open = true;
                 }
             });
@@ -674,7 +697,7 @@ impl App {
         egui::Panel::bottom("terminal").frame(frame).resizable(true).default_size(260.0).size_range(120.0..=700.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Hide").small()).frame(false)).clicked() {
+                    if icons::button(ui, Icon::Close, "Hide terminal", false, &pal).clicked() {
                         actions.push(Action::ToggleTerminal);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -799,7 +822,7 @@ impl App {
                     if ui.add_enabled(t.live, egui::Button::new(RichText::new("Checkpoint").small())).clicked() {
                         actions.push(Action::Checkpoint(id.clone()));
                     }
-                    if ui.add(egui::Button::new(RichText::new("Refresh").small())).clicked() {
+                    if icons::button(ui, Icon::Refresh, "Refresh changes", false, &p).clicked() {
                         actions.push(Action::RefreshDiff);
                     }
                 });
@@ -871,8 +894,10 @@ impl App {
                             let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, open);
                             egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                state
-                                    .show_header(ui, |ui| {
+                                let mut state = state;
+                                let header = ui.horizontal(|ui| {
+                                    state.show_toggle_button(ui, icons::chevron_icon);
+                                    {
                                         let (badge, color) = match f.status.as_str() {
                                             "A" => ("A", p.ok),
                                             "D" => ("D", p.bad),
@@ -890,11 +915,12 @@ impl App {
                                                 ui.add(egui::Label::new(RichText::new(format!("{dir}{name}"))).truncate());
                                             });
                                         });
-                                    })
-                                    .body(|ui| {
-                                        let Some(patch) = d.patch.iter().find(|p| p.path == f.path) else { return };
-                                        diff_lines(ui, patch, &p);
-                                    });
+                                    }
+                                });
+                                state.show_body_indented(&header.response, ui, |ui| {
+                                    let Some(patch) = d.patch.iter().find(|p| p.path == f.path) else { return };
+                                    diff_lines(ui, patch, &p);
+                                });
                             });
                             ui.add_space(6.0);
                         }
@@ -962,10 +988,10 @@ impl App {
             ui.horizontal(|ui| {
                 // buttons keep their place; the title gives way when space is short
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(self.terminal_open, "Terminal").on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("A shell on the agent's machine").clicked() {
+                    if icons::button(ui, Icon::Terminal, "Terminal: a shell on the agent's machine", self.terminal_open, &p).clicked() {
                         actions.push(Action::ToggleTerminal);
                     }
-                    if ui.selectable_label(self.changes_open, "Changes").on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("What the agent changed in the project").clicked() {
+                    if icons::button(ui, Icon::Diff, "Changes: what the agent changed in the project", self.changes_open, &p).clicked() {
                         actions.push(Action::ToggleChanges);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -975,7 +1001,11 @@ impl App {
             });
             ui.separator();
             let width = ui.available_width();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
+            if std::mem::take(&mut self.jump_bottom) {
+                area = area.vertical_scroll_offset(f32::MAX);
+            }
+            let out = area.show(ui, |ui| {
                 ui.set_width(width);
                 if stick {
                     ui.ctx().request_repaint();
@@ -1004,6 +1034,21 @@ impl App {
                     });
                 });
             });
+            // away from the end of a long conversation: a way back
+            let away = out.content_size.y - (out.state.unclamped_offset().y + out.inner_rect.height()) > 80.0;
+            if away {
+                let c = egui::pos2(out.inner_rect.center().x, out.inner_rect.bottom() - 22.0);
+                egui::Area::new(ui.make_persistent_id("jump_bottom")).fixed_pos(c - egui::vec2(16.0, 16.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Jump to latest");
+                    ui.painter().circle(rect.center(), 16.0, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
+                    icons::paint(ui.painter(), Icon::ArrowDown, rect, p.text);
+                    if resp.clicked() {
+                        self.jump_bottom = true;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
         });
     }
 
@@ -1136,7 +1181,7 @@ impl App {
                     self.dirty = true;
                 }
                 ui.add_space(4.0);
-                egui::CollapsingHeader::new(RichText::new("Add a connection").strong()).default_open(self.state.connections.is_empty()).show(ui, |ui| {
+                icons::header(RichText::new("Add a connection").strong()).default_open(self.state.connections.is_empty()).show(ui, |ui| {
                     field(ui, &p, "Name", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text("Home server").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     field(ui, &p, "Address", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     field(ui, &p, "Access token", |ui| {
@@ -1188,7 +1233,7 @@ impl App {
                     self.state.delete_project(&id);
                     self.dirty = true;
                 }
-                egui::CollapsingHeader::new(RichText::new("Add a project").strong()).default_open(self.state.projects.is_empty()).show(ui, |ui| {
+                icons::header(RichText::new("Add a project").strong()).default_open(self.state.projects.is_empty()).show(ui, |ui| {
                     field(ui, &p, "Name (optional)", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text("v9code").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     field(ui, &p, "Directory", |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/path/on/the/agent/machine").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
                     let ok = !self.add_project.path.trim().is_empty();
@@ -1308,43 +1353,58 @@ fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
 }
 
 /// One clickable list row: highlight on hover/selection, text cut with "…", optional busy dot.
-fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, busy: bool, p: &theme::Palette) -> egui::Response {
+/// A sidebar thread row. The bool is true when its hover trash icon was clicked.
+fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, busy: bool, deletable: bool, p: &theme::Palette) -> (egui::Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
     if selected || resp.hovered() {
         let fill = if selected { p.bubble } else { p.bubble.gamma_multiply(0.55) };
         ui.painter().rect_filled(rect, 8.0, fill);
     }
+    let trash = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(22.0, 22.0));
+    let show_trash = deletable && resp.hovered();
+    let over_trash = show_trash && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| trash.contains(pos));
+    let reserve = if show_trash || busy { 36.0 } else { 20.0 };
     let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(egui::FontId::proportional(14.0), p.text));
-    job.wrap = egui::text::TextWrapping { max_width: rect.width() - if busy { 38.0 } else { 20.0 }, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    job.wrap = egui::text::TextWrapping { max_width: rect.width() - reserve, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
-    if busy {
+    if show_trash {
+        if over_trash {
+            ui.painter().rect_filled(trash, 6.0, p.line);
+        }
+        icons::paint(ui.painter(), Icon::Trash, trash, if over_trash { p.bad } else { p.weak });
+    } else if busy {
         ui.painter().circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 3.5, p.accent);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let delete = resp.clicked() && over_trash;
+    (resp, delete)
 }
 
-fn tool_color(status: &str, p: &theme::Palette) -> Color32 {
+/// Success, failure or progress for a tool call.
+fn status_icon(ui: &mut egui::Ui, status: &str, p: &theme::Palette) {
+    if status == "in_progress" {
+        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+        return;
+    }
+    let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
     match status {
-        "completed" => p.ok,
-        "failed" => p.bad,
-        "in_progress" => p.accent,
-        _ => p.weak,
+        "completed" => icons::paint(ui.painter(), Icon::Check, r, p.ok),
+        "failed" => icons::paint(ui.painter(), Icon::Close, r, p.bad),
+        _ => {
+            ui.painter().circle_stroke(r.center(), 3.5, egui::Stroke::new(1.5, p.weak));
+        }
     }
 }
 
 fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
     ui.horizontal(|ui| {
-        if t.status == "in_progress" {
-            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-        } else {
-            dot(ui, tool_color(&t.status, p), t.status != "pending");
-        }
+        status_icon(ui, &t.status, p);
         let label = if t.kind.is_empty() { t.title.clone() } else { format!("{}  ·  {}", t.title, t.kind) };
         if t.text.is_empty() {
             ui.add(egui::Label::new(RichText::new(label).color(p.weak)).truncate());
         } else {
-            egui::CollapsingHeader::new(RichText::new(label).color(p.weak)).id_salt(&t.id).show(ui, |ui| {
+            icons::header(RichText::new(label).color(p.weak)).id_salt(&t.id).show(ui, |ui| {
                 egui::Frame::new().fill(p.code).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(&t.text).monospace());
@@ -1366,12 +1426,8 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], p: &theme::P
         title.push_str(&format!("  ·  {failed} failed"));
     }
     ui.horizontal(|ui| {
-        if running {
-            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-        } else {
-            dot(ui, if failed > 0 { p.bad } else { p.ok }, true);
-        }
-        egui::CollapsingHeader::new(RichText::new(title).color(p.weak)).id_salt(("group", &tools[0].id)).default_open(false).show(ui, |ui| {
+        status_icon(ui, if running { "in_progress" } else if failed > 0 { "failed" } else { "completed" }, p);
+        icons::header(RichText::new(title).color(p.weak)).id_salt(("group", &tools[0].id)).default_open(false).show(ui, |ui| {
             for t in tools {
                 tool_row(ui, t, p);
             }
@@ -1393,7 +1449,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
         }
         Item::Agent(t) => markdown(ui, t),
         Item::Thought(t) => {
-            egui::CollapsingHeader::new(RichText::new("Thinking").italics().color(p.weak)).show(ui, |ui| {
+            icons::header(RichText::new("Thinking").italics().color(p.weak)).show(ui, |ui| {
                 ui.label(RichText::new(t).color(p.weak));
             });
         }

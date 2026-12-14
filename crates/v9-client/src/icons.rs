@@ -1,0 +1,158 @@
+//! Small vector icons, drawn with the painter so they look the same on every machine and
+//! never depend on a font having the glyph.
+
+use eframe::egui::{self, pos2, vec2, Color32, CursorIcon, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui};
+
+use crate::theme::Palette;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Icon {
+    ChevronRight,
+    ChevronDown,
+    Plus,
+    Search,
+    Gear,
+    Copy,
+    Check,
+    Close,
+    Terminal,
+    Diff,
+    Sidebar,
+    More,
+    Folder,
+    ArrowDown,
+    Trash,
+    Refresh,
+}
+
+fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
+    p.add(Shape::line(pts.to_vec(), s));
+}
+
+/// Draws `icon` centred in `r`, about 16 units across.
+pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
+    let c = r.center();
+    let s = Stroke::new(1.6, color);
+    let at = |x: f32, y: f32| pos2(c.x + x, c.y + y);
+    match icon {
+        Icon::ChevronRight => line(p, &[at(-2.5, -5.0), at(2.5, 0.0), at(-2.5, 5.0)], s),
+        Icon::ChevronDown => line(p, &[at(-5.0, -2.5), at(0.0, 2.5), at(5.0, -2.5)], s),
+        Icon::Plus => {
+            line(p, &[at(-6.0, 0.0), at(6.0, 0.0)], s);
+            line(p, &[at(0.0, -6.0), at(0.0, 6.0)], s);
+        }
+        Icon::Search => {
+            p.circle_stroke(at(-1.5, -1.5), 5.0, s);
+            line(p, &[at(2.2, 2.2), at(6.5, 6.5)], s);
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 3.0, s);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let d = vec2(a.cos(), a.sin());
+                line(p, &[c + d * 5.2, c + d * 7.4], Stroke::new(2.0, color));
+            }
+            p.circle_stroke(c, 5.4, Stroke::new(1.2, color));
+        }
+        Icon::Copy => {
+            p.rect_stroke(Rect::from_min_size(at(-6.0, -3.0), vec2(8.5, 9.0)), 2.0, s, StrokeKind::Inside);
+            line(p, &[at(-3.0, -6.0), at(5.0, -6.0), at(5.0, 3.0)], s);
+        }
+        Icon::Check => line(p, &[at(-6.0, 0.5), at(-2.0, 4.5), at(6.0, -4.5)], Stroke::new(1.9, color)),
+        Icon::Close => {
+            line(p, &[at(-4.5, -4.5), at(4.5, 4.5)], s);
+            line(p, &[at(4.5, -4.5), at(-4.5, 4.5)], s);
+        }
+        Icon::Terminal => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
+            line(p, &[at(-4.0, -2.5), at(-1.0, 0.0), at(-4.0, 2.5)], s);
+            line(p, &[at(1.0, 3.0), at(4.5, 3.0)], s);
+        }
+        Icon::Diff => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 14.0)), 3.0, s, StrokeKind::Inside);
+            line(p, &[at(-4.0, -2.5), at(0.0, -2.5)], s);
+            line(p, &[at(-2.0, -4.5), at(-2.0, -0.5)], s);
+            line(p, &[at(0.5, 3.5), at(4.5, 3.5)], s);
+        }
+        Icon::Sidebar => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
+            line(p, &[at(-3.0, -6.0), at(-3.0, 6.0)], s);
+        }
+        Icon::More => {
+            for dx in [-5.0, 0.0, 5.0] {
+                p.circle_filled(at(dx, 0.0), 1.5, color);
+            }
+        }
+        Icon::Folder => {
+            line(p, &[at(-7.0, -4.0), at(-7.0, 5.0), at(7.0, 5.0), at(7.0, -2.0), at(0.5, -2.0), at(-1.0, -4.0), at(-7.0, -4.0)], s);
+        }
+        Icon::ArrowDown => {
+            line(p, &[at(0.0, -6.0), at(0.0, 6.0)], s);
+            line(p, &[at(-5.0, 1.0), at(0.0, 6.0), at(5.0, 1.0)], s);
+        }
+        Icon::Trash => {
+            line(p, &[at(-6.0, -4.0), at(6.0, -4.0)], s);
+            line(p, &[at(-2.0, -4.0), at(-2.0, -6.0), at(2.0, -6.0), at(2.0, -4.0)], s);
+            line(p, &[at(-4.5, -4.0), at(-3.8, 6.0), at(3.8, 6.0), at(4.5, -4.0)], s);
+        }
+        Icon::Refresh => {
+            let mut pts = Vec::new();
+            for k in 0..=20 {
+                let a = -0.6 + k as f32 * (std::f32::consts::TAU * 0.8 / 20.0);
+                pts.push(at(a.cos() * 5.5, a.sin() * 5.5));
+            }
+            line(p, &pts, s);
+            let end = *pts.last().unwrap();
+            line(p, &[end + vec2(-3.5, -0.5), end, end + vec2(0.5, -3.8)], s);
+        }
+    }
+}
+
+/// A square, icon-only button with a hover background, tooltip and pointer cursor.
+pub fn button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+    let fill = if selected {
+        Some(p.accent.gamma_multiply(0.2))
+    } else if resp.is_pointer_button_down_on() {
+        Some(p.line)
+    } else if resp.hovered() {
+        Some(p.bubble)
+    } else {
+        None
+    };
+    if let Some(f) = fill {
+        ui.painter().rect_filled(rect, 8.0, f);
+    }
+    let color = if selected { p.accent } else if resp.hovered() { p.text } else { p.weak };
+    paint(ui.painter(), icon, rect, color);
+    resp
+}
+
+/// The folding arrow for `CollapsingHeader::icon` and `CollapsingState::show_toggle_button`:
+/// a chevron that turns from right to down as the section opens.
+pub fn chevron_icon(ui: &mut Ui, openness: f32, resp: &Response) {
+    let c = resp.rect.center();
+    let a = openness * std::f32::consts::FRAC_PI_2;
+    let (sin, cos) = a.sin_cos();
+    let rot = |x: f32, y: f32| pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos);
+    let color = if resp.hovered() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+    ui.painter().add(Shape::line(vec![rot(-2.0, -3.5), rot(2.0, 0.0), rot(-2.0, 3.5)], Stroke::new(1.5, color)));
+}
+
+/// An icon followed by a label, as one clickable row (sidebar entries and the like).
+pub fn labelled_row(ui: &mut Ui, icon: Icon, label: &str, p: &Palette) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, p.bubble.gamma_multiply(0.55));
+    }
+    paint(ui.painter(), icon, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0)), p.weak);
+    ui.painter().text(pos2(rect.left() + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), p.text);
+    resp
+}
+
+/// A collapsing header with the turning chevron.
+pub fn header(text: impl Into<egui::WidgetText>) -> egui::CollapsingHeader {
+    egui::CollapsingHeader::new(text).icon(chevron_icon)
+}
