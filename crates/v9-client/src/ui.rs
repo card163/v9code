@@ -755,7 +755,7 @@ impl App {
         egui::Panel::left("sidebar").exact_size(268.0).frame(frame).show(ui, |ui| {
             let conn = self.connection_for_new();
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 38.0;
+                let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
                 let enabled = conn.is_some();
                 let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("New thread (Cmd+N)")) } else { resp };
@@ -767,22 +767,11 @@ impl App {
                 if enabled && resp.clicked() {
                     actions.push(Action::NewThread);
                 }
-                // where the next thread goes: the project, and which connection runs it
-                let more = icons::button(ui, Icon::ChevronDown, tr("Project and connection for new threads"), false, &p);
-                egui::Popup::menu(&more).show(|ui| self.project_menu(ui, &p));
             });
             if conn.is_none() {
                 if ui.link(tr("Add a connection to begin")).clicked() {
                     self.settings_open = true;
                 }
-            } else {
-                let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone()).unwrap_or_else(|| tr("no project").to_string());
-                // the line under the button is itself the project picker
-                let line = ui.add(egui::Button::new(RichText::new(format!("{project}  ⌄")).small().color(p.weak)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Project for new threads"));
-                if std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("menu") && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    egui::Popup::open_id(ui.ctx(), line.id.with("popup"));
-                }
-                egui::Popup::menu(&line).show(|ui| self.project_menu(ui, &p));
             }
             ui.add_space(6.0);
             let search = ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text(tr("Search threads")).desired_width(f32::INFINITY).margin(Margin { left: 32, right: 28, top: 7, bottom: 7 }));
@@ -1104,13 +1093,61 @@ impl App {
     }
 
     /// Projects (pick one for new threads, add, remove) and the connection, as one menu.
-    fn project_menu(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+    /// The project a thread (or, for an empty id, the next new thread) works in.
+    fn target_project(&self, id: &str) -> Option<String> {
+        let own = if id.is_empty() { self.draft.new_project.clone() } else { self.state.thread(id).and_then(|t| t.project.clone()) };
+        own.filter(|p| self.state.project(p).is_some())
+    }
+
+    fn target_connection(&self, id: &str) -> Option<String> {
+        if id.is_empty() {
+            return self.connection_for_new();
+        }
+        self.state.thread(id).map(|t| t.connection.clone()).filter(|c| self.state.connection(c).is_some())
+    }
+
+    /// Chooses the project and/or connection of a thread that has not started yet, and always of
+    /// the next new thread. The agent of an empty thread is restarted so it works in the new place.
+    fn set_target(&mut self, id: &str, project: Option<Option<String>>, connection: Option<String>) {
+        if let Some(p) = &project {
+            self.draft.new_project = p.clone();
+        }
+        if let Some(c) = &connection {
+            self.draft.new_connection = Some(c.clone());
+        }
+        self.dirty = true;
+        if id.is_empty() {
+            return;
+        }
+        let Some(t) = self.state.thread_mut(id) else { return };
+        if !t.items.is_empty() || t.busy {
+            return;
+        }
+        if let Some(p) = project {
+            t.project = p;
+        }
+        if let Some(c) = connection {
+            t.connection = c;
+        }
+        let was_open = t.live || t.connecting;
+        t.live = false;
+        t.connecting = false;
+        t.session = None;
+        t.choices = Default::default();
+        if was_open {
+            self.backend.send(Cmd::Close { thread: id.to_string() });
+        }
+        self.started.remove(id);
+    }
+
+    fn project_menu(&mut self, ui: &mut egui::Ui, p: &theme::Palette, target: &str) {
         ui.set_width(250.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         let mut remove = None;
         let mut pick: Option<Option<String>> = None;
+        let current = self.target_project(target);
         for pr in self.state.projects.clone() {
-            let selected = self.draft.new_project.as_deref() == Some(pr.id.as_str());
+            let selected = current.as_deref() == Some(pr.id.as_str());
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&pr.path);
             if resp.hovered() {
@@ -1134,7 +1171,7 @@ impl App {
                 }
             }
         }
-        if self.draft.new_project.is_some() && self.state.projects.iter().any(|pr| Some(&pr.id) == self.draft.new_project.as_ref()) && menu_row(ui, Icon::Close, tr("No project"), p) {
+        if current.is_some() && menu_row(ui, Icon::Close, tr("No project"), p) {
             pick = Some(None);
             ui.close();
         }
@@ -1142,17 +1179,13 @@ impl App {
             self.adding_project = true;
             ui.close();
         }
-        if self.state.connections.len() > 1 {
-            ui.separator();
-            ui.label(RichText::new(tr("Connection")).small().color(p.weak));
-            for c in &self.state.connections {
-                ui.selectable_value(&mut self.draft.new_connection, Some(c.id.clone()), &c.name);
-            }
-        }
         if let Some(pick) = pick {
-            self.draft.new_project = pick;
+            self.set_target(target, Some(pick), None);
         }
         if let Some(id) = remove {
+            if current.as_deref() == Some(id.as_str()) {
+                self.set_target(target, Some(None), None);
+            }
             if self.draft.new_project.as_deref() == Some(id.as_str()) {
                 self.draft.new_project = None;
             }
@@ -1244,22 +1277,26 @@ impl App {
         let p = theme::pal(ui);
         let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
         let Some(id) = selected else {
+            if !self.state.connections.is_empty() {
+                let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 10));
+                egui::Panel::bottom("composer").frame(frame).show_separator_line(false).show(ui, |ui| {
+                    let col = ui.available_width().min(760.0);
+                    ui.vertical_centered(|ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, "", actions, &p));
+                    });
+                });
+            }
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() / 3.0 - 40.0).max(20.0));
                     ui.label(RichText::new(tr("What should we build?")).size(30.0));
-                    ui.add_space(14.0);
                     if self.state.connections.is_empty() {
+                        ui.add_space(14.0);
                         ui.label(RichText::new(tr("Add a connection first: the proxy address and its access token.")).color(p.weak));
                         ui.add_space(8.0);
                         if primary_button(ui, tr("Add a connection"), true, &p) {
                             self.settings_open = true;
                         }
-                    } else {
-                        let col = ui.available_width().min(680.0);
-                        ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, "", actions, &p));
-                        let project = self.draft.new_project.as_deref().and_then(|p| self.state.project(p)).map(|p| p.name.clone());
-                        ui.label(RichText::new(match project { Some(n) => trf("in {}", &[&n]), None => tr("no project selected (the line under New thread picks one)").to_string() }).small().color(p.weak));
                     }
                 });
             });
@@ -1268,7 +1305,7 @@ impl App {
         const COLUMN: f32 = 760.0;
 
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 10));
-        egui::Panel::bottom("composer").frame(frame).show(ui, |ui| {
+        egui::Panel::bottom("composer").frame(frame).show_separator_line(false).show(ui, |ui| {
             let col = ui.available_width().min(COLUMN);
             ui.vertical_centered(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, &id, actions, &p));
@@ -1290,7 +1327,9 @@ impl App {
                     });
                 });
             });
-            ui.separator();
+            if !t.items.is_empty() {
+                ui.separator();
+            }
             let width = ui.available_width();
             let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
             if std::mem::take(&mut self.jump_bottom) {
@@ -1439,7 +1478,11 @@ impl App {
         let agent = conn_id.as_deref().and_then(|c| self.state.connection(c)).map(|c| if c.agent.is_empty() { c.name.clone() } else { format!("{}, {}", c.name, c.agent) });
         let agent = agent.unwrap_or_default();
         ui.add_space(4.0);
+        let picking = start || self.state.thread(id).is_some_and(|t| t.items.is_empty() && !t.busy);
         ui.horizontal(|ui| {
+            if picking {
+                self.workspace_picker(ui, id, p);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // rightmost: the agent's mark, with a dot for the connection state in its corner
                 if let Some(t) = self.state.thread(id) {
@@ -1465,6 +1508,48 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Under the box of a thread that has not started: where it runs (connection) and which
+    /// project folder it works in.
+    fn workspace_picker(&mut self, ui: &mut egui::Ui, id: &str, p: &theme::Palette) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
+        let chip = |ui: &mut egui::Ui, icon: Icon, label: &str, tip: &str| {
+            let galley = ui.painter().layout_no_wrap(format!("{label}  \u{2304}"), egui::FontId::proportional(13.0), p.weak);
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34.0, 28.0), egui::Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 8, p.card);
+            }
+            icons::paint(ui.painter(), icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(16.0, 0.0), egui::vec2(15.0, 15.0)), p.weak);
+            ui.painter().galley(r.left_center() + egui::vec2(30.0, -galley.size().y / 2.0), galley, p.weak);
+            resp
+        };
+        // which connection runs the thread
+        let conn = self.target_connection(id).and_then(|c| self.state.connection(&c).map(|c| c.name.clone())).unwrap_or_default();
+        let resp = chip(ui, Icon::Terminal, &conn, tr("Connection for this thread"));
+        let mut pick_conn = None;
+        egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame.clone()).show(|ui| {
+            ui.set_width(220.0);
+            let current = self.target_connection(id);
+            for c in &self.state.connections {
+                if ui.selectable_label(current.as_deref() == Some(c.id.as_str()), &c.name).clicked() {
+                    pick_conn = Some(c.id.clone());
+                    ui.close();
+                }
+            }
+        });
+        if let Some(c) = pick_conn {
+            self.set_target(id, None, Some(c));
+        }
+        // which project folder it works in
+        let name = self.target_project(id).and_then(|pid| self.state.project(&pid).map(|p| p.name.clone())).unwrap_or_else(|| tr("No project").to_string());
+        let resp = chip(ui, Icon::Folder, &name, tr("Project for this thread"));
+        if std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("menu") && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
+        }
+        egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| self.project_menu(ui, p, id));
     }
 
     /// "Working… 2m 47s" with what is running and how many messages wait, above the box.
