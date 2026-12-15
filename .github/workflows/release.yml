@@ -100,7 +100,9 @@ jobs:
               # the installer (Inno Setup is preinstalled on the runner; install it if not)
               command -v iscc >/dev/null || choco install innosetup -y --no-progress
               ISCC="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
-              "$ISCC" "/DAppVersion=${VERSION#v}" "/DExePath=$(cygpath -w "$PWD/$T/v9-client.exe")" "/DOutDir=$(cygpath -w "$PWD/dist")" "/DOutName=V9-Code-$VERSION-$NAME-setup" "$(cygpath -w "$PWD/assets/installer.iss")"
+              # Git Bash rewrites arguments that start with "/" as if they were paths, which breaks
+              # iscc's /D switches ("more than one script filename"); switch that off for this call
+              MSYS2_ARG_CONV_EXCL='*' "$ISCC" "/DAppVersion=${VERSION#v}" "/DExePath=$(cygpath -w "$PWD/$T/v9-client.exe")" "/DOutDir=$(cygpath -w "$PWD/dist")" "/DOutName=V9-Code-$VERSION-$NAME-setup" "$(cygpath -w "$PWD/assets/installer.iss")"
               7z a "dist/v9-proxy-$VERSION-$NAME.zip" "./$T/v9-proxy.exe"
               ;;
           esac
