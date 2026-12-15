@@ -15,7 +15,7 @@ use crate::icons::{self, Icon};
 use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
-use crate::termview;
+use crate::terminal;
 use crate::theme;
 
 // ---------------------------------------------------------------- markdown-lite
@@ -362,6 +362,10 @@ fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
 enum Action {
     NewThread,
     NewThreadIn(Option<String>),
+    PinProject(String),
+    EditProject(String),
+    RevealProject(String),
+    RemoveProject(String),
     Select(String),
     Send(String),
     Stop(String),
@@ -376,6 +380,7 @@ enum Action {
     /// Send from the start page: a new thread, then its first message.
     StartThread,
     ToggleTerminal,
+    TogglePaneMax,
     TermInput { thread: String, id: String, data: Vec<u8> },
     TermResize { thread: String, id: String, cols: u16, rows: u16 },
     TermRestart(String),
@@ -463,7 +468,15 @@ pub struct App {
     settings_search: String,
     probes: std::collections::HashMap<String, String>,
     add_connection: Connection,
+    /// The connection the form is changing, when it is not adding one.
+    editing_connection: Option<String>,
+    /// What the form's address and token (the key) turned up when asked which agents the proxy has.
+    sniffed: Option<(String, Sniff)>,
+    /// The key last typed and when, so a request goes out once typing pauses.
+    sniff_due: Option<(String, Instant)>,
     adding_project: bool,
+    /// The project the dialog is changing, when it is not creating one.
+    editing_project: Option<String>,
     add_project: Project,
     /// Folders picked in the add-project dialog (several can be added at once).
     add_paths: Vec<String>,
@@ -492,6 +505,8 @@ pub struct App {
     demo: Option<Demo>,
     /// The right-hand pane is shown (its tabs keep their state while it is hidden).
     pane_open: bool,
+    /// The side pane fills the window, the session hidden.
+    pane_max: bool,
     /// Which tabs are open, and which one is in front.
     changes_open: bool,
     terminal_open: bool,
@@ -524,7 +539,11 @@ impl App {
             draft: Draft::default(),
             probes: Default::default(),
             add_connection: Connection::default(),
+            editing_connection: None,
+            sniffed: None,
+            sniff_due: None,
             adding_project: false,
+            editing_project: None,
             add_project: Project::default(),
             add_paths: Vec::new(),
             dirty: false,
@@ -552,6 +571,7 @@ impl App {
             queue: HashMap::new(),
             demo: Demo::from_env(),
             pane_open: false,
+            pane_max: false,
             changes_open: false,
             terminal_open: false,
             active: Pane::Changes,
@@ -601,6 +621,14 @@ impl App {
                     self.state.apply(e);
                     if let Some(id) = finished {
                         self.assist(&id);
+                    }
+                }
+                Out::Agents { key, result } => {
+                    if self.sniffed.as_ref().is_some_and(|(k, _)| *k == key) {
+                        self.sniffed = Some((key, match result {
+                            Ok((names, default)) => Sniff::Found(names, default),
+                            Err(e) => Sniff::Failed(e),
+                        }));
                     }
                 }
                 Out::Probe { connection, result } => {
@@ -660,6 +688,33 @@ impl App {
                     self.draft.images.clear();
                 }
             }
+            Action::PinProject(id) => {
+                if let Some(pr) = self.state.projects.iter_mut().find(|p| p.id == id) {
+                    pr.pinned = !pr.pinned;
+                }
+            }
+            Action::EditProject(id) => {
+                if let Some(pr) = self.state.project(&id).cloned() {
+                    self.add_paths = pr.roots();
+                    self.add_project = pr;
+                    self.editing_project = Some(id);
+                    self.adding_project = true;
+                }
+            }
+            Action::RevealProject(id) => {
+                if let Some(pr) = self.state.project(&id) {
+                    crate::code::open_external(std::path::Path::new(&pr.path), true);
+                }
+            }
+            Action::RemoveProject(id) => {
+                if self.draft.new_project.as_deref() == Some(id.as_str()) {
+                    self.draft.new_project = None;
+                }
+                if self.code.project.as_deref() == Some(id.as_str()) {
+                    self.code.project = None;
+                }
+                self.state.delete_project(&id);
+            }
             Action::Select(id) => self.state.selected = Some(id),
             Action::DeleteThread(id) => {
                 self.backend.send(Cmd::Close { thread: id.clone() });
@@ -694,7 +749,11 @@ impl App {
             }
             Action::ToggleChanges => self.toggle_tab(Pane::Changes),
             Action::ToggleTerminal => self.toggle_tab(Pane::Terminal),
-            Action::TogglePane => self.pane_open = !self.pane_open,
+            Action::TogglePane => {
+                self.pane_open = !self.pane_open;
+                self.pane_max = false;
+            }
+            Action::TogglePaneMax => self.pane_max = !self.pane_max,
             Action::OpenTab(pane) => self.show_tab(pane),
             Action::CloseTab(pane) => self.close_tab(pane),
             Action::TermRestart(thread) => {
@@ -1045,7 +1104,9 @@ impl eframe::App for App {
             self.code_panel(ui);
         } else {
             self.side_pane(ui, &mut actions);
-            self.main_panel(ui, &mut actions);
+            if !(self.pane_open && self.pane_max && self.state.selected.is_some()) {
+                self.main_panel(ui, &mut actions);
+            }
         }
         self.restore_dialog(ui.ctx(), &mut actions);
         self.settings(ui.ctx());
@@ -1169,9 +1230,10 @@ impl App {
                 if r.clicked() {
                     self.adding_project = true;
                 }
-                let projects: Vec<(String, String)> = self.state.projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+                let mut projects: Vec<(String, String, bool)> = self.state.projects.iter().map(|p| (p.id.clone(), p.name.clone(), p.pinned)).collect();
+                projects.sort_by_key(|p| !p.2); // pinned first, otherwise as added
                 fold.show_body_unindented(ui, |ui| {
-                    for (id, name) in projects {
+                    for (id, name, pinned) in projects {
                         let pid = Some(id.clone());
                         let threads: Vec<_> = self.state.threads.iter().filter(|t| matches(t, &pid)).rev().collect();
                         if threads.is_empty() && !needle.is_empty() {
@@ -1202,6 +1264,27 @@ impl App {
                                 actions.push(Action::NewThreadIn(pid.clone()));
                             }
                         }
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(210.0);
+                            if menu_row(ui, Icon::Pin, if pinned { tr("Unpin") } else { tr("Pin") }, &p) {
+                                actions.push(Action::PinProject(id.clone()));
+                                ui.close();
+                            }
+                            if menu_row(ui, Icon::Gear, tr("Edit"), &p) {
+                                actions.push(Action::EditProject(id.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if menu_row(ui, Icon::FolderOpen, tr("Show in Finder"), &p) {
+                                actions.push(Action::RevealProject(id.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if menu_row(ui, Icon::Close, tr("Remove project"), &p) {
+                                actions.push(Action::RemoveProject(id.clone()));
+                                ui.close();
+                            }
+                        });
                         open.store(ui.ctx());
                         open.show_body_indented(&resp, ui, |ui| thread_rows(ui, &threads, actions, selected_id.as_deref()));
                     }
@@ -1349,23 +1432,37 @@ impl App {
         let Some(id) = self.state.selected.clone().filter(|s| self.pane_open && self.state.thread(s).is_some()) else { return };
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 12 });
-        egui::Panel::right("pane").frame(frame).resizable(true).default_size(480.0).size_range(320.0..=900.0).show(ui, |ui| {
+        let maximized = self.pane_max;
+        let body = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (pane, icon, label, open) in [(Pane::Changes, Icon::Diff, "Changes", self.changes_open), (Pane::Terminal, Icon::Terminal, "Terminal", self.terminal_open)] {
-                    if !open {
-                        continue;
+                // window controls keep the right edge; the tabs take what is left
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::button(ui, Icon::PaneRight, tr("Hide the side panel"), false, &p).clicked() {
+                        actions.push(Action::TogglePane);
                     }
-                    match tab(ui, icon, tr(label), self.active == pane, &p) {
-                        TabClick::Select => actions.push(Action::OpenTab(pane)),
-                        TabClick::Close => actions.push(Action::CloseTab(pane)),
-                        TabClick::None => {}
+                    let (icon, tip) = if maximized { (Icon::Shrink, tr("Show the session")) } else { (Icon::Expand, tr("Fill the window")) };
+                    if icons::button(ui, icon, tip, false, &p).clicked() {
+                        actions.push(Action::TogglePaneMax);
                     }
-                }
-                let plus = icons::button(ui, Icon::Plus, tr("Open a panel"), false, &p);
-                egui::Popup::menu(&plus).show(|ui| {
-                    ui.set_min_width(250.0);
-                    launcher(ui, actions, &p);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (pane, icon, label, open) in [(Pane::Changes, Icon::Diff, "Changes", self.changes_open), (Pane::Terminal, Icon::Terminal, "Terminal", self.terminal_open)] {
+                            if !open {
+                                continue;
+                            }
+                            match tab(ui, icon, tr(label), self.active == pane, &p) {
+                                TabClick::Select => actions.push(Action::OpenTab(pane)),
+                                TabClick::Close => actions.push(Action::CloseTab(pane)),
+                                TabClick::None => {}
+                            }
+                        }
+                        let plus = icons::button(ui, Icon::Plus, tr("Open a panel"), false, &p);
+                        egui::Popup::menu(&plus).show(|ui| {
+                            ui.set_min_width(250.0);
+                            launcher(ui, actions, &p);
+                        });
+                    });
                 });
             });
             ui.add_space(6.0);
@@ -1381,7 +1478,12 @@ impl App {
                 Pane::Terminal if self.terminal_open => self.terminal_body(ui, actions, &id),
                 _ => {}
             }
-        });
+        };
+        if maximized {
+            egui::CentralPanel::default().frame(frame).show(ui, body);
+        } else {
+            egui::Panel::right("pane").frame(frame).resizable(true).default_size(480.0).size_range(320.0..=900.0).show(ui, body);
+        }
     }
 
     fn terminal_body(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, id: &str) {
@@ -1393,6 +1495,7 @@ impl App {
             self.start_terminal(&thread);
         }
         let Some(t) = self.state.thread(&id) else { return };
+        let p = theme::pal(ui);
         {
             let Some(term) = &t.terminal else {
                 ui.add_space(8.0);
@@ -1404,93 +1507,12 @@ impl App {
                 ui.label(RichText::new(msg).weak());
                 return;
             };
-            let font = egui::FontId::monospace(13.0);
-            let cell = ui.painter().layout_no_wrap("M".into(), font.clone(), Color32::WHITE).size();
-            let avail = ui.available_size();
-            let (cols, rows) = (((avail.x - 20.0) / cell.x).floor().max(10.0) as u16, ((avail.y - 16.0) / cell.y).floor().max(3.0) as u16);
-            let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click());
-            if resp.clicked() {
-                resp.request_focus();
-            }
-            let bg = Color32::from_rgb(24, 24, 28);
-            let fg = Color32::from_rgb(220, 220, 224);
-            ui.painter().rect_filled(rect, 10.0, bg);
-
-            let mut parser = term.parser.lock().unwrap();
-            let (cur_rows, cur_cols) = parser.screen().size();
-            if (cur_rows.get(), cur_cols.get()) != (rows, cols) && term.exit.is_none() {
-                parser.set_size(std::num::NonZeroU16::new(rows).unwrap(), std::num::NonZeroU16::new(cols).unwrap());
-                actions.push(Action::TermResize { thread: id.clone(), id: term.id.clone(), cols, rows });
-            }
-            let screen = parser.screen();
-            let origin = rect.min + egui::vec2(10.0, 8.0);
-            let color_of = |c: vt100::Color, default: Color32| match c {
-                vt100::Color::Default => default,
-                vt100::Color::Idx(n) => termview::indexed(n),
-                vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
-            };
-            let painter = ui.painter_at(rect);
-            for row in 0..rows.min(screen.size().0.get()) {
-                for col in 0..cols.min(screen.size().1.get()) {
-                    let Some(c) = screen.cell(row, col) else { continue };
-                    if c.is_wide_continuation() {
-                        continue;
-                    }
-                    let (mut f, mut b) = (color_of(c.fgcolor(), fg), color_of(c.bgcolor(), bg));
-                    if c.inverse() {
-                        std::mem::swap(&mut f, &mut b);
-                    }
-                    let pos = origin + egui::vec2(col as f32 * cell.x, row as f32 * cell.y);
-                    let width = if c.is_wide() { 2.0 } else { 1.0 };
-                    if b != bg {
-                        painter.rect_filled(egui::Rect::from_min_size(pos, egui::vec2(cell.x * width, cell.y)), 0.0, b);
-                    }
-                    let text = c.contents();
-                    if !text.is_empty() && text != " " {
-                        painter.text(pos, egui::Align2::LEFT_TOP, text, font.clone(), f);
-                        if c.underline() {
-                            painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(cell.x * width, cell.y - 1.0)], (1.0, f));
-                        }
-                    }
-                }
-            }
-            if resp.has_focus() && !screen.hide_cursor() && term.exit.is_none() {
-                let (cr, cc) = screen.cursor_position();
-                let pos = origin + egui::vec2(cc as f32 * cell.x, cr as f32 * cell.y);
-                painter.rect_filled(egui::Rect::from_min_size(pos, cell), 0.0, Color32::from_rgba_unmultiplied(220, 220, 224, 160));
-            }
-            drop(parser);
-
-            if let Some(code) = term.exit {
-                let note = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-230.0, 6.0), egui::vec2(224.0, 26.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(note), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("exited ({code})")).weak());
-                        if ui.small_button(tr("Restart")).clicked() {
-                            actions.push(Action::TermRestart(id.clone()));
-                        }
-                    });
+            for o in terminal::show(ui, term, p.bg, p.text, p.accent, ui.visuals().dark_mode) {
+                actions.push(match o {
+                    terminal::Out::Input(data) => Action::TermInput { thread: id.clone(), id: term.id.clone(), data },
+                    terminal::Out::Resize { cols, rows } => Action::TermResize { thread: id.clone(), id: term.id.clone(), cols, rows },
+                    terminal::Out::Restart => Action::TermRestart(id.clone()),
                 });
-            } else if resp.has_focus() {
-                // keep Tab and the arrows for the shell instead of moving egui's focus
-                ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
-                let events = ui.input_mut(|i| std::mem::take(&mut i.events));
-                let mut keep = Vec::new();
-                let mut send = |data: Vec<u8>| actions.push(Action::TermInput { thread: id.clone(), id: term.id.clone(), data });
-                for e in events {
-                    match &e {
-                        egui::Event::Text(s) => send(s.clone().into_bytes()),
-                        egui::Event::Paste(s) => send(format!("\x1b[200~{s}\x1b[201~").into_bytes()),
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => match termview::key_bytes(*key, *modifiers) {
-                            Some(b) => send(b),
-                            // Cmd-shortcuts and the like stay with the app
-                            None => keep.push(e.clone()),
-                        },
-                        egui::Event::Key { pressed: false, .. } => {}
-                        _ => keep.push(e.clone()),
-                    }
-                }
-                ui.input_mut(|i| i.events = keep);
             }
         }
     }
@@ -1763,10 +1785,12 @@ impl App {
         }
         let p = palette_of(ctx);
         let mut close = scrim(ctx, "add_project_scrim");
-        egui::Window::new(tr("Create project")).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(20).inner_margin(Margin::same(24))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([520.0, 0.0]).show(ctx, |ui| {
+        let editing = self.editing_project.clone();
+        let heading = if editing.is_some() { tr("Edit project") } else { tr("Create project") };
+        egui::Window::new(heading).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(20).inner_margin(Margin::same(24))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([520.0, 0.0]).show(ctx, |ui| {
             // title and close
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("Create project")).size(22.0).strong());
+                ui.label(RichText::new(heading).size(22.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
                     icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(r.center(), egui::vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.weak });
@@ -1871,20 +1895,24 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ok = !self.add_paths.is_empty();
                 let (fill, color) = if ok { (p.text, p.card) } else { (p.bubble, p.weak) };
-                let btn = ui.add(egui::Button::new(RichText::new(tr("Create project")).color(color).strong()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(14).min_size(egui::vec2(0.0, 42.0)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
+                let btn = ui.add(egui::Button::new(RichText::new(if editing.is_some() { tr("Save") } else { heading }).color(color).strong()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(14).min_size(egui::vec2(0.0, 42.0)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
                 if ok && btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     // one project, however many folders it has
                     let mut paths = std::mem::take(&mut self.add_paths).into_iter().map(|d| d.trim().trim_end_matches('/').to_string());
                     let mut pr = self.add_project.clone();
-                    pr.id = new_id();
+                    pr.id = editing.clone().unwrap_or_else(new_id);
                     pr.path = paths.next().unwrap_or_default();
                     pr.extra = paths.collect();
                     if pr.name.trim().is_empty() {
                         pr.name = pr.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
                     }
-                    // the new project is where the next thread goes
-                    self.draft.new_project = Some(pr.id.clone());
-                    self.state.projects.push(pr);
+                    if let Some(old) = self.state.projects.iter_mut().find(|p| Some(&p.id) == editing.as_ref()) {
+                        *old = pr;
+                    } else {
+                        // the new project is where the next thread goes
+                        self.draft.new_project = Some(pr.id.clone());
+                        self.state.projects.push(pr);
+                    }
                     self.dirty = true;
                     close = true;
                 }
@@ -1895,6 +1923,7 @@ impl App {
         });
         if close {
             self.adding_project = false;
+            self.editing_project = None;
             self.add_project = Project::default();
             self.add_paths.clear();
         }
@@ -2454,12 +2483,15 @@ impl App {
                     usage_ring(ui, used, size, p);
                 }
                 if let Some(t) = self.state.thread(id) {
-                    // right to left: the mode sits next to the agent mark, the model left of it
-                    for (kind, label) in [(ChoiceKind::Mode, tr("Mode")), (ChoiceKind::Model, tr("Model"))] {
-                        if let Some(c) = t.choices.get(kind) {
-                            let effort = if kind == ChoiceKind::Model { t.choices.effort.as_ref() } else { None };
-                            choice_menu(ui, id, kind, label, c, effort, &self.state, actions, p);
-                        }
+                    // right to left: the mode sits next to the agent mark, then the effort, then the model
+                    if let Some(c) = t.choices.get(ChoiceKind::Mode) {
+                        choice_menu(ui, id, ChoiceKind::Mode, tr("Mode"), c, &self.state, actions, p);
+                    }
+                    if let Some(e) = t.choices.effort.as_ref() {
+                        effort_menu(ui, id, e, &self.state, actions, p);
+                    }
+                    if let Some(c) = t.choices.get(ChoiceKind::Model) {
+                        choice_menu(ui, id, ChoiceKind::Model, tr("Model"), c, &self.state, actions, p);
                     }
                 }
             });
@@ -2670,6 +2702,7 @@ impl App {
 
     fn settings_connections(&mut self, ui: &mut egui::Ui, p: &theme::Palette, probe: &mut Option<String>) {
         let mut remove = None;
+        let mut edit: Option<Connection> = None;
         for c in &self.state.connections {
             let result = self.probes.get(&c.id);
             let color = match result.map(String::as_str) {
@@ -2708,15 +2741,29 @@ impl App {
                     if ui.button(tr("Test")).clicked() {
                         *probe = Some(c.id.clone());
                     }
+                    if ui.button(tr("Edit")).clicked() {
+                        edit = Some(c.clone());
+                    }
                 });
             });
         }
         if let Some(id) = remove {
+            if self.editing_connection.as_deref() == Some(id.as_str()) {
+                self.editing_connection = None;
+                self.add_connection = Connection::default();
+            }
             self.state.delete_connection(&id);
             self.dirty = true;
         }
+        if let Some(c) = edit {
+            self.editing_connection = Some(c.id.clone());
+            self.add_connection = c;
+            self.sniffed = None;
+            self.sniff_due = None;
+        }
         ui.add_space(18.0);
-        ui.label(RichText::new(tr("Add a connection")).size(15.0).strong());
+        let editing = self.editing_connection.clone();
+        ui.label(RichText::new(tr(if editing.is_some() { "Edit connection" } else { "Add a connection" })).size(15.0).strong());
         ui.add_space(3.0);
         ui.label(RichText::new(tr("Each connection is a V9 proxy address plus its access token.")).small().color(p.weak));
         ui.add_space(12.0);
@@ -2742,21 +2789,114 @@ impl App {
             });
             input.unwrap()
         });
-        field(ui, p, tr("Agent name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+        // once address and token are filled in and typing pauses, ask the proxy which agents it has
+        let key = format!("{}\n{}", self.add_connection.address.trim(), self.add_connection.token);
+        let can_ask = !self.add_connection.address.trim().is_empty() && !self.add_connection.token.is_empty() && address_error.is_none();
+        if !can_ask {
+            self.sniffed = None;
+            self.sniff_due = None;
+        } else if self.sniffed.as_ref().is_none_or(|(k, _)| *k != key) {
+            match &self.sniff_due {
+                Some((k, at)) if *k == key => {
+                    if at.elapsed() >= Duration::from_millis(700) {
+                        self.sniff_due = None;
+                        self.sniffed = Some((key.clone(), Sniff::Asking));
+                        let link = v9_core::link::ProxyLink::new(self.add_connection.address.trim().to_string(), self.add_connection.token.clone());
+                        self.backend.send(Cmd::ListAgents { key: key.clone(), link });
+                    } else {
+                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                    }
+                }
+                _ => {
+                    self.sniff_due = Some((key.clone(), Instant::now()));
+                    ui.ctx().request_repaint_after(Duration::from_millis(750));
+                }
+            }
+        }
+        let found = match &self.sniffed {
+            Some((k, Sniff::Found(names, default))) if *k == key && !names.is_empty() => Some((names.clone(), default.clone())),
+            _ => None,
+        };
+        let note = match &self.sniffed {
+            Some((k, Sniff::Asking)) if *k == key => Some((tr("Looking for agents…").to_string(), p.weak)),
+            Some((k, Sniff::Failed(e))) if *k == key => Some((trf("Could not list the agents ({}); type a name instead.", &[e]), p.weak)),
+            Some((k, Sniff::Found(names, _))) if *k == key && names.is_empty() => Some((tr("This proxy does not list its agents; type a name instead.").to_string(), p.weak)),
+            _ => None,
+        };
+        field(ui, p, tr("Agent name (optional)"), |ui| {
+            if let Some((names, default)) = &found {
+                let agent = &mut self.add_connection.agent;
+                let shown = if agent.is_empty() { tr("Default agent").to_string() } else { agent.clone() };
+                egui::ComboBox::from_id_salt("pick_agent").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                    let default_label = match default {
+                        Some(d) => format!("{} ({d})", tr("Default agent")),
+                        None => tr("Default agent").to_string(),
+                    };
+                    if ui.selectable_label(agent.is_empty(), default_label).clicked() {
+                        agent.clear();
+                    }
+                    for n in names {
+                        if ui.selectable_label(agent.eq_ignore_ascii_case(n), n).clicked() {
+                            *agent = n.clone();
+                        }
+                    }
+                });
+                // keep a name that is no longer offered visible rather than silently dropping it
+                if !agent.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(agent)) {
+                    ui.label(RichText::new(agent.as_str()).small().color(p.bad));
+                }
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+                if let Some((text, color)) = &note {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(text).small().color(*color));
+                }
+            }
+            ui.allocate_response(egui::vec2(0.0, 0.0), egui::Sense::hover())
+        });
         let c = &self.add_connection;
         let ok = !c.address.trim().is_empty() && !c.token.is_empty() && address_error.is_none();
         ui.add_space(4.0);
-        if primary_button(ui, tr("Add connection"), ok, p) {
-            let mut c = std::mem::take(&mut self.add_connection);
-            c.id = new_id();
-            c.address = c.address.trim().to_string();
-            if c.name.trim().is_empty() {
-                c.name = c.address.clone();
+        ui.horizontal(|ui| {
+            if primary_button(ui, tr(if editing.is_some() { "Save" } else { "Add connection" }), ok, p) {
+                let mut c = std::mem::take(&mut self.add_connection);
+                c.address = c.address.trim().to_string();
+                if c.name.trim().is_empty() {
+                    c.name = c.address.clone();
+                }
+                match &editing {
+                    Some(id) => {
+                        c.id = id.clone();
+                        if let Some(slot) = self.state.connections.iter_mut().find(|x| x.id == *id) {
+                            *slot = c;
+                        }
+                        self.probes.remove(id);
+                    }
+                    None => {
+                        c.id = new_id();
+                        self.state.connections.push(c);
+                    }
+                }
+                self.editing_connection = None;
+                self.sniffed = None;
+                self.sniff_due = None;
+                self.dirty = true;
             }
-            self.state.connections.push(c);
-            self.dirty = true;
-        }
+            if editing.is_some() && ui.button(tr("Cancel")).clicked() {
+                self.editing_connection = None;
+                self.add_connection = Connection::default();
+                self.sniffed = None;
+                self.sniff_due = None;
+            }
+        });
     }
+}
+
+/// The outcome of asking a proxy which agents it has.
+enum Sniff {
+    Asking,
+    Found(Vec<String>, Option<String>),
+    Failed(String),
 }
 
 struct SettingsPage {
@@ -2944,7 +3084,7 @@ static DEMO_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// A quiet "Sonnet 5.5" button that opens, above it, the options the agent offers for `kind`:
 /// the first four with their number keys, the rest under a submenu.
-fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, effort: Option<&v9_core::acp::Choice>, state: &State, actions: &mut Vec<Action>, p: &theme::Palette) {
+fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c: &v9_core::acp::Choice, state: &State, actions: &mut Vec<Action>, p: &theme::Palette) {
     let current = c.current_name();
     let current = if current.chars().count() > 28 { format!("{}…", current.chars().take(27).collect::<String>()) } else { current.to_string() };
     let resp = ui
@@ -2957,7 +3097,6 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
     const SHOWN: usize = 4;
     const KEYS: [Key; SHOWN] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
     let mut pick: Option<usize> = None;
-    let mut pick_effort: Option<usize> = None;
     let mut mark: Option<usize> = None;
     let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
     egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
@@ -2972,19 +3111,6 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
                 pick = Some(n);
                 ui.close();
             }
-        }
-        if let Some(e) = effort {
-            ui.separator();
-            let button = egui::Button::new(format!("  {}", tr("Effort"))).right_text(RichText::new(format!("{}   ›", e.current_name())).color(p.weak));
-            egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
-                ui.set_width(200.0);
-                for (n, o) in e.options.iter().enumerate() {
-                    if choice_row(ui, &o.name, &o.description, state.needs_credits(o), false, o.value == e.current, None, p).0 {
-                        pick_effort = Some(n);
-                        ui.close();
-                    }
-                }
-            });
         }
         if c.options.len() > SHOWN {
             ui.separator();
@@ -3007,16 +3133,36 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
         let o = &c.options[n];
         actions.push(Action::SetCreditModel { value: o.value.clone(), name: o.name.clone(), on: !state.needs_credits(o) });
     }
-    if let (Some(n), Some(e)) = (pick_effort, effort) {
-        let o = &e.options[n];
-        if o.value != e.current {
-            actions.push(Action::SetChoice { thread: thread.to_string(), kind: ChoiceKind::Effort, via: e.via.clone(), value: o.value.clone() });
-        }
-    }
     if let Some(n) = pick {
         let o = &c.options[n];
         if o.value != c.current {
             actions.push(Action::SetChoice { thread: thread.to_string(), kind, via: c.via.clone(), value: o.value.clone() });
+        }
+    }
+}
+
+/// The reasoning effort: its own quiet button beside the mode, opening the levels above it.
+fn effort_menu(ui: &mut egui::Ui, thread: &str, e: &v9_core::acp::Choice, state: &State, actions: &mut Vec<Action>, p: &theme::Palette) {
+    let resp = ui
+        .add(egui::Button::new(RichText::new(e.current_name()).small().color(p.weak)).frame(false))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tr("Effort"));
+    let mut pick: Option<usize> = None;
+    let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
+    egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
+        ui.set_width(160.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (n, o) in e.options.iter().enumerate() {
+            if choice_row(ui, &o.name, &o.description, state.needs_credits(o), false, o.value == e.current, None, p).0 {
+                pick = Some(n);
+                ui.close();
+            }
+        }
+    });
+    if let Some(n) = pick {
+        let o = &e.options[n];
+        if o.value != e.current {
+            actions.push(Action::SetChoice { thread: thread.to_string(), kind: ChoiceKind::Effort, via: e.via.clone(), value: o.value.clone() });
         }
     }
 }
@@ -3208,38 +3354,89 @@ fn field(ui: &mut egui::Ui, p: &theme::Palette, label: &str, input: impl FnOnce(
     ui.add_space(12.0);
 }
 
-/// A file's patch, one full-width tinted row per line, scrolling sideways for long lines.
+/// A file's patch the way a review tool shows it: old and new line numbers, a coloured bar and tint
+/// on added and removed lines, and a "N unmodified lines" divider where the patch skips over the
+/// untouched part of the file. Long lines scroll sideways.
 pub(crate) fn diff_lines(ui: &mut egui::Ui, patch: &crate::diffview::FileDiff, p: &theme::Palette) {
-    use crate::diffview::Kind;
+    use crate::diffview::{hunk_start, Kind};
     if patch.binary {
         ui.label(RichText::new(tr("Binary file")).color(p.weak));
     }
     const MAX: usize = 1500;
+    // (kind, old line, new line, text, unmodified lines skipped before a hunk)
+    let mut rows: Vec<(Kind, Option<u32>, Option<u32>, &str, u32)> = Vec::new();
+    let (mut old, mut new, mut seen) = (0u32, 0u32, 1u32);
+    for (kind, line) in patch.lines.iter().take(MAX) {
+        match kind {
+            Kind::Hunk => match hunk_start(line) {
+                Some((a, c, _)) => {
+                    rows.push((Kind::Hunk, None, None, line.as_str(), c.saturating_sub(seen)));
+                    (old, new) = (a, c);
+                }
+                None => rows.push((Kind::Hunk, None, None, line.as_str(), 0)),
+            },
+            Kind::Add => {
+                rows.push((Kind::Add, None, Some(new), line, 0));
+                new += 1;
+            }
+            Kind::Del => {
+                rows.push((Kind::Del, Some(old), None, line, 0));
+                old += 1;
+            }
+            Kind::Context => {
+                rows.push((Kind::Context, Some(old), Some(new), line, 0));
+                old += 1;
+                new += 1;
+            }
+        }
+        if *kind != Kind::Hunk {
+            seen = new;
+        }
+    }
     let font = egui::FontId::monospace(12.5);
-    let height = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
-    let widest = patch.lines.iter().take(MAX).map(|(_, l)| l.chars().count()).max().unwrap_or(0) as f32;
+    let height = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
     let char_w = ui.painter().layout_no_wrap("M".into(), font.clone(), Color32::WHITE).size().x;
-    let width = (widest * char_w + 24.0).max(ui.available_width());
+    let digits = old.max(new).max(1).to_string().len() as f32;
+    let num_w = digits * char_w + 12.0;
+    let text_x = 6.0 + num_w * 2.0 + 8.0;
+    let widest = rows.iter().map(|r| r.3.chars().count()).max().unwrap_or(0) as f32;
+    let width = (text_x + widest * char_w + 24.0).max(ui.available_width());
+    let small = egui::FontId::proportional(12.0);
     egui::ScrollArea::horizontal().id_salt(("diff", &patch.path)).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (kind, line) in patch.lines.iter().take(MAX) {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-            let (tint, color, prefix) = match kind {
-                Kind::Add => (Some(p.ok.gamma_multiply(0.16)), p.text, "+"),
-                Kind::Del => (Some(p.bad.gamma_multiply(0.16)), p.text, "-"),
-                Kind::Hunk => (Some(p.accent.gamma_multiply(0.10)), p.weak, ""),
-                Kind::Context => (None, p.weak, " "),
-            };
-            if let Some(t) = tint {
-                ui.painter().rect_filled(rect, 0.0, t);
+        for (kind, o, n, text, gap) in &rows {
+            if *kind == Kind::Hunk {
+                let ctx = hunk_start(text).map(|h| h.2).unwrap_or_else(|| text.to_string());
+                if *gap == 0 && ctx.is_empty() {
+                    continue;
+                }
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height + 4.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, p.accent.gamma_multiply(0.10));
+                let label = if *gap > 0 { trf("{} unmodified lines", &[&gap.to_string()]) } else { String::new() };
+                let galley = ui.painter().layout_no_wrap(label, small.clone(), p.weak);
+                let w = galley.size().x;
+                ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, p.weak);
+                ui.painter().text(rect.left_center() + egui::vec2(10.0 + w + if w > 0.0 { 14.0 } else { 0.0 }, 0.0), egui::Align2::LEFT_CENTER, ctx, font.clone(), p.weak);
+                continue;
             }
-            let mark = match kind {
-                Kind::Add => p.ok,
-                Kind::Del => p.bad,
-                _ => color,
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+            let bar = match kind {
+                Kind::Add => Some(p.ok),
+                Kind::Del => Some(p.bad),
+                _ => None,
             };
-            ui.painter().text(rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, prefix, font.clone(), mark);
-            ui.painter().text(rect.left_center() + egui::vec2(6.0 + char_w * 1.5, 0.0), egui::Align2::LEFT_CENTER, line, font.clone(), color);
+            if let Some(c) = bar {
+                ui.painter().rect_filled(rect, 0.0, c.gamma_multiply(0.16));
+                ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())), 0.0, c);
+            }
+            for (i, no) in [o, n].into_iter().enumerate() {
+                if let Some(no) = no {
+                    let x = rect.left() + 6.0 + num_w * (i as f32 + 1.0) - 6.0;
+                    ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::RIGHT_CENTER, no.to_string(), font.clone(), p.weak.gamma_multiply(0.8));
+                }
+            }
+            let color = if bar.is_some() { p.text } else { p.weak };
+            ui.painter().text(egui::pos2(rect.left() + text_x, rect.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), color);
         }
     });
     if patch.lines.len() > MAX {

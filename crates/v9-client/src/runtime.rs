@@ -41,6 +41,8 @@ pub enum Cmd {
     TermClose { thread: String, id: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
+    /// Asks the proxy which agents it offers (the form's address and token, `key` identifies the ask).
+    ListAgents { key: String, link: ProxyLink },
     /// Changes the permission mode or the model of the session.
     SetChoice { thread: String, kind: acp::ChoiceKind, via: acp::Via, value: String },
     /// Asks the agent, in a side session that stays out of the conversation, for a title (the
@@ -52,6 +54,8 @@ pub enum Cmd {
 pub enum Out {
     Event(Event),
     Probe { connection: String, result: Result<String, String> },
+    /// The agents a proxy offers and its default one.
+    Agents { key: String, result: Result<(Vec<String>, Option<String>), String> },
 }
 
 enum ThreadCmd {
@@ -132,6 +136,13 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Close { thread } => {
                 threads.remove(&thread);
             }
+            Cmd::ListAgents { key, link } => {
+                let emit = emit.clone();
+                tokio::spawn(async move {
+                    let result = list_agents(&link).await;
+                    emit.out(Out::Agents { key, result });
+                });
+            }
             Cmd::Probe { connection, link } => {
                 let emit = emit.clone();
                 tokio::spawn(async move {
@@ -158,6 +169,15 @@ async fn probe(link: &ProxyLink) -> Result<String, String> {
         Some(v) => format!("{name} {v}"),
         None => name.to_string(),
     })
+}
+
+/// The agent names a proxy advertises in its `initialize` answer (`_meta.v9.agents`); an older proxy says none.
+async fn list_agents(link: &ProxyLink) -> Result<(Vec<String>, Option<String>), String> {
+    let (client, _incoming) = AcpClient::new(connect_ws(link).await?);
+    let init = client.request("initialize", acp::initialize_params("v9-client", env!("CARGO_PKG_VERSION"))).await.map_err(|e| e.to_string())?;
+    let meta = &init["_meta"]["v9"];
+    let names = meta["agents"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default();
+    Ok((names, meta["defaultAgent"].as_str().map(String::from)))
 }
 
 /// How an earlier session can be taken up again, given what the agent advertised.

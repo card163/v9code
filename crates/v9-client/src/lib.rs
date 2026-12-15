@@ -12,6 +12,7 @@ pub mod model;
 pub mod runtime;
 pub mod scm;
 pub mod store;
+pub mod terminal;
 pub mod termview;
 pub mod theme;
 pub mod ui;

@@ -183,7 +183,7 @@ where
                     continue;
                 }
             };
-            let line = note_agent_line(line, &state);
+            let line = note_agent_line(line, &state, cfg);
             if sink.send(Message::text(line)).await.is_err() {
                 break;
             }
@@ -195,12 +195,21 @@ where
 
 /// Reads the agent's `initialize` answer, and adds to a session answer what the proxy attached
 /// to that session (`result._meta.v9.plugins`), so the client can list it.
-fn note_agent_line(line: String, state: &Mutex<Negotiated>) -> String {
+fn note_agent_line(line: String, state: &Mutex<Negotiated>, cfg: &Config) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return line };
     let mut st = state.lock().unwrap();
     let id = v["id"].to_string();
     if st.initialize_id.as_deref() == Some(id.as_str()) {
         st.agent_takes_http_mcp = v["result"]["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true);
+        // the agents this proxy offers, so a client can let its user pick one (`_meta.v9.agents`)
+        if v.get("result").is_some_and(Value::is_object) {
+            let names: Vec<&str> = cfg.agents.iter().map(|a| a.name.as_str()).collect();
+            v["result"]["_meta"]["v9"]["agents"] = json!(names);
+            if let Some(d) = cfg.find_agent(None) {
+                v["result"]["_meta"]["v9"]["defaultAgent"] = json!(d.name);
+            }
+            return v.to_string();
+        }
     }
     match st.attached.remove(&id) {
         Some(list) if v.get("result").is_some_and(Value::is_object) && !list.is_empty() => {

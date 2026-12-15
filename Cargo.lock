@@ -3782,6 +3782,7 @@ dependencies = [
 name = "v9-client"
 version = "0.0.2"
 dependencies = [
+ "arboard",
  "base64",
  "dirs",
  "eframe",

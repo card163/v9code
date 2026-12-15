@@ -261,6 +261,48 @@ fn signal_name(_: &std::process::ExitStatus) -> Option<String> {
 
 // ------------------------------------------------------------------ the shell in the panel
 
+/// The folder a shell starts in: the project folder without Windows' `\\?\` prefix, or the home
+/// folder when it is gone.
+fn start_dir(cwd: &Path) -> PathBuf {
+    let text = cwd.to_string_lossy();
+    let plain = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+    if plain.is_dir() {
+        plain
+    } else {
+        dirs::home_dir().unwrap_or(plain)
+    }
+}
+
+/// Shells to try, best first. `V9_SHELL` overrides; on Unix `$SHELL` then `/bin/sh`; on Windows
+/// PowerShell 7, Windows PowerShell, then cmd.exe, because there is no `/bin/sh` there.
+fn shell_candidates() -> Vec<(std::ffi::OsString, Vec<String>)> {
+    let mut v: Vec<(std::ffi::OsString, Vec<String>)> = Vec::new();
+    if let Some(s) = std::env::var_os("V9_SHELL").filter(|s| !s.is_empty()) {
+        v.push((s, vec![]));
+    }
+    #[cfg(windows)]
+    {
+        let on_path = |name: &str| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|f| f.is_file()));
+        if let Some(p) = on_path("pwsh.exe") {
+            v.push((p.into_os_string(), vec!["-NoLogo".into()]));
+        }
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let ps = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if ps.is_file() {
+            v.push((ps.into_os_string(), vec!["-NoLogo".into()]));
+        }
+        v.push((std::env::var_os("COMSPEC").filter(|s| !s.is_empty()).unwrap_or_else(|| root.join(r"System32\cmd.exe").into_os_string()), vec![]));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(s) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) {
+            v.push((s, vec![]));
+        }
+        v.push(("/bin/sh".into(), vec![]));
+    }
+    v
+}
+
 struct Term {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
@@ -279,16 +321,30 @@ impl Shells {
         PtySize { rows: rows.clamp(1, 200), cols: cols.clamp(1, 500), pixel_width: 0, pixel_height: 0 }
     }
 
-    /// Starts `$SHELL` in `cwd` and reports its output and exit as events of `thread`.
+    /// Starts the user's shell in `cwd` and reports its output and exit as events of `thread`.
     pub(crate) fn open(&self, thread: &str, cwd: &Path, cols: u16, rows: u16, emit: Emit) -> Result<String, String> {
         let pair = native_pty_system().openpty(Self::size(cols, rows)).map_err(|e| format!("cannot open a terminal: {e}"))?;
-        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-        let mut cmd = CommandBuilder::new(&shell);
-        cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("V9_TERMINAL", "1");
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("cannot start {shell}: {e}"))?;
+        let cwd = start_dir(cwd);
+        let mut last = String::from("no shell found");
+        let mut spawned = None;
+        for (shell, args) in shell_candidates() {
+            let mut cmd = CommandBuilder::new(&shell);
+            cmd.args(&args);
+            cmd.cwd(&cwd);
+            if !cfg!(windows) {
+                cmd.env("TERM", "xterm-256color");
+            }
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("V9_TERMINAL", "1");
+            match pair.slave.spawn_command(cmd) {
+                Ok(c) => {
+                    spawned = Some(c);
+                    break;
+                }
+                Err(e) => last = format!("cannot start {}: {e}", shell.to_string_lossy()),
+            }
+        }
+        let mut child = spawned.ok_or(last)?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;

@@ -58,9 +58,31 @@ pub fn parse_patch(patch: &str) -> Vec<FileDiff> {
     files
 }
 
+/// Reads `@@ -a,b +c,d @@ context`: the first old line, the first new line and the text after the
+/// header (usually the enclosing function). A hunk that adds nothing starts after line `c`.
+pub fn hunk_start(header: &str) -> Option<(u32, u32, String)> {
+    let rest = header.strip_prefix("@@ -")?;
+    let (old, rest) = rest.split_once(" +")?;
+    let (new, ctx) = rest.split_once(" @@")?;
+    let first = |r: &str| r.split(',').next().and_then(|n| n.parse::<u32>().ok());
+    let count = |r: &str| r.split_once(',').and_then(|(_, n)| n.parse::<u32>().ok()).unwrap_or(1);
+    let c = first(new)?;
+    let c = if count(new) == 0 { c + 1 } else { c };
+    Some((first(old)?, c, ctx.trim().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_hunk_headers() {
+        assert_eq!(hunk_start("@@ -376,6 +376,7 @@ enum Action {"), Some((376, 376, "enum Action {".into())));
+        assert_eq!(hunk_start("@@ -1 +1,2 @@"), Some((1, 1, String::new())));
+        assert_eq!(hunk_start("@@ -0,0 +1,3 @@"), Some((0, 1, String::new())));
+        assert_eq!(hunk_start("@@ -4,2 +3,0 @@"), Some((4, 4, String::new())));
+        assert_eq!(hunk_start("not a header"), None);
+    }
 
     const PATCH: &str = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+two\n\
 diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex 3..0\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n\

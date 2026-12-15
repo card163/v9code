@@ -40,7 +40,7 @@ fn copy_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 /// Hands a path to the system: opens it with its default app, or shows it in the file manager.
-fn open_external(path: &Path, reveal: bool) {
+pub fn open_external(path: &Path, reveal: bool) {
     let mut cmd;
     if cfg!(target_os = "macos") {
         cmd = std::process::Command::new("open");

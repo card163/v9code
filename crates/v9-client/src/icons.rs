@@ -20,6 +20,10 @@ pub enum Icon {
     Sidebar,
     PaneRight,
     More,
+    /// Two arrows apart: make the side pane fill the window.
+    Expand,
+    /// Two arrows together: give the window back to the session.
+    Shrink,
     Folder,
     /// An opened folder: a project whose threads are showing.
     FolderOpen,
@@ -45,6 +49,8 @@ pub enum Icon {
     Plug,
     /// A square with a slash: slash commands.
     Slash,
+    /// A push pin: keep on top.
+    Pin,
     /// A git branch.
     Branch,
     Minus,
@@ -108,6 +114,18 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
         Icon::PaneRight => {
             p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
             line(p, &[at(3.0, -6.0), at(3.0, 6.0)], s);
+        }
+        Icon::Expand => {
+            line(p, &[at(1.5, -1.5), at(5.5, -5.5)], s);
+            line(p, &[at(1.5, -5.5), at(5.5, -5.5), at(5.5, -1.5)], s);
+            line(p, &[at(-1.5, 1.5), at(-5.5, 5.5)], s);
+            line(p, &[at(-1.5, 5.5), at(-5.5, 5.5), at(-5.5, 1.5)], s);
+        }
+        Icon::Shrink => {
+            line(p, &[at(5.5, -5.5), at(1.5, -1.5)], s);
+            line(p, &[at(5.5, -1.5), at(1.5, -1.5), at(1.5, -5.5)], s);
+            line(p, &[at(-5.5, 5.5), at(-1.5, 1.5)], s);
+            line(p, &[at(-5.5, 1.5), at(-1.5, 1.5), at(-1.5, 5.5)], s);
         }
         Icon::More => {
             for dx in [-5.0, 0.0, 5.0] {
@@ -228,6 +246,11 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(1.0, -3.5), at(-4.0, -3.5)], s);
             line(p, &[at(-1.0, -6.0), at(-4.0, -3.5), at(-1.0, -1.0)], s);
             line(p, &[at(1.0, 5.5), at(-3.0, 5.5)], s);
+        }
+        Icon::Pin => {
+            line(p, &[at(-2.5, -6.5), at(2.5, -6.5)], s);
+            line(p, &[at(-2.0, -6.5), at(-2.0, -1.5), at(-4.5, 1.0), at(4.5, 1.0), at(2.0, -1.5), at(2.0, -6.5)], s);
+            line(p, &[at(0.0, 1.0), at(0.0, 6.5)], s);
         }
         Icon::Slash => {
             line(p, &[at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0), at(-6.0, -6.0)], s);

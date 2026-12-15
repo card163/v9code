@@ -1021,6 +1021,9 @@ impl Scm {
         if let (Some((path, staged)), Some(diff)) = (&v.selected, &v.diff) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(path).strong());
+                let count = |k: Kind| diff.lines.iter().filter(|(l, _)| *l == k).count();
+                ui.label(RichText::new(format!("+{}", count(Kind::Add))).color(p.ok).strong());
+                ui.label(RichText::new(format!("-{}", count(Kind::Del))).color(p.bad).strong());
                 if *staged {
                     ui.label(RichText::new(tr("Staged changes")).small().color(p.weak));
                 }

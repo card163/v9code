@@ -30,6 +30,9 @@ pub struct Project {
     /// Further folders of the same project (the first one is `path`).
     #[serde(default)]
     pub extra: Vec<String>,
+    /// Kept at the top of the project list.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl Project {
