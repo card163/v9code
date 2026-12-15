@@ -388,6 +388,9 @@ enum Action {
     Compare(Compare),
     /// Opens the Changes panel on what one turn changed.
     ShowChanges(String),
+    /// One file of a turn's changes: the side pane shows just its diff.
+    ShowFile { checkpoint: String, path: String },
+    ClearFocus,
     Checkpoint(String),
     AskRestore { thread: String, id: String, label: String },
     ConfirmRestore,
@@ -512,6 +515,8 @@ pub struct App {
     terminal_open: bool,
     active: Pane,
     compare: Compare,
+    /// The one file the Changes tab shows, when it was opened from a file row.
+    focus_file: Option<String>,
     want_diff: bool,
     confirm_restore: Option<(String, String, String)>,
     /// Turns whose changes were undone from the conversation (checkpoint ids).
@@ -576,6 +581,7 @@ impl App {
             terminal_open: false,
             active: Pane::Changes,
             compare: Compare::default(),
+            focus_file: None,
             want_diff: false,
             confirm_restore: None,
             undone: Default::default(),
@@ -618,6 +624,9 @@ impl App {
                         Event::Done { thread, result: Ok(reason) } if reason != "cancelled" => Some(thread.clone()),
                         _ => None,
                     };
+                    if let Event::Completion { id, text, .. } = &e {
+                        self.code.completion_arrived(*id, text.clone());
+                    }
                     self.state.apply(e);
                     if let Some(id) = finished {
                         self.assist(&id);
@@ -767,9 +776,23 @@ impl App {
             Action::RefreshDiff => self.want_diff = true,
             Action::ShowChanges(id) => {
                 self.compare = Compare::Checkpoint(id);
+                self.focus_file = None;
                 self.show_tab(Pane::Changes);
             }
+            Action::ShowFile { checkpoint, path } => {
+                self.compare = Compare::Checkpoint(checkpoint);
+                self.focus_file = Some(path);
+                self.show_tab(Pane::Changes);
+                // an old conversation has no connection; the diff is read from the agent's machine
+                if let Some(id) = self.state.selected.clone() {
+                    if self.state.thread(&id).is_some_and(|t| !t.live && !t.connecting) && !self.reconnect.contains_key(&id) {
+                        self.reconnect.insert(id, (1, Instant::now()));
+                    }
+                }
+            }
+            Action::ClearFocus => self.focus_file = None,
             Action::Compare(c) => {
+                self.focus_file = None;
                 self.compare = c;
                 self.want_diff = true;
             }
@@ -950,8 +973,12 @@ impl App {
     }
 
     fn request_diff(&mut self) {
-        self.want_diff = false;
-        let Some(id) = self.state.selected.clone() else { return };
+        let Some(id) = self.state.selected.clone() else {
+            self.want_diff = false;
+            return;
+        };
+        // a thread that is still connecting is asked again once it is live
+        self.want_diff = self.state.thread(&id).is_some_and(|t| !t.live && (t.connecting || self.reconnect.contains_key(&id)));
         if self.state.thread(&id).is_some_and(|t| t.live) {
             self.backend.send(Cmd::Checkpoints { thread: id.clone() });
             let from = self.compare_id(&id);
@@ -1054,6 +1081,7 @@ impl App {
         }
         self.draft.text.clear();
         let images: Vec<acp::Image> = std::mem::take(&mut self.draft.images).into_iter().map(|p| p.image).collect();
+        self.state.push_pics(thread, images.iter().filter_map(attach::thumbnail).collect());
         // the thread shows "[Image #1]" where an image went, as Claude Code does
         let marks: Vec<String> = (1..=images.len()).map(|n| format!("[Image #{n}]")).collect();
         let shown = [marks.join(" "), text.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
@@ -1265,7 +1293,7 @@ impl App {
                             }
                         }
                         resp.context_menu(|ui| {
-                            ui.set_min_width(210.0);
+                            ui.set_width(200.0);
                             if menu_row(ui, Icon::Pin, if pinned { tr("Unpin") } else { tr("Pin") }, &p) {
                                 actions.push(Action::PinProject(id.clone()));
                                 ui.close();
@@ -1397,7 +1425,10 @@ impl App {
             }
             Some(pr) => {
                 let roots: Vec<std::path::PathBuf> = pr.roots().into_iter().map(std::path::PathBuf::from).collect();
-                ui.allocate_ui(egui::vec2(ui.available_width(), (ui.available_height() - 44.0).max(60.0)), |ui| self.code.explorer(ui, &roots, p));
+                let ctx = ui.ctx().clone();
+                self.scm.poll(&ctx);
+                let scm = &self.scm;
+                ui.allocate_ui(egui::vec2(ui.available_width(), (ui.available_height() - 44.0).max(60.0)), |ui| self.code.explorer(ui, &roots, scm, p));
             }
             None => {
                 ui.label(RichText::new(tr("Add a project to browse its files.")).color(p.weak));
@@ -1417,12 +1448,27 @@ impl App {
         egui::CentralPanel::default().frame(frame).show(ui, |ui| self.scm.panel(ui, &p));
     }
 
+    /// The connected agent that predicts code: the open thread's if it is live, else a live one of the
+    /// code project, else any live one.
+    fn completion_thread(&self) -> Option<String> {
+        let live = |t: &&crate::model::Thread| t.live;
+        let project = self.code.project.clone();
+        self.state.selected.as_ref().and_then(|id| self.state.thread(id)).filter(|t| t.live && (project.is_none() || t.project == project)).map(|t| t.id.clone())
+            .or_else(|| self.state.threads.iter().filter(live).find(|t| project.is_some() && t.project == project).map(|t| t.id.clone()))
+            .or_else(|| self.state.threads.iter().find(live).map(|t| t.id.clone()))
+    }
+
     /// Code mode, centre: the editor.
     fn code_panel(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         let roots: Vec<std::path::PathBuf> = self.code_project().map(|pr| pr.roots().into_iter().map(std::path::PathBuf::from).collect()).unwrap_or_default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 });
+        let thread = if self.state.inline_suggest { self.completion_thread() } else { None };
+        self.code.inline_on = thread.is_some();
         egui::CentralPanel::default().frame(frame).show(ui, |ui| self.code.editor(ui, &roots, &p));
+        if let (Some(thread), Some(r)) = (thread, self.code.completion_req.take()) {
+            self.backend.send(Cmd::Complete { thread, id: r.id, name: r.name, lang: r.lang, prefix: r.prefix, suffix: r.suffix });
+        }
         self.code.dialogs(ui.ctx(), &p);
     }
 
@@ -1521,6 +1567,7 @@ impl App {
         let id = id.to_string();
         let Some(t) = self.state.thread(&id) else { return };
         let p = theme::pal(ui);
+        let focus = self.focus_file.clone();
         {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1534,7 +1581,8 @@ impl App {
             });
             ui.add_space(4.0);
             if !t.live {
-                ui.label(RichText::new(tr("Send a message first: changes are read from the machine the agent runs on.")).color(p.weak));
+                let waiting = t.connecting || self.reconnect.contains_key(&id);
+                ui.label(RichText::new(if waiting { tr("connecting…") } else { tr("Send a message first: changes are read from the machine the agent runs on.") }).color(p.weak));
                 return;
             }
             let label_of = |c: &Compare| match c {
@@ -1592,14 +1640,28 @@ impl App {
                         ui.label(RichText::new(format!("-{r}")).color(p.bad).strong());
                     });
                     ui.add_space(4.0);
+                    if let Some(path) = &focus {
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(RichText::new(format!("\u{2039} {}", tr("All changes")))).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                actions.push(Action::ClearFocus);
+                            }
+                            ui.add(egui::Label::new(RichText::new(path).small().color(p.weak)).truncate());
+                        });
+                        if !d.files.iter().any(|f| &f.path == path) {
+                            ui.label(RichText::new(tr("No changes in this file.")).color(p.weak));
+                        }
+                    }
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        for f in &d.files {
-                            let open = d.files.len() <= 3 || d.files.first().is_some_and(|x| x.path == f.path) || d.files.get(1).is_some_and(|x| x.path == f.path);
+                        for f in d.files.iter().filter(|f| focus.as_deref().is_none_or(|x| x == f.path)) {
+                            let open = focus.is_some() || d.files.len() <= 3 || d.files.first().is_some_and(|x| x.path == f.path) || d.files.get(1).is_some_and(|x| x.path == f.path);
                             let state_id = ui.make_persistent_id(("file", &f.path));
                             let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, open);
                             egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 let mut state = state;
+                                if focus.is_some() {
+                                    state.set_open(true);
+                                }
                                 let header = ui.horizontal(|ui| {
                                     state.show_toggle_button(ui, icons::chevron_icon);
                                     {
@@ -2671,6 +2733,16 @@ impl App {
                                         self.dirty = true;
                                     }
                                 }
+                                "Editor" => {
+                                    let mut on = if self.state.inline_suggest { "on" } else { "off" }.to_string();
+                                    setting_row(ui, &p, tr("Predict code with the agent"), tr("Greys in the code the agent expects after the caret while you type; Tab takes it, Esc dismisses it. Needs a connected agent, and sends the code around the caret to it."), |ui| {
+                                        segmented(ui, &p, &mut on, &[("off", tr("Off")), ("on", tr("On"))]);
+                                    });
+                                    if (on == "on") != self.state.inline_suggest {
+                                        self.state.inline_suggest = on == "on";
+                                        self.dirty = true;
+                                    }
+                                }
                                 _ => {
                                     let mut lang = self.state.language.clone();
                                     setting_row(ui, &p, tr("Display language"), tr("Used for menus and messages in V9 Code."), |ui| {
@@ -2906,9 +2978,10 @@ struct SettingsPage {
     group: u8,
 }
 
-const SETTINGS_PAGES: [SettingsPage; 3] = [
+const SETTINGS_PAGES: [SettingsPage; 4] = [
     SettingsPage { title: "Connections", hint: "", icon: Icon::Terminal, group: 1 },
     SettingsPage { title: "Appearance", hint: "", icon: Icon::Sidebar, group: 2 },
+    SettingsPage { title: "Editor", hint: "", icon: Icon::Diff, group: 2 },
     SettingsPage { title: "Language", hint: "", icon: Icon::Gear, group: 2 },
 ];
 
@@ -3586,6 +3659,45 @@ fn format_elapsed(secs: u64) -> String {
     }
 }
 
+/// One picture of a sent message; decoded once and kept as a texture. Click to see it larger.
+fn pic_ui(ui: &mut egui::Ui, data: &str, col: f32) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    let key = ui.make_persistent_id(("sent-pic", h.finish()));
+    let cached = ui.ctx().data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(key));
+    let tex = match cached {
+        Some(t) => t,
+        None => {
+            use base64::Engine;
+            let t = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| attach::decode_bytes(&b).ok()).map(|img| ui.ctx().load_texture("sent-pic", img, egui::TextureOptions::LINEAR));
+            ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));
+            t
+        }
+    };
+    let Some(tex) = tex else { return };
+    let open_id = key.with("open");
+    let [w, h] = tex.size();
+    let scale = (col * 0.5 / w as f32).min(260.0 / h as f32).min(1.0);
+    let resp = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * scale, h as f32 * scale)).corner_radius(10).sense(egui::Sense::click()));
+    if resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
+    }
+    if ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) {
+        let mut open = true;
+        let screen = ui.ctx().content_rect().size();
+        let fit = ((screen.x * 0.8) / w as f32).min((screen.y * 0.8) / h as f32).min(1.5);
+        egui::Window::new("").id(open_id.with("win")).open(&mut open).collapsible(false).title_bar(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+            if ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * fit, h as f32 * fit)).sense(egui::Sense::click())).clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+            }
+        });
+        if !open {
+            ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+        }
+    }
+}
+
 fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32, undone: &std::collections::HashSet<String>) {
     match item {
         Item::User(t) => {
@@ -3597,6 +3709,15 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(2.0 * pad_x, 2.0 * pad_y), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 16, p.bubble);
                 ui.painter().galley(rect.min + egui::vec2(pad_x, pad_y), galley, p.text);
+            });
+        }
+        Item::Pics(pics) => {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for data in pics {
+                        pic_ui(ui, data, col);
+                    }
+                });
             });
         }
         Item::Agent(t) => markdown(ui, t),
@@ -3690,7 +3811,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 for f in &files[..shown] {
                     let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
                     ui.painter().rect_filled(rule, 0.0, p.line);
-                    egui::Frame::new().inner_margin(Margin::symmetric(14, 11)).show(ui, |ui| {
+                    let row = egui::Frame::new().inner_margin(Margin::symmetric(14, 11)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (dir, name) = f.path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n)).unwrap_or((String::new(), &f.path));
@@ -3710,6 +3831,13 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                             });
                         });
                     });
+                    let resp = ui.interact(row.response.rect, ui.make_persistent_id(("changed_file", checkpoint, &f.path)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(resp.rect, 0.0, p.text.gamma_multiply(0.05));
+                    }
+                    if resp.clicked() {
+                        actions.push(Action::ShowFile { checkpoint: checkpoint.clone(), path: f.path.clone() });
+                    }
                 }
                 if files.len() > FIRST {
                     let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
@@ -3742,19 +3870,22 @@ pub fn install_fonts(ctx: &egui::Context) {
         ("C:\\Windows\\Fonts\\msyh.ttc", 0, 0.0),
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2, 0.0),
     ];
-    let Some(data) = FACES.iter().find_map(|(path, index, shift)| {
+    let cjk = FACES.iter().find_map(|(path, index, shift)| {
         let mut d = FontData::from_owned(std::fs::read(path).ok()?);
         d.index = *index;
         d.tweak.y_offset_factor = *shift;
         Some(d)
-    }) else {
-        return;
-    };
+    });
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert("cjk".into(), Arc::new(data));
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("cjk".into());
+    if let Some(data) = cjk {
+        fonts.font_data.insert("cjk".into(), Arc::new(data));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("cjk".into());
+        }
     }
+    // file-type icons: VS Code's Seti icon font (MIT), addressed by private-use codepoints
+    fonts.font_data.insert("seti".into(), Arc::new(FontData::from_static(include_bytes!("../assets/seti/seti.ttf"))));
+    fonts.families.insert(FontFamily::Name(crate::code::SETI_FONT.into()), vec!["seti".into()]);
     ctx.set_fonts(fonts);
 }
 

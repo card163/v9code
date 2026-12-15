@@ -17,6 +17,24 @@ pub struct Encoded {
     pub size: [usize; 2],
 }
 
+/// The longest side of the copy kept in the conversation record.
+const THUMB_SIDE: u32 = 720;
+
+/// A small JPEG (base64) of a sent image, kept in the thread so it can be shown again later.
+pub fn thumbnail(img: &acp::Image) -> Option<String> {
+    let bytes = STANDARD.decode(&img.data).ok()?;
+    let mut rgb = image::load_from_memory(&bytes).ok()?.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let long = w.max(h);
+    if long > THUMB_SIDE {
+        let (nw, nh) = ((w * THUMB_SIDE / long).max(1), (h * THUMB_SIDE / long).max(1));
+        rgb = imageops::resize(&rgb, nw, nh, imageops::FilterType::Triangle);
+    }
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82).encode_image(&rgb).ok()?;
+    Some(STANDARD.encode(out))
+}
+
 /// The largest file taken from a drop.
 const MAX_FILE: u64 = 30 << 20;
 
@@ -67,6 +85,14 @@ pub fn encode(img: &egui::ColorImage) -> Result<Encoded, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_is_a_small_jpeg_that_decodes_again() {
+        let big = egui::ColorImage::filled([3000, 1500], egui::Color32::from_rgb(200, 50, 50));
+        let t = thumbnail(&encode(&big).unwrap().image).unwrap();
+        let img = decode_bytes(&STANDARD.decode(t).unwrap()).unwrap();
+        assert_eq!(img.size, [720, 360]);
+    }
 
     #[test]
     fn encodes_png_and_scales_down_large_images() {

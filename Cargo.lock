@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "v9-client"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "arboard",
  "base64",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "v9-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64",
  "futures-util",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "v9-proxy"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "futures-util",
  "serde",

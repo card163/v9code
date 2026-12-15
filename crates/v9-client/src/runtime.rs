@@ -48,6 +48,9 @@ pub enum Cmd {
     /// Asks the agent, in a side session that stays out of the conversation, for a title (the
     /// first turn only) and a guess at what the user will say next. Answered with `Event::Assist`.
     Assist { thread: String, user: String, agent: String, want_title: bool },
+    /// Asks the agent, in its own side session, what code follows the caret. A newer ask makes an
+    /// older one that is still running stale. Answered with `Event::Completion`.
+    Complete { thread: String, id: u64, name: String, lang: String, prefix: String, suffix: String },
 }
 
 #[derive(Debug)]
@@ -64,6 +67,7 @@ enum ThreadCmd {
     Cancel,
     Answer(String, Option<String>),
     Assist { user: String, agent: String, want_title: bool },
+    Complete { id: u64, name: String, lang: String, prefix: String, suffix: String },
 }
 
 pub struct Backend {
@@ -119,6 +123,11 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Assist { thread, user, agent, want_title } => {
                 if let Some(t) = threads.get(&thread) {
                     let _ = t.send(ThreadCmd::Assist { user, agent, want_title });
+                }
+            }
+            Cmd::Complete { thread, id, name, lang, prefix, suffix } => {
+                if let Some(t) = threads.get(&thread) {
+                    let _ = t.send(ThreadCmd::Complete { id, name, lang, prefix, suffix });
                 }
             }
             Cmd::Checkpoints { ref thread }
@@ -250,6 +259,8 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
     let side: Arc<tokio::sync::Mutex<Option<String>>> = Arc::new(tokio::sync::Mutex::new(None));
     let side_text: Arc<std::sync::Mutex<HashMap<String, String>>> = Arc::default();
 
+    let comp = Arc::new(CompSide::default());
+
     let shells = Arc::new(Shells::default());
     let agent_terms = Arc::new(AgentTerms::default());
     let prompt = |text: String, images: Vec<acp::Image>| {
@@ -348,6 +359,20 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                         }
                     });
                 }
+                Some(ThreadCmd::Complete { id, name, lang, prefix, suffix }) => {
+                    // the newest ask wins: stop the one still running for the side session
+                    comp.latest.store(id, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(old) = comp.current.lock().unwrap().clone() {
+                        client.notify("session/cancel", json!({"sessionId": old}));
+                    }
+                    let (client, emit, thread, cwd, comp, side_text) = (client.clone(), emit.clone(), thread.clone(), cwd.clone(), comp.clone(), side_text.clone());
+                    tokio::spawn(async move {
+                        let prompt = completion_prompt(&name, &lang, &prefix, &suffix);
+                        if let Some(reply) = comp_ask(&client, &cwd, &comp, &side_text, id, &prompt).await {
+                            emit.event(Event::Completion { thread, id, text: clean_completion(&reply, &prefix) });
+                        }
+                    });
+                }
                 Some(ThreadCmd::Cancel) => client.notify("session/cancel", json!({"sessionId": session})),
                 Some(ThreadCmd::Answer(req, option)) => {
                     if let Some(id) = asking.remove(&req) {
@@ -439,6 +464,74 @@ async fn side_ask(client: &AcpClient, cwd: &str, side: &tokio::sync::Mutex<Optio
     text.lock().unwrap().remove(&id)
 }
 
+/// The side session code completion uses (apart from the one for titles, so the two never wait
+/// for each other), and which ask is the newest.
+#[derive(Default)]
+struct CompSide {
+    /// The session id and how many asks it has answered; it is replaced now and then so its
+    /// history stays short.
+    slot: tokio::sync::Mutex<(Option<String>, u32)>,
+    /// The session id, readable without waiting for an ask that is running.
+    current: std::sync::Mutex<Option<String>>,
+    latest: std::sync::atomic::AtomicU64,
+}
+
+const COMP_SESSION_ASKS: u32 = 12;
+
+/// `None` when the ask went stale, or the agent failed.
+async fn comp_ask(client: &AcpClient, cwd: &str, comp: &CompSide, text: &std::sync::Mutex<HashMap<String, String>>, id: u64, prompt: &str) -> Option<String> {
+    use std::sync::atomic::Ordering;
+    let mut slot = comp.slot.lock().await;
+    if comp.latest.load(Ordering::SeqCst) != id {
+        return None;
+    }
+    if slot.0.is_none() || slot.1 >= COMP_SESSION_ASKS {
+        let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.ok()?;
+        *slot = (Some(s["sessionId"].as_str()?.to_string()), 0);
+        *comp.current.lock().unwrap() = slot.0.clone();
+    }
+    let sid = slot.0.clone()?;
+    slot.1 += 1;
+    text.lock().unwrap().remove(&sid);
+    let stop = client.request("session/prompt", acp::prompt_params(&sid, prompt)).await.ok().and_then(|r| r["stopReason"].as_str().map(str::to_string));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let reply = text.lock().unwrap().remove(&sid);
+    if stop.as_deref() == Some("cancelled") || comp.latest.load(Ordering::SeqCst) != id {
+        return None;
+    }
+    reply
+}
+
+/// What to ask for: the code that goes at the caret, and nothing else.
+fn completion_prompt(name: &str, lang: &str, prefix: &str, suffix: &str) -> String {
+    format!(
+        "You are a code completion engine inside an editor. Do not use any tools and do not touch any files. \
+Continue the {lang} file `{name}` at the marker <CURSOR>. Reply with ONLY the text to insert at the marker: no explanation, no markdown fences, \
+do not repeat code that is already there, match the indentation and style, at most 8 lines. If nothing sensible follows, reply with nothing.\n\n{prefix}<CURSOR>{suffix}"
+    )
+}
+
+/// Takes the code out of the agent's answer: no fences, no echo of the text before the caret,
+/// at most eight lines.
+fn clean_completion(reply: &str, prefix: &str) -> String {
+    let mut t = reply.trim_matches('\n').to_string();
+    if t.trim_start().starts_with("```") {
+        let body = t.trim_start().trim_start_matches('`');
+        let body = body.split_once('\n').map_or("", |(_, rest)| rest);
+        t = body.split("```").next().unwrap_or("").trim_matches('\n').to_string();
+    }
+    t = t.replace("<CURSOR>", "");
+    // the agent sometimes starts again from the line the caret is on
+    let line_start = prefix.rsplit('\n').next().unwrap_or("");
+    if !line_start.trim().is_empty() {
+        if let Some(rest) = t.strip_prefix(line_start) {
+            t = rest.to_string();
+        }
+    }
+    let lines: Vec<&str> = t.lines().take(8).collect();
+    lines.join("\n").trim_end().to_string()
+}
+
 fn checkpoint_row(c: &git::Checkpoint) -> CheckpointRow {
     CheckpointRow { id: c.id.clone(), label: c.label.clone(), time: c.time }
 }
@@ -519,6 +612,18 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_answers_are_cleaned() {
+        assert_eq!(clean_completion("```php\n$a = 1;\n```", "    "), "$a = 1;");
+        assert_eq!(clean_completion("curl_exec($curl);", "    curl_"), "curl_exec($curl);");
+        assert_eq!(clean_completion("    curl_exec($curl);", "    curl_"), "exec($curl);");
+        let long: String = (1..=12).map(|n| format!("l{n}\n")).collect();
+        assert_eq!(clean_completion(&long, "").lines().count(), 8);
+        assert_eq!(clean_completion("\n\n", ""), "");
+        let p = completion_prompt("a.php", "PHP", "foo(", ")");
+        assert!(p.contains("foo(<CURSOR>)") && p.contains("a.php"));
+    }
 
     #[test]
     fn assist_answer_is_parsed() {

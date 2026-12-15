@@ -3,6 +3,7 @@
 pub mod attach;
 pub mod check;
 pub mod code;
+pub mod complete;
 pub mod diffview;
 pub mod edit;
 pub mod i18n;
@@ -11,6 +12,7 @@ pub mod local;
 pub mod model;
 pub mod runtime;
 pub mod scm;
+mod seti_map;
 pub mod store;
 pub mod terminal;
 pub mod termview;

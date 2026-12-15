@@ -65,67 +65,29 @@ pub fn open_external(path: &Path, reveal: bool) {
     let _ = cmd.spawn();
 }
 
-/// The badge for a file: a short label and a colour chosen from its name or extension.
-fn file_badge(name: &str) -> Option<(&'static str, egui::Color32)> {
-    let c = |r, g, b| egui::Color32::from_rgb(r, g, b);
+/// The Seti glyph for a file: its character in the bundled icon font and its colour, found the
+/// way VS Code does: by exact file name, then by the longest dotted suffix (`d.ts` before `ts`).
+fn seti_icon(name: &str, dark: bool) -> (char, egui::Color32) {
+    use crate::seti_map::{BY_EXT, BY_NAME, DEFAULT};
     let lower = name.to_lowercase();
-    match lower.as_str() {
-        "cargo.toml" | "cargo.lock" => return Some(("C", c(0xde, 0xa5, 0x84))),
-        ".gitignore" | ".gitattributes" | ".gitmodules" => return Some(("G", c(0xf0, 0x50, 0x33))),
-        "license" | "license.md" | "license.txt" | "licence" => return Some(("L", c(0xe5, 0xc0, 0x7b))),
-        "readme" | "readme.md" | "readme.txt" => return Some(("i", c(0x42, 0xa5, 0xf5))),
-        "dockerfile" => return Some(("D", c(0x2a, 0x9d, 0xf4))),
-        "makefile" => return Some(("M", c(0x8d, 0x9b, 0xa8))),
-        _ => {}
-    }
-    let ext = lower.rsplit_once('.')?.1;
-    Some(match ext {
-        "rs" => ("R", c(0xde, 0x7a, 0x4a)),
-        "js" | "mjs" | "cjs" => ("JS", c(0xf1, 0xd8, 0x4b)),
-        "jsx" => ("JSX", c(0x61, 0xda, 0xfb)),
-        "ts" => ("TS", c(0x3b, 0x8e, 0xea)),
-        "tsx" => ("TSX", c(0x3b, 0x8e, 0xea)),
-        "json" | "jsonc" => ("{}", c(0xe5, 0xc0, 0x7b)),
-        "toml" | "ini" | "cfg" | "conf" => ("⚙", c(0x9d, 0xa5, 0xb4)),
-        "yml" | "yaml" => ("Y", c(0xc4, 0x6a, 0x7a)),
-        "md" | "markdown" => ("MD", c(0x5b, 0xa8, 0xe0)),
-        "txt" | "log" => ("T", c(0x9d, 0xa5, 0xb4)),
-        "html" | "htm" => ("<>", c(0xe4, 0x4d, 0x26)),
-        "css" => ("#", c(0x56, 0x9c, 0xd6)),
-        "scss" | "sass" | "less" => ("S", c(0xcd, 0x67, 0x99)),
-        "py" => ("Py", c(0x4b, 0x8b, 0xbe)),
-        "java" => ("J", c(0xe0, 0x6c, 0x3c)),
-        "php" => ("php", c(0x8e, 0x93, 0xd6)),
-        "go" => ("Go", c(0x4f, 0xc3, 0xd9)),
-        "c" | "h" => ("C", c(0x59, 0x9e, 0xd8)),
-        "cpp" | "cc" | "hpp" => ("C+", c(0x59, 0x9e, 0xd8)),
-        "sh" | "bash" | "zsh" => (">_", c(0x8f, 0xc2, 0x6a)),
-        "sql" => ("DB", c(0xc9, 0x8a, 0xd8)),
-        "xml" | "svg" => ("<>", c(0xe0, 0x9b, 0x4a)),
-        "lock" => ("🔒", c(0x9d, 0xa5, 0xb4)),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp" => ("▣", c(0xa0, 0x7e, 0xd8)),
-        _ => return None,
-    })
+    let find = |table: &'static [(&'static str, char, u32, u32)], key: &str| table.binary_search_by(|e| e.0.cmp(key)).ok().map(|i| (table[i].1, table[i].2, table[i].3));
+    let hit = find(BY_NAME, &lower).or_else(|| {
+        lower.match_indices('.').find_map(|(i, _)| find(BY_EXT, &lower[i + 1..]))
+    });
+    let (ch, dk, lt) = hit.unwrap_or(DEFAULT);
+    let rgb = if dark { dk } else { lt };
+    (ch, egui::Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
 }
 
-/// Paints the icon for a file of this name, centred on `c`: a coloured badge for a known type,
-/// a plain page for any other.
+/// Paints the icon for a file of this name, centred on `c`, with the glyph VS Code's Seti theme
+/// uses for that kind of file.
 pub(crate) fn paint_file_icon(painter: &egui::Painter, name: &str, c: egui::Pos2, p: &Palette) {
-    let Some((label, color)) = file_badge(name) else {
-        icons::paint(painter, Icon::File, egui::Rect::from_center_size(c, egui::vec2(15.0, 15.0)), p.weak);
-        return;
-    };
-    // glyphs the UI font may lack are drawn as a plain page instead
-    let label = if label.chars().all(|ch| ch.is_ascii()) { label } else { "" };
-    if label.is_empty() {
-        icons::paint(painter, Icon::File, egui::Rect::from_center_size(c, egui::vec2(15.0, 15.0)), color);
-        return;
-    }
-    let rect = egui::Rect::from_center_size(c, egui::vec2(16.0, 13.0));
-    painter.rect_filled(rect, 3.0, color.gamma_multiply(0.22));
-    let size = if label.chars().count() >= 3 { 7.0 } else { 8.5 };
-    painter.text(c, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(size), color);
+    let (ch, color) = seti_icon(name, p.bg.r() < 128);
+    painter.text(c, egui::Align2::CENTER_CENTER, ch, egui::FontId::new(16.0, egui::FontFamily::Name(SETI_FONT.into())), color);
 }
+
+/// Name of the font family that holds the Seti file icons.
+pub const SETI_FONT: &str = "seti";
 
 /// The entries of a folder: folders first, then files, each sorted by name without regard to case.
 /// `.git` and `.DS_Store` are left out.
@@ -313,7 +275,7 @@ impl Lang {
         }
     }
 
-    fn keywords(self) -> &'static [&'static str] {
+    pub(crate) fn keywords(self) -> &'static [&'static str] {
         match self {
             Lang::Rust => &[
                 "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self",
@@ -601,6 +563,50 @@ pub struct CodeView {
     /// Character offset to bring into view, and a selection to make.
     jump: Option<usize>,
     select: Option<(usize, usize)>,
+    /// The open completion list.
+    sugg: Option<crate::complete::Suggest>,
+    /// Predicted code after the caret (needs an agent): switched on by the window, asked for through `completion_req`.
+    pub inline_on: bool,
+    pub completion_req: Option<CompletionReq>,
+    gh: GhostState,
+}
+
+/// The agent's prediction of what follows the caret, shown greyed in until it is taken (Tab),
+/// dismissed (Esc) or typed over.
+#[derive(Debug, Clone, PartialEq)]
+struct Ghost {
+    /// Where it goes (character offset); it shows only while the caret is there.
+    at: usize,
+    text: String,
+}
+
+/// What the editor asks the agent for; the window sends it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionReq {
+    pub id: u64,
+    pub name: String,
+    pub lang: String,
+    pub prefix: String,
+    pub suffix: String,
+}
+
+/// How long the user must stop typing before the agent is asked, in seconds.
+const GHOST_IDLE: f64 = 0.7;
+
+#[derive(Default)]
+struct GhostState {
+    path: PathBuf,
+    ghost: Option<Ghost>,
+    /// Text length and caret of the last frame, to see what changed.
+    key: (usize, usize),
+    len: usize,
+    /// When the text or caret last changed (seconds), and whether it was an edit.
+    since: f64,
+    edited: bool,
+    /// The state a request was already sent for, and the request that may still be answered.
+    sent: Option<(usize, usize)>,
+    pending: Option<u64>,
+    next_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -647,6 +653,16 @@ impl CodeView {
         self.extras_file = self.tabs.first().map(|t| t.path.clone());
     }
 
+    /// The agent's answer to a `CompletionReq`; ignored when the user has typed on since.
+    pub fn completion_arrived(&mut self, id: u64, text: String) {
+        if self.gh.pending == Some(id) {
+            self.gh.pending = None;
+            if !text.trim().is_empty() {
+                self.gh.ghost = Some(Ghost { at: self.gh.key.1, text });
+            }
+        }
+    }
+
     pub fn refresh(&mut self) {
         self.listings.clear();
     }
@@ -681,14 +697,14 @@ impl CodeView {
 
     /// The explorer: the folder tree of each project folder, rows that open files. With one folder
     /// its entries sit at the top; with several, each folder is a row that folds open and shut.
-    pub fn explorer(&mut self, ui: &mut egui::Ui, roots: &[PathBuf], p: &Palette) {
+    pub fn explorer(&mut self, ui: &mut egui::Ui, roots: &[PathBuf], scm: &crate::scm::Scm, p: &Palette) {
         let active = self.tabs.get(self.active).map(|t| t.path.clone());
         self.roots = roots.to_vec();
         let mut open: Option<PathBuf> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             if let [root] = roots {
-                self.tree(ui, root, 0, &active, &mut open, p);
+                self.tree(ui, root, 0, &active, &mut open, scm, p);
                 return;
             }
             for root in roots {
@@ -705,7 +721,7 @@ impl CodeView {
                     self.collapsed_roots.insert(root.clone());
                 }
                 if !shut {
-                    self.tree(ui, root, 1, &active, &mut open, p);
+                    self.tree(ui, root, 1, &active, &mut open, scm, p);
                 }
             }
         });
@@ -714,7 +730,7 @@ impl CodeView {
         }
     }
 
-    fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, active: &Option<PathBuf>, open: &mut Option<PathBuf>, p: &Palette) {
+    fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, active: &Option<PathBuf>, open: &mut Option<PathBuf>, scm: &crate::scm::Scm, p: &Palette) {
         let entries = self.listings.entry(dir.to_path_buf()).or_insert_with(|| list_dir(dir)).clone();
         for e in entries {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 26.0), egui::Sense::click());
@@ -733,7 +749,25 @@ impl CodeView {
             if !e.dir {
                 paint_file_icon(ui.painter(), &e.name, egui::pos2(x + 8.0, rect.center().y), p);
             }
-            ui.painter().text(egui::pos2(x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+            let deco = scm.decoration(&e.path, e.dir);
+            let dark = p.bg.r() < 128;
+            let name_color = deco.map_or(p.text, |(k, _)| k.color(dark));
+            let clip = ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - if deco.is_some() { 22.0 } else { 4.0 }, rect.max.y)));
+            clip.text(egui::pos2(x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::TextStyle::Body.resolve(ui.style()), name_color);
+            if let Some((k, letter)) = deco {
+                let c = k.color(dark);
+                match letter {
+                    // a file: its status letter
+                    Some(l) if k != crate::scm::Deco::Ignored => {
+                        ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, l, egui::FontId::proportional(12.0), c);
+                    }
+                    // a folder with changes inside: a dot, as VS Code draws
+                    None if k != crate::scm::Deco::Ignored => {
+                        ui.painter().circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 3.0, c.gamma_multiply(0.7));
+                    }
+                    _ => {}
+                }
+            }
             if resp.clicked() {
                 if e.dir {
                     if !self.expanded.remove(&e.path) {
@@ -808,7 +842,7 @@ impl CodeView {
                 self.paste_into(&dir);
             }
             if e.dir && self.expanded.contains(&e.path) {
-                self.tree(ui, &e.path, depth + 1, active, open, p);
+                self.tree(ui, &e.path, depth + 1, active, open, scm, p);
             }
         }
     }
@@ -909,7 +943,10 @@ impl CodeView {
         if let Some(n) = &self.notice {
             ui.label(RichText::new(n).color(p.bad));
         }
-        let Some(file) = self.tabs.get_mut(self.active) else {
+        // other tabs of the same language feed the word suggestions
+        let split = self.active.min(self.tabs.len());
+        let (head, tail) = self.tabs.split_at_mut(split);
+        let Some((file, rest)) = tail.split_first_mut() else {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() / 3.0).max(20.0));
                 ui.label(RichText::new(tr("Open a file from the explorer")).color(p.weak).size(16.0));
@@ -918,6 +955,7 @@ impl CodeView {
             });
             return;
         };
+        let others: Vec<&str> = head.iter().chain(rest.iter()).filter(|t| t.lang == file.lang).map(|t| t.text.as_str()).collect();
         // path under the tabs: project-relative, split into its parts
         let rel = roots.iter().find_map(|r| file.path.strip_prefix(r).ok()).unwrap_or(&file.path).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "  ›  ");
         ui.add_space(2.0);
@@ -1141,6 +1179,70 @@ impl CodeView {
                 multi_changed = true;
             }
         }
+        // ---- completion: keys for the open list, and what triggers one
+        let mut gh = std::mem::take(&mut self.gh);
+        let inline_on = self.inline_on;
+        let mut req_out: Option<CompletionReq> = None;
+        let mut sugg = self.sugg.take();
+        let (invoke, typed) = if focused && self.extras.is_empty() {
+            ui.input_mut(|i| {
+                let invoke = i.consume_key(Modifiers::CTRL, Key::Space);
+                let typed = i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t.chars().last().is_some_and(crate::complete::is_word_char)));
+                (invoke, typed)
+            })
+        } else {
+            (false, false)
+        };
+        let mut chosen = None;
+        if let Some(s) = sugg.as_mut() {
+            if focused && self.extras.is_empty() {
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    s.items.clear();
+                } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                    s.step(true);
+                } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                    s.step(false);
+                } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter)) {
+                    chosen = Some(s.sel);
+                }
+            }
+            // a click on a row (the rows are where they were drawn last frame)
+            if let Some(pos) = ui.input(|i| if i.pointer.primary_pressed() { i.pointer.interact_pos() } else { None }) {
+                if let Some((i, _)) = s.rows.iter().find(|(_, r)| r.contains(pos)) {
+                    chosen = Some(*i);
+                }
+            }
+        }
+        sugg.take_if(|s| s.items.is_empty());
+        if let Some((i, s)) = chosen.and_then(|i| sugg.take().map(|s| (i, s))) {
+            if let Some(item) = s.items.get(i) {
+                let at = crate::complete::accept(&mut file.text, s.start, prim.head.max(s.start), &item.label);
+                prim = Sel::at(at);
+                state_changed = true;
+                ctx.memory_mut(|m| m.request_focus(edit_id));
+            }
+        }
+        // the greyed prediction: Tab takes it, Esc dismisses it
+        if sugg.is_none() && focused && self.extras.is_empty() {
+            if let Some(g) = gh.ghost.clone().filter(|g| g.at == prim.head && prim.is_empty()) {
+                let take = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+                let drop_it = !take && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                if take {
+                    let at = crate::complete::accept(&mut file.text, g.at, g.at, &g.text);
+                    prim = Sel::at(at);
+                    state_changed = true;
+                    gh.ghost = None;
+                    // taking it is not typing: do not ask for the next one at once
+                    gh.key = (file.text.len(), at);
+                    gh.len = file.text.len();
+                    gh.edited = false;
+                }
+                if drop_it {
+                    gh.ghost = None;
+                    gh.edited = false;
+                }
+            }
+        }
         if state_changed || multi_changed {
             state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(prim.anchor), CCursor::new(prim.head))));
             state.store(&ctx, edit_id);
@@ -1236,6 +1338,11 @@ impl CodeView {
         let matches = &self.matches;
         let diags = &diags;
         let extras = &mut self.extras;
+        let sugg_ref = &mut sugg;
+        let gh_ref = &mut gh;
+        let req_ref = &mut req_out;
+        let now = ui.input(|i| i.time);
+        let others = &others;
         let mut new_cursor = None;
         let mut area = egui::ScrollArea::both().id_salt(("code_text", file.path.clone())).auto_shrink([false, false]);
         if let Some(y) = self.scroll_to.take() {
@@ -1267,6 +1374,102 @@ impl CodeView {
                     .show(ui);
                 let offset = out.galley_pos.to_vec2();
                 let total = file.text.chars().count();
+                // completion: open on typing, refilter as the word changes, close when the caret leaves it
+                let caret_now = out.cursor_range.filter(|r| r.is_empty()).map(|r| r.primary.index.0);
+                match caret_now {
+                    Some(c) if extras.is_empty() && out.response.has_focus() => {
+                        if let Some(s) = sugg_ref.as_mut() {
+                            if !s.update(&file.text, c) {
+                                *sugg_ref = None;
+                            }
+                        } else if typed || invoke {
+                            *sugg_ref = crate::complete::Suggest::open(&file.text, c, file.lang.keywords(), others, invoke);
+                        }
+                    }
+                    _ => *sugg_ref = None,
+                }
+                if let (Some(s), Some(c)) = (sugg_ref.as_mut(), caret_now) {
+                    let at = out.galley.pos_from_cursor(CCursor::new(c)).translate(offset);
+                    paint_suggest(ui.ctx(), s, at, p);
+                }
+                // the predicted code: follow what the user does, ask when they pause, show what comes back
+                let (len, c) = (file.text.len(), caret_now);
+                if gh_ref.path != file.path {
+                    let next_id = gh_ref.next_id;
+                    *gh_ref = GhostState { path: file.path.clone(), key: (len, c.unwrap_or(0)), len, since: now, next_id, ..Default::default() };
+                }
+                match c {
+                    Some(c) if extras.is_empty() && out.response.has_focus() => {
+                        if (len, c) != gh_ref.key {
+                            let edited = len != gh_ref.len;
+                            // typing what the prediction starts with keeps it, minus the typed part
+                            let typed_on = edited && len == gh_ref.len + 1 && c == gh_ref.key.1 + 1;
+                            let ch = file.text.chars().nth(c.wrapping_sub(1));
+                            if let (Some(g), true, Some(ch)) = (gh_ref.ghost.as_mut(), typed_on, ch) {
+                                if g.at + 1 == c && g.text.starts_with(ch) {
+                                    g.text.drain(..ch.len_utf8());
+                                    g.at = c;
+                                } else {
+                                    gh_ref.ghost = None;
+                                }
+                            } else {
+                                gh_ref.ghost = None;
+                            }
+                            if gh_ref.ghost.as_ref().is_some_and(|g| g.text.is_empty()) {
+                                gh_ref.ghost = None;
+                            }
+                            gh_ref.pending = None;
+                            gh_ref.sent = None;
+                            gh_ref.edited = edited && gh_ref.ghost.is_none();
+                            gh_ref.key = (len, c);
+                            gh_ref.len = len;
+                            gh_ref.since = now;
+                        }
+                        if sugg_ref.is_some() {
+                            gh_ref.ghost = None;
+                        }
+                        let rest_blank = file.text.chars().skip(c).take_while(|ch| *ch != '\n').all(char::is_whitespace);
+                        if inline_on && gh_ref.edited && gh_ref.ghost.is_none() && sugg_ref.is_none() && rest_blank && gh_ref.sent != Some((len, c)) && len < 200_000 {
+                            if now - gh_ref.since >= GHOST_IDLE {
+                                let byte = |n: usize| file.text.char_indices().nth(n).map_or(file.text.len(), |(b, _)| b);
+                                let at = byte(c);
+                                let head = &file.text[..at];
+                                let tail = &file.text[at..];
+                                let from = head.rmatch_indices('\n').nth(80).map_or(0, |(i, _)| i + 1);
+                                let to = tail.match_indices('\n').nth(30).map_or(tail.len(), |(i, _)| i);
+                                gh_ref.next_id += 1;
+                                gh_ref.pending = Some(gh_ref.next_id);
+                                gh_ref.sent = Some((len, c));
+                                *req_ref = Some(CompletionReq { id: gh_ref.next_id, name: file.name(), lang: file.lang.label().to_string(), prefix: head[from..].to_string(), suffix: tail[..to].to_string() });
+                            } else {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(GHOST_IDLE - (now - gh_ref.since) + 0.02));
+                            }
+                        }
+                    }
+                    _ => {
+                        gh_ref.ghost = None;
+                        gh_ref.pending = None;
+                    }
+                }
+                if let (Some(g), Some(c)) = (gh_ref.ghost.as_ref(), caret_now) {
+                    if g.at == c && sugg_ref.is_none() {
+                        let at = out.galley.pos_from_cursor(CCursor::new(c)).translate(offset);
+                        let row_h = at.height();
+                        let grey = p.weak.gamma_multiply(0.85);
+                        let lines: Vec<&str> = g.text.split('\n').collect();
+                        let width = |l: &str| ui.fonts_mut(|f| f.glyph_width(&font, 'm')) * l.chars().count() as f32;
+                        if lines.len() > 1 {
+                            // lines below the caret cover the text that is there, as a preview
+                            let w = lines[1..].iter().map(|l| width(l)).fold(0.0, f32::max) + 8.0;
+                            let r = egui::Rect::from_min_size(egui::pos2(offset.x, at.top() + row_h), egui::vec2(w, row_h * (lines.len() - 1) as f32));
+                            ui.painter().rect_filled(r, 0.0, p.bg);
+                        }
+                        for (n, l) in lines.iter().enumerate() {
+                            let x = if n == 0 { at.left() } else { offset.x };
+                            ui.painter().text(egui::pos2(x, at.top() + row_h * n as f32), egui::Align2::LEFT_TOP, l, font.clone(), grey);
+                        }
+                    }
+                }
                 let mut starts = vec![0usize];
                 if !extras.is_empty() || !matches.is_empty() || !diags.is_empty() {
                     starts.extend(file.text.chars().enumerate().filter(|(_, c)| *c == '\n').map(|(i, _)| i + 1));
@@ -1343,6 +1546,11 @@ impl CodeView {
                 }
             });
         });
+        self.sugg = sugg;
+        self.gh = gh;
+        if req_out.is_some() {
+            self.completion_req = req_out;
+        }
         self.scroll = (sa.state.clamped_offset().y, sa.inner_rect.height(), sa.content_size.y);
         if let Some(c) = new_cursor {
             self.cursor = c;
@@ -1512,6 +1720,47 @@ impl CodeView {
 }
 
 /// The boxes covering characters `lo..hi` of the text, one per line (the text is never wrapped).
+/// The suggestion list under (or, near the bottom of the window, above) the caret.
+fn paint_suggest(ctx: &egui::Context, s: &mut crate::complete::Suggest, caret: egui::Rect, p: &Palette) {
+    const ROW: f32 = 22.0;
+    const SHOWN: usize = 8;
+    let shown = s.items.len().min(SHOWN);
+    let first = (s.sel + 1).saturating_sub(SHOWN).min(s.items.len().saturating_sub(shown));
+    let height = shown as f32 * ROW + 12.0;
+    let below = caret.bottom() + 2.0;
+    let y = if below + height > ctx.content_rect().bottom() && caret.top() - height > 0.0 { caret.top() - height - 2.0 } else { below };
+    let mut rows = Vec::new();
+    egui::Area::new(egui::Id::NULL.with("code_suggest")).order(egui::Order::Foreground).fixed_pos(egui::pos2(caret.left(), y)).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).inner_margin(Margin::same(4)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_width(300.0);
+            let font = egui::FontId::monospace(13.0);
+            for (idx, item) in s.items.iter().enumerate().skip(first).take(shown) {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
+                if idx == s.sel {
+                    ui.painter().rect_filled(rect, 4.0, p.accent.gamma_multiply(0.28));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, p.bubble);
+                }
+                let mut job = egui::text::LayoutJob::default();
+                for (i, ch) in item.label.chars().enumerate() {
+                    let marked = item.marks.contains(&i);
+                    job.append(&ch.to_string(), 0.0, egui::TextFormat { font_id: font.clone(), color: if marked { p.accent } else { p.text }, ..Default::default() });
+                }
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                ui.painter().galley(egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+                let tag = match item.kind {
+                    crate::complete::Kind::Keyword => tr("keyword"),
+                    crate::complete::Kind::Word => tr("word"),
+                };
+                ui.painter().text(egui::pos2(rect.right() - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, tag, egui::FontId::proportional(11.0), p.weak);
+                rows.push((idx, rect));
+            }
+        });
+    });
+    s.rows = rows;
+}
+
 fn range_rects(galley: &egui::Galley, starts: &[usize], lo: usize, hi: usize, total: usize) -> Vec<egui::Rect> {
     if lo >= hi || starts.is_empty() {
         return Vec::new();
@@ -1534,6 +1783,17 @@ fn range_rects(galley: &egui::Galley, starts: &[usize], lo: usize, hi: usize, to
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seti_icons_by_name_and_suffix() {
+        let g = |n: &str| seti_icon(n, true).0;
+        assert_eq!(g("main.rs"), g("lib.RS"));
+        assert_ne!(g("main.rs"), g("notes.unknownext"));
+        assert_eq!(g("notes.unknownext"), g("no_extension"));
+        assert_eq!(g("logo.svg"), g("a.b.svg"));
+        assert_eq!(g(".gitignore"), g(".dockerignore"));
+        assert_eq!(g("v9.png"), g("assets/icon.PNG".rsplit('/').next().unwrap()));
+    }
 
     fn kinds(text: &str, lang: Lang) -> Vec<(&str, Kind)> {
         tokens(text, lang).into_iter().map(|(s, e, k)| (&text[s..e], k)).collect()
@@ -1687,6 +1947,110 @@ mod tests {
         assert!(!d.join("lib").exists());
         assert!(v.tabs.iter().all(|t| !t.path.starts_with(d.join("lib"))));
         assert!(v.active < v.tabs.len());
+    }
+}
+
+#[cfg(test)]
+mod suggest_ui_tests {
+    use super::*;
+
+    /// Types into the real editor, frame by frame, and watches the suggestion list.
+    #[test]
+    fn typing_a_word_opens_the_list_and_tab_completes_it() {
+        let dir = std::env::temp_dir().join(format!("v9-sugg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.php");
+        std::fs::write(&f, "<?php\nfunction curl_setopt_all() {}\nfunction other() {\n    \n}\n").unwrap();
+        let mut cv = CodeView::default();
+        cv.open(&f);
+        let ctx = egui::Context::default();
+        let p = crate::theme::palette(true);
+        let mut t = 0.0;
+        let mut frame = |cv: &mut CodeView, events: Vec<egui::Event>| {
+            t += 0.05;
+            let mut input = egui::RawInput { events, time: Some(t), screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0))), ..Default::default() };
+            input.focused = true;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| cv.editor(ui, &[], &p));
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut cv, vec![]);
+        frame(&mut cv, vec![]);
+        // click in the empty indented line 4 to focus the text and put the caret there
+        let click = egui::pos2(120.0, 118.0);
+        let btn = |pressed| egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut cv, vec![egui::Event::PointerMoved(click)]);
+        frame(&mut cv, vec![btn(true)]);
+        frame(&mut cv, vec![btn(false)]);
+        frame(&mut cv, vec![]);
+        for ch in ["c", "u", "r", "l"] {
+            frame(&mut cv, vec![egui::Event::Text(ch.into())]);
+        }
+        frame(&mut cv, vec![]);
+        let open = cv.sugg.as_ref().map(|s| s.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>());
+        assert!(open.as_ref().is_some_and(|l| l.contains(&"curl_setopt_all".to_string())), "text is {:?}, list {open:?}", cv.tabs[0].text);
+        let tab = egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(&mut cv, vec![tab]);
+        assert!(cv.tabs[0].text.contains("    curl_setopt_all\n"), "{:?}", cv.tabs[0].text);
+    }
+    #[test]
+    fn a_pause_asks_the_agent_and_its_answer_is_greyed_in_and_taken_with_tab() {
+        let dir = std::env::temp_dir().join(format!("v9-ghost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("b.php");
+        std::fs::write(&f, "<?php\n$a = 1;\n").unwrap();
+        let mut cv = CodeView::default();
+        cv.open(&f);
+        cv.inline_on = true;
+        let ctx = egui::Context::default();
+        let p = crate::theme::palette(true);
+        let mut t = 0.0;
+        let mut frame = |cv: &mut CodeView, dt: f64, events: Vec<egui::Event>| {
+            t += dt;
+            let mut input = egui::RawInput { events, time: Some(t), screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0))), ..Default::default() };
+            input.focused = true;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| cv.editor(ui, &[], &p));
+            });
+            out.textures_delta.clear();
+        };
+        for _ in 0..2 {
+            frame(&mut cv, 0.05, vec![]);
+        }
+        // click at the end of line 3 (empty), then type
+        let click = egui::pos2(120.0, 100.0);
+        let btn = |pressed| egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut cv, 0.05, vec![egui::Event::PointerMoved(click)]);
+        frame(&mut cv, 0.05, vec![btn(true)]);
+        frame(&mut cv, 0.05, vec![btn(false)]);
+        frame(&mut cv, 0.05, vec![]);
+        // typing alone does not ask: the user is still going
+        frame(&mut cv, 0.1, vec![egui::Event::Text("q".into())]);
+        frame(&mut cv, 0.1, vec![egui::Event::Text("u".into())]);
+        assert!(cv.completion_req.is_none());
+        // a pause does
+        frame(&mut cv, 1.0, vec![]);
+        let req = cv.completion_req.take().expect("a request after the pause");
+        assert!(req.prefix.ends_with("$a = 1;\nqu") && req.name == "b.php", "{req:?}");
+        // a stale answer is ignored
+        cv.completion_arrived(req.id + 7, "zzz".into());
+        assert!(cv.gh.ghost.is_none());
+        cv.completion_arrived(req.id, "ux = 2;".into());
+        frame(&mut cv, 0.05, vec![]);
+        assert_eq!(cv.gh.ghost.as_ref().map(|g| g.text.as_str()), Some("ux = 2;"));
+        // typing the next letters keeps it, shrinking
+        frame(&mut cv, 0.05, vec![egui::Event::Text("u".into())]);
+        assert_eq!(cv.gh.ghost.as_ref().map(|g| g.text.as_str()), Some("x = 2;"));
+        let tab = egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(&mut cv, 0.05, vec![tab]);
+        assert!(cv.tabs[0].text.contains("quux = 2;"), "{:?}", cv.tabs[0].text);
+        // taking it does not ask for another at once
+        frame(&mut cv, 2.0, vec![]);
+        assert!(cv.completion_req.is_none());
+        // typing something else drops it
+        cv.completion_arrived(99, "x".into());
+        assert!(cv.gh.ghost.is_none());
     }
 }
 

@@ -2,6 +2,7 @@
 //! stash, resolve conflicts, sync and publish. Git itself does the work: every operation is a
 //! `git` (or `gh`) command. A project with several folders gets one view per folder.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -39,6 +40,90 @@ impl Change {
     }
 }
 
+/// How the explorer marks a path, after VS Code's git decorations. Later variants outrank earlier
+/// ones when a folder has to pick one colour for everything inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Deco {
+    Ignored,
+    Untracked,
+    Added,
+    Modified,
+    Deleted,
+    Conflict,
+}
+
+impl Deco {
+    /// VS Code's `gitDecoration.*ResourceForeground` colours, for dark and light themes.
+    pub fn color(self, dark: bool) -> egui::Color32 {
+        let (d, l) = match self {
+            Deco::Ignored => (0x8c8c8c, 0x8e8e90),
+            Deco::Untracked => (0x73c991, 0x007100),
+            Deco::Added => (0x81b88b, 0x587c0c),
+            Deco::Modified => (0xe2c08d, 0x895503),
+            Deco::Deleted => (0xc74e39, 0xad0707),
+            Deco::Conflict => (0xe4676b, 0xad0707),
+        };
+        let c: u32 = if dark { d } else { l };
+        egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    }
+}
+
+/// The decorations of one repository: a status for each changed file, the strongest status of
+/// everything inside each folder (deleted files do not show on their folders), and the ignored paths.
+#[derive(Debug, Clone, Default)]
+pub struct Decos {
+    files: HashMap<PathBuf, (Deco, char)>,
+    dirs: HashMap<PathBuf, Deco>,
+    ignored: HashSet<PathBuf>,
+}
+
+impl Decos {
+    fn build(root: &Path, changes: &[Change], ignored: &[String]) -> Decos {
+        let mut d = Decos::default();
+        for c in changes {
+            let (kind, letter) = if c.conflicted() {
+                (Deco::Conflict, 'C')
+            } else if c.x == '?' {
+                (Deco::Untracked, 'U')
+            } else if c.x == 'D' || c.y == 'D' {
+                (Deco::Deleted, 'D')
+            } else if c.x == 'R' || c.y == 'R' {
+                (Deco::Untracked, 'R')
+            } else if c.x == 'A' || c.y == 'A' {
+                (Deco::Added, 'A')
+            } else {
+                (Deco::Modified, 'M')
+            };
+            let abs = root.join(&c.path);
+            if kind != Deco::Deleted {
+                for a in abs.ancestors().skip(1).take_while(|a| *a != root) {
+                    let e = d.dirs.entry(a.to_path_buf()).or_insert(kind);
+                    *e = (*e).max(kind);
+                }
+            }
+            d.files.insert(abs, (kind, letter));
+        }
+        d.ignored = ignored.iter().map(|r| root.join(r.trim_end_matches('/'))).collect();
+        d
+    }
+
+    /// The mark for a file or folder: its status and, for a file, the badge letter. Ignored paths
+    /// include everything under an ignored folder.
+    pub fn get(&self, path: &Path, dir: bool) -> Option<(Deco, Option<char>)> {
+        if dir {
+            if let Some(k) = self.dirs.get(path) {
+                return Some((*k, None));
+            }
+        } else if let Some((k, l)) = self.files.get(path) {
+            return Some((*k, Some(*l)));
+        }
+        if self.ignored.is_empty() {
+            return None;
+        }
+        path.ancestors().any(|a| self.ignored.contains(a)).then_some((Deco::Ignored, None))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Commit {
     pub hash: String,
@@ -72,6 +157,8 @@ pub struct Info {
     pub branches: Vec<String>,
     pub remote_branches: Vec<String>,
     pub stashes: Vec<Stash>,
+    /// Ignored files and folders (folders end in `/`), relative to the repository root.
+    pub ignored: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -214,11 +301,12 @@ pub struct RepoView {
     history_open: bool,
     /// A file the user asked to open in the editor.
     open_request: Option<PathBuf>,
+    decos: Decos,
 }
 
 impl RepoView {
     fn new(idx: usize, dir: PathBuf) -> RepoView {
-        RepoView { idx, dir, repo: Repo::Unknown, message: String::new(), notice: None, selected: None, diff: None, log: Vec::new(), last: None, force: true, job: None, publish: None, confirm: None, new_branch: None, open: true, conflicts_open: true, staged_open: true, changes_open: true, stash_open: true, history_open: true, open_request: None }
+        RepoView { idx, dir, repo: Repo::Unknown, message: String::new(), notice: None, selected: None, diff: None, log: Vec::new(), last: None, force: true, job: None, publish: None, confirm: None, new_branch: None, open: true, conflicts_open: true, staged_open: true, changes_open: true, stash_open: true, history_open: true, open_request: None, decos: Decos::default() }
     }
 
     fn name(&self) -> String {
@@ -283,7 +371,9 @@ impl RepoView {
                 }
             }
         }
-        self.repo = Repo::Found(Box::new(Info { root, branch, upstream, ahead, behind, has_commits, has_remote, merging, rebasing, changes, branches, remote_branches, stashes }));
+        let ignored: Vec<String> = git(&root, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]).unwrap_or_default().split('\0').filter(|r| !r.is_empty()).map(str::to_string).collect();
+        self.decos = Decos::build(&root, &changes, &ignored);
+        self.repo = Repo::Found(Box::new(Info { ignored, root, branch, upstream, ahead, behind, has_commits, has_remote, merging, rebasing, changes, branches, remote_branches, stashes }));
     }
 
     fn root(&self) -> Option<PathBuf> {
@@ -915,6 +1005,19 @@ impl Scm {
         self.views.iter().filter_map(|v| v.info()).map(|i| i.changes.len()).sum()
     }
 
+    /// Keeps the git state fresh while only the explorer is on screen.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        for v in &mut self.views {
+            v.poll(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_secs(3));
+    }
+
+    /// The git mark of a path in the explorer, if its folder is a repository that has one.
+    pub fn decoration(&self, path: &Path, dir: bool) -> Option<(Deco, Option<char>)> {
+        self.views.iter().find(|v| path.starts_with(&v.dir)).and_then(|v| v.decos.get(path, dir))
+    }
+
     pub fn refresh(&mut self) {
         for v in &mut self.views {
             v.force = true;
@@ -1096,6 +1199,22 @@ fn section(ui: &mut egui::Ui, open: &mut bool, title: &str, count: usize, action
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decorations_colour_files_and_bubble_to_folders() {
+        let ch = |path: &str, x, y| Change { path: path.into(), x, y };
+        let root = Path::new("/r");
+        let d = Decos::build(root, &[ch("src/a.rs", ' ', 'M'), ch("src/deep/b.rs", '?', '?'), ch("gone/c.rs", ' ', 'D'), ch("src/x.rs", 'U', 'U')], &["target/".into(), "log.txt".into()]);
+        assert_eq!(d.get(Path::new("/r/src/a.rs"), false), Some((Deco::Modified, Some('M'))));
+        assert_eq!(d.get(Path::new("/r/src/deep"), true), Some((Deco::Untracked, None)));
+        // the conflict outranks the modification inside `src`
+        assert_eq!(d.get(Path::new("/r/src"), true), Some((Deco::Conflict, None)));
+        // a deleted file does not mark its folder
+        assert_eq!(d.get(Path::new("/r/gone"), true), None);
+        assert_eq!(d.get(Path::new("/r/target/debug/x"), false), Some((Deco::Ignored, None)));
+        assert_eq!(d.get(Path::new("/r/log.txt"), false), Some((Deco::Ignored, None)));
+        assert_eq!(d.get(Path::new("/r/clean.rs"), false), None);
+    }
 
     #[test]
     fn status_gives_branch_counts_and_changes() {

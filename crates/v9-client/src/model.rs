@@ -67,6 +67,8 @@ pub struct OptionRow {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Item {
     User(String),
+    /// Pictures sent with the message that follows: base64 JPEG thumbnails (see `attach::thumbnail`).
+    Pics(Vec<String>),
     Agent(String),
     Thought(String),
     Tool(ToolItem),
@@ -154,6 +156,9 @@ pub struct State {
     /// The window shows source control (the git state of the project).
     #[serde(default)]
     pub scm_mode: bool,
+    /// The editor greys in a prediction of the code that follows the caret, written by a connected agent.
+    #[serde(default)]
+    pub inline_suggest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +231,8 @@ pub enum Event {
     Done { thread: String, result: Result<String, String> },
     /// A title for the thread and a guess at the next message, from the agent's side session.
     Assist { thread: String, title: Option<String>, next: Option<String> },
+    /// What the agent says follows the caret in the editor; the UI hands it to the editor, the state ignores it.
+    Completion { thread: String, id: u64, text: String },
     /// The files a finished turn changed, measured from the checkpoint taken before it.
     TurnChanges { thread: String, checkpoint: String, files: Vec<FileRow> },
     Closed { thread: String },
@@ -320,6 +327,16 @@ impl State {
         }
     }
 
+    /// Adds the pictures of the message about to be pushed with `push_user`.
+    pub fn push_pics(&mut self, thread: &str, pics: Vec<String>) {
+        if pics.is_empty() {
+            return;
+        }
+        if let Some(t) = self.thread_mut(thread) {
+            t.items.push(Item::Pics(pics));
+        }
+    }
+
     /// Adds the user's message; the first one names the thread.
     pub fn push_user(&mut self, thread: &str, text: &str) {
         let Some(t) = self.thread_mut(thread) else { return };
@@ -393,6 +410,7 @@ impl State {
                     }
                 }
             }
+            Event::Completion { .. } => {}
             Event::Assist { thread, title, next } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     if let Some(title) = title {
