@@ -70,6 +70,10 @@ fn admit(req: &Request, cfg: &Config, peer: SocketAddr) -> Result<Admitted, Erro
     Ok(Admitted { agent, depth })
 }
 
+/// The proxy pings an idle client this often, and drops it after `IDLE_TIMEOUT` without a single frame.
+const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: Option<Arc<Collab>>, slots: Arc<Semaphore>) {
     let admitted: Arc<Mutex<Option<Admitted>>> = Default::default();
     let slot = slots.try_acquire_owned();
@@ -145,7 +149,9 @@ where
         false => (None, None),
     };
     let from_client = async {
-        while let Some(Ok(msg)) = stream.next().await {
+        // any frame (the pongs to our pings included) proves the peer is alive; a half-open
+        // connection says nothing, and would hold its session slot and agent process forever
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
             match msg {
                 Message::Text(t) => {
                     let text = t.as_str();
@@ -164,10 +170,18 @@ where
         }
     };
     let from_agent = async {
+        let mut ping = tokio::time::interval(PING_EVERY);
+        ping.tick().await;
         loop {
             let line = tokio::select! {
                 l = agent.rx.recv() => match l { Some(l) => l, None => break },
                 Some(l) = own_rx.recv() => l,
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
             };
             let line = note_agent_line(line, &state);
             if sink.send(Message::text(line)).await.is_err() {
