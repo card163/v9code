@@ -26,6 +26,107 @@ pub struct Entry {
     pub dir: bool,
 }
 
+fn copy_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dest)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dest).map(|_| ())
+    }
+}
+
+/// Hands a path to the system: opens it with its default app, or shows it in the file manager.
+fn open_external(path: &Path, reveal: bool) {
+    let mut cmd;
+    if cfg!(target_os = "macos") {
+        cmd = std::process::Command::new("open");
+        if reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(path);
+    } else if cfg!(target_os = "windows") {
+        if reveal {
+            cmd = std::process::Command::new("explorer");
+            cmd.arg(format!("/select,{}", path.display()));
+        } else {
+            cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "start", ""]).arg(path);
+        }
+    } else {
+        cmd = std::process::Command::new("xdg-open");
+        cmd.arg(if reveal { path.parent().unwrap_or(path) } else { path });
+    }
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    let _ = cmd.spawn();
+}
+
+/// The badge for a file: a short label and a colour chosen from its name or extension.
+fn file_badge(name: &str) -> Option<(&'static str, egui::Color32)> {
+    let c = |r, g, b| egui::Color32::from_rgb(r, g, b);
+    let lower = name.to_lowercase();
+    match lower.as_str() {
+        "cargo.toml" | "cargo.lock" => return Some(("C", c(0xde, 0xa5, 0x84))),
+        ".gitignore" | ".gitattributes" | ".gitmodules" => return Some(("G", c(0xf0, 0x50, 0x33))),
+        "license" | "license.md" | "license.txt" | "licence" => return Some(("L", c(0xe5, 0xc0, 0x7b))),
+        "readme" | "readme.md" | "readme.txt" => return Some(("i", c(0x42, 0xa5, 0xf5))),
+        "dockerfile" => return Some(("D", c(0x2a, 0x9d, 0xf4))),
+        "makefile" => return Some(("M", c(0x8d, 0x9b, 0xa8))),
+        _ => {}
+    }
+    let ext = lower.rsplit_once('.')?.1;
+    Some(match ext {
+        "rs" => ("R", c(0xde, 0x7a, 0x4a)),
+        "js" | "mjs" | "cjs" => ("JS", c(0xf1, 0xd8, 0x4b)),
+        "jsx" => ("JSX", c(0x61, 0xda, 0xfb)),
+        "ts" => ("TS", c(0x3b, 0x8e, 0xea)),
+        "tsx" => ("TSX", c(0x3b, 0x8e, 0xea)),
+        "json" | "jsonc" => ("{}", c(0xe5, 0xc0, 0x7b)),
+        "toml" | "ini" | "cfg" | "conf" => ("⚙", c(0x9d, 0xa5, 0xb4)),
+        "yml" | "yaml" => ("Y", c(0xc4, 0x6a, 0x7a)),
+        "md" | "markdown" => ("MD", c(0x5b, 0xa8, 0xe0)),
+        "txt" | "log" => ("T", c(0x9d, 0xa5, 0xb4)),
+        "html" | "htm" => ("<>", c(0xe4, 0x4d, 0x26)),
+        "css" => ("#", c(0x56, 0x9c, 0xd6)),
+        "scss" | "sass" | "less" => ("S", c(0xcd, 0x67, 0x99)),
+        "py" => ("Py", c(0x4b, 0x8b, 0xbe)),
+        "java" => ("J", c(0xe0, 0x6c, 0x3c)),
+        "php" => ("php", c(0x8e, 0x93, 0xd6)),
+        "go" => ("Go", c(0x4f, 0xc3, 0xd9)),
+        "c" | "h" => ("C", c(0x59, 0x9e, 0xd8)),
+        "cpp" | "cc" | "hpp" => ("C+", c(0x59, 0x9e, 0xd8)),
+        "sh" | "bash" | "zsh" => (">_", c(0x8f, 0xc2, 0x6a)),
+        "sql" => ("DB", c(0xc9, 0x8a, 0xd8)),
+        "xml" | "svg" => ("<>", c(0xe0, 0x9b, 0x4a)),
+        "lock" => ("🔒", c(0x9d, 0xa5, 0xb4)),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp" => ("▣", c(0xa0, 0x7e, 0xd8)),
+        _ => return None,
+    })
+}
+
+/// Paints the icon for a file of this name, centred on `c`: a coloured badge for a known type,
+/// a plain page for any other.
+pub(crate) fn paint_file_icon(painter: &egui::Painter, name: &str, c: egui::Pos2, p: &Palette) {
+    let Some((label, color)) = file_badge(name) else {
+        icons::paint(painter, Icon::File, egui::Rect::from_center_size(c, egui::vec2(15.0, 15.0)), p.weak);
+        return;
+    };
+    // glyphs the UI font may lack are drawn as a plain page instead
+    let label = if label.chars().all(|ch| ch.is_ascii()) { label } else { "" };
+    if label.is_empty() {
+        icons::paint(painter, Icon::File, egui::Rect::from_center_size(c, egui::vec2(15.0, 15.0)), color);
+        return;
+    }
+    let rect = egui::Rect::from_center_size(c, egui::vec2(16.0, 13.0));
+    painter.rect_filled(rect, 3.0, color.gamma_multiply(0.22));
+    let size = if label.chars().count() >= 3 { 7.0 } else { 8.5 };
+    painter.text(c, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(size), color);
+}
+
 /// The entries of a folder: folders first, then files, each sorted by name without regard to case.
 /// `.git` and `.DS_Store` are left out.
 pub fn list_dir(dir: &Path) -> Vec<Entry> {
@@ -467,12 +568,20 @@ pub struct CodeView {
     /// The project whose folder the explorer shows.
     pub project: Option<String>,
     expanded: HashSet<PathBuf>,
+    /// Project folders folded shut in the explorer (a project with several folders lists each as a top row).
+    collapsed_roots: HashSet<PathBuf>,
     listings: HashMap<PathBuf, Vec<Entry>>,
     pub tabs: Vec<OpenFile>,
     pub active: usize,
     /// A tab with unsaved changes that the user is closing.
     closing: Option<usize>,
     pub notice: Option<String>,
+    /// The project folders the explorer shows, for relative paths.
+    roots: Vec<PathBuf>,
+    /// A file copied or cut in the explorer (true when cut), waiting to be pasted.
+    clip: Option<(PathBuf, bool)>,
+    /// Files the user chose "Add to chat" for; the chat takes them.
+    pub chat_refs: Vec<PathBuf>,
     /// Cursor position of the active file, for the status bar.
     cursor: (usize, usize),
     /// A file or folder being created, renamed or deleted, and the name typed for it.
@@ -570,13 +679,35 @@ impl CodeView {
         }
     }
 
-    /// The explorer: the folder tree of `root`, rows that open files.
-    pub fn explorer(&mut self, ui: &mut egui::Ui, root: &Path, p: &Palette) {
+    /// The explorer: the folder tree of each project folder, rows that open files. With one folder
+    /// its entries sit at the top; with several, each folder is a row that folds open and shut.
+    pub fn explorer(&mut self, ui: &mut egui::Ui, roots: &[PathBuf], p: &Palette) {
         let active = self.tabs.get(self.active).map(|t| t.path.clone());
+        self.roots = roots.to_vec();
         let mut open: Option<PathBuf> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            self.tree(ui, root, 0, &active, &mut open, p);
+            if let [root] = roots {
+                self.tree(ui, root, 0, &active, &mut open, p);
+                return;
+            }
+            for root in roots {
+                let shut = self.collapsed_roots.contains(root);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 28.0), egui::Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(root.display().to_string());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
+                }
+                icons::paint(ui.painter(), if shut { Icon::ChevronRight } else { Icon::ChevronDown }, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
+                let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
+                ui.painter().text(egui::pos2(rect.left() + 28.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+                if resp.clicked() && !self.collapsed_roots.remove(root) {
+                    self.collapsed_roots.insert(root.clone());
+                }
+                if !shut {
+                    self.tree(ui, root, 1, &active, &mut open, p);
+                }
+            }
         });
         if let Some(path) = open {
             self.open(&path);
@@ -599,8 +730,10 @@ impl CodeView {
             if e.dir {
                 icons::paint(ui.painter(), if open_dir { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(x + 6.0, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
             }
-            icons::paint(ui.painter(), if e.dir { Icon::Folder } else { Icon::File }, egui::Rect::from_center_size(egui::pos2(x + 26.0, rect.center().y), egui::vec2(15.0, 15.0)), if e.dir { p.accent } else { p.weak });
-            ui.painter().text(egui::pos2(x + 40.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+            if !e.dir {
+                paint_file_icon(ui.painter(), &e.name, egui::pos2(x + 8.0, rect.center().y), p);
+            }
+            ui.painter().text(egui::pos2(x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::TextStyle::Body.resolve(ui.style()), p.text);
             if resp.clicked() {
                 if e.dir {
                     if !self.expanded.remove(&e.path) {
@@ -611,6 +744,7 @@ impl CodeView {
                 }
             }
             let mut pending = None;
+            let mut paste: Option<PathBuf> = None;
             resp.context_menu(|ui| {
                 let target = if e.dir { e.path.clone() } else { e.path.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
                 if ui.button(tr("New file")).clicked() {
@@ -619,6 +753,42 @@ impl CodeView {
                 }
                 if ui.button(tr("New folder")).clicked() {
                     pending = Some(FileOp::NewDir(target.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if !e.dir && ui.button(tr("Open with default app")).clicked() {
+                    open_external(&e.path, false);
+                    ui.close();
+                }
+                if ui.button(if cfg!(target_os = "macos") { tr("Reveal in Finder") } else { tr("Reveal in file manager") }).clicked() {
+                    open_external(&e.path, true);
+                    ui.close();
+                }
+                if !e.dir && ui.button(tr("Add file to chat")).clicked() {
+                    self.chat_refs.push(e.path.clone());
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("Cut")).clicked() {
+                    self.clip = Some((e.path.clone(), true));
+                    ui.close();
+                }
+                if ui.button(tr("Copy")).clicked() {
+                    self.clip = Some((e.path.clone(), false));
+                    ui.close();
+                }
+                if ui.add_enabled(self.clip.is_some(), egui::Button::new(tr("Paste"))).clicked() {
+                    paste = Some(target.clone());
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("Copy path")).clicked() {
+                    ui.ctx().copy_text(e.path.display().to_string());
+                    ui.close();
+                }
+                if ui.button(tr("Copy relative path")).clicked() {
+                    let rel = self.roots.iter().find_map(|r| e.path.strip_prefix(r).ok()).unwrap_or(&e.path);
+                    ui.ctx().copy_text(rel.display().to_string());
                     ui.close();
                 }
                 ui.separator();
@@ -634,6 +804,9 @@ impl CodeView {
             if let Some(op) = pending {
                 self.begin(op);
             }
+            if let Some(dir) = paste {
+                self.paste_into(&dir);
+            }
             if e.dir && self.expanded.contains(&e.path) {
                 self.tree(ui, &e.path, depth + 1, active, open, p);
             }
@@ -641,7 +814,7 @@ impl CodeView {
     }
 
     /// The editor: tabs, the path of the file, its text with line numbers, a status line.
-    pub fn editor(&mut self, ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) {
+    pub fn editor(&mut self, ui: &mut egui::Ui, roots: &[PathBuf], p: &Palette) {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_active();
         }
@@ -746,7 +919,7 @@ impl CodeView {
             return;
         };
         // path under the tabs: project-relative, split into its parts
-        let rel = root.and_then(|r| file.path.strip_prefix(r).ok()).unwrap_or(&file.path).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "  ›  ");
+        let rel = roots.iter().find_map(|r| file.path.strip_prefix(r).ok()).unwrap_or(&file.path).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "  ›  ");
         ui.add_space(2.0);
         ui.label(RichText::new(rel).small().color(p.weak));
         ui.add_space(4.0);
@@ -1271,6 +1444,43 @@ impl CodeView {
                 self.op_error = None;
             }
             Err(e) => self.op_error = Some(Self::explain(&e)),
+        }
+    }
+
+    /// Puts the copied or cut file into `dir`, under a free name.
+    fn paste_into(&mut self, dir: &Path) {
+        let Some((src, cut)) = self.clip.clone() else { return };
+        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+        if dir.starts_with(&src) {
+            self.notice = Some(tr("Cannot paste a folder into itself").to_string());
+            return;
+        }
+        let mut dest = dir.join(&name);
+        if cut && dest == src {
+            return;
+        }
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+            _ => (name.clone(), String::new()),
+        };
+        let mut n = 1;
+        while dest.exists() {
+            let suffix = if n == 1 { " copy".to_string() } else { format!(" copy {n}") };
+            dest = dir.join(format!("{stem}{suffix}{ext}"));
+            n += 1;
+        }
+        let result = if cut { std::fs::rename(&src, &dest) } else { copy_recursive(&src, &dest) };
+        match result {
+            Ok(()) => {
+                if cut {
+                    self.moved(&src, &dest);
+                    self.clip = None;
+                }
+                self.expanded.insert(dir.to_path_buf());
+                self.listings.clear();
+                self.notice = None;
+            }
+            Err(e) => self.notice = Some(e.to_string()),
         }
     }
 

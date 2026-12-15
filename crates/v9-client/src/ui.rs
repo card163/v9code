@@ -191,18 +191,67 @@ fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
     let body = egui::TextStyle::Body.resolve(ui.style());
     let mut job = LayoutJob::default();
     let strong = if ui.visuals().dark_mode { Color32::WHITE } else { Color32::BLACK };
-    for (style, run) in inline(text) {
+    // code runs get a background painted below, so keep their neighbours that far away
+    let mut code_spans: Vec<(usize, usize)> = Vec::new();
+    let mut chars_so_far = 0usize;
+    let mut after_code = false;
+    for (i, (style, run)) in inline(text).into_iter().enumerate() {
+        let gap = match (style == Style::Code, after_code) {
+            (true, _) if i > 0 => 5.0,
+            (false, true) => 5.0,
+            _ => 0.0,
+        };
+        after_code = style == Style::Code;
         let fmt = match style {
             Style::Plain => TextFormat::simple(body.clone(), p.text),
             Style::Bold => TextFormat::simple(body.clone(), strong),
             Style::Italic => TextFormat { italics: true, ..TextFormat::simple(body.clone(), p.text) },
-            Style::Code => TextFormat { background: p.code, ..TextFormat::simple(egui::FontId::monospace(13.0), p.text) },
+            Style::Code => TextFormat::simple(egui::FontId::monospace(13.0), p.text),
             Style::Link => TextFormat { underline: egui::Stroke::new(1.0, p.accent), ..TextFormat::simple(body.clone(), p.accent) },
         };
         let fmt = TextFormat { line_height: Some(body.size * 1.5), valign: egui::Align::Center, ..fmt };
-        job.append(&run, 0.0, fmt);
+        let n = run.chars().count();
+        if style == Style::Code {
+            code_spans.push((chars_so_far, chars_so_far + n));
+        }
+        chars_so_far += n;
+        job.append(&run, gap, fmt);
     }
-    ui.add(egui::Label::new(job).wrap());
+    let (pos, galley, resp) = egui::Label::new(job).wrap().layout_in_ui(ui);
+    if ui.is_rect_visible(resp.rect) {
+        // the background is drawn here, not by the text, so it can sit around what you see
+        // (the middle of the lower-case letters) instead of around the font's full height
+        let mut index = 0usize;
+        for row in &galley.rows {
+            let mut span: Option<(f32, f32, f32)> = None; // left, right, baseline
+            let flush = |span: &mut Option<(f32, f32, f32)>| {
+                if let Some((l, r, base)) = span.take() {
+                    let mid = pos.y + row.pos.y + base - 4.6;
+                    let rect = egui::Rect::from_min_max(egui::pos2(pos.x + row.pos.x + l - 3.0, mid - 10.0), egui::pos2(pos.x + row.pos.x + r + 3.0, mid + 10.0));
+                    ui.painter().rect_filled(rect, 5.0, p.code);
+                }
+            };
+            for g in &row.glyphs {
+                let code = code_spans.iter().any(|&(a, b)| index >= a && index < b);
+                index += 1;
+                if code {
+                    let (l, r) = (g.pos.x, g.pos.x + g.advance_width);
+                    match &mut span {
+                        Some((_, right, _)) => *right = r,
+                        None => span = Some((l, r, g.pos.y)),
+                    }
+                } else {
+                    flush(&mut span);
+                }
+            }
+            flush(&mut span);
+        }
+        if ui.style().interaction.selectable_labels {
+            egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, pos, galley, p.text, egui::Stroke::NONE);
+        } else {
+            ui.painter().galley(pos, galley, p.text);
+        }
+    }
 }
 
 fn heading(line: &str) -> Option<Block> {
@@ -312,6 +361,7 @@ fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
 
 enum Action {
     NewThread,
+    NewThreadIn(Option<String>),
     Select(String),
     Send(String),
     Stop(String),
@@ -331,6 +381,8 @@ enum Action {
     TermRestart(String),
     RefreshDiff,
     Compare(Compare),
+    /// Opens the Changes panel on what one turn changed.
+    ShowChanges(String),
     Checkpoint(String),
     AskRestore { thread: String, id: String, label: String },
     ConfirmRestore,
@@ -413,6 +465,8 @@ pub struct App {
     add_connection: Connection,
     adding_project: bool,
     add_project: Project,
+    /// Folders picked in the add-project dialog (several can be added at once).
+    add_paths: Vec<String>,
     dirty: bool,
     last_save: Instant,
     scroll_down: bool,
@@ -426,6 +480,7 @@ pub struct App {
     ctx_menu: Option<CtxMenu>,
     /// Code mode: the explorer and the editor tabs.
     code: crate::code::CodeView,
+    scm: crate::scm::Scm,
     /// Where the composer box was drawn last frame: the + menu opens above it.
     box_rect: Option<egui::Rect>,
     /// Threads whose agent the app has already tried to start by itself.
@@ -444,6 +499,8 @@ pub struct App {
     compare: Compare,
     want_diff: bool,
     confirm_restore: Option<(String, String, String)>,
+    /// Turns whose changes were undone from the conversation (checkpoint ids).
+    undone: std::collections::HashSet<String>,
 }
 
 impl App {
@@ -469,6 +526,7 @@ impl App {
             add_connection: Connection::default(),
             adding_project: false,
             add_project: Project::default(),
+            add_paths: Vec::new(),
             dirty: false,
             last_save: Instant::now(),
             scroll_down: false,
@@ -476,6 +534,7 @@ impl App {
             busy_since: HashMap::new(),
             paste_error: None,
             ctx_menu: None,
+            scm: crate::scm::Scm::default(),
             code: {
                 // developer aid: V9_DEMO_CODE=<file> starts in code mode with that file open
                 let mut v = crate::code::CodeView::default();
@@ -499,6 +558,7 @@ impl App {
             compare: Compare::default(),
             want_diff: false,
             confirm_restore: None,
+            undone: Default::default(),
         }
     }
 
@@ -534,13 +594,34 @@ impl App {
                         }
                         _ => {}
                     }
+                    let finished = match &e {
+                        Event::Done { thread, result: Ok(reason) } if reason != "cancelled" => Some(thread.clone()),
+                        _ => None,
+                    };
                     self.state.apply(e);
+                    if let Some(id) = finished {
+                        self.assist(&id);
+                    }
                 }
                 Out::Probe { connection, result } => {
                     self.probes.insert(connection, result.map(|r| format!("Connected: {r}")).unwrap_or_else(|e| format!("Failed: {e}")));
                 }
             }
         }
+    }
+
+    /// After a turn: asks the agent for the next-message suggestion, and on the very first turn
+    /// also for a title that fits what the thread is about. The title is made once, never again.
+    fn assist(&mut self, id: &str) {
+        let Some(t) = self.state.thread(id).filter(|t| t.live) else { return };
+        let users = t.items.iter().filter(|i| matches!(i, Item::User(_))).count();
+        let user = t.items.iter().rev().find_map(|i| if let Item::User(u) = i { Some(u.clone()) } else { None }).unwrap_or_default();
+        let from = t.items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |i| i + 1);
+        let agent = t.items[from..].iter().filter_map(|i| if let Item::Agent(a) = i { Some(a.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
+        if user.is_empty() || agent.is_empty() {
+            return;
+        }
+        self.backend.send(Cmd::Assist { thread: id.to_string(), user, agent, want_title: users == 1 });
     }
 
     fn save_soon(&mut self, force: bool) {
@@ -568,6 +649,13 @@ impl App {
                 if let Some(c) = self.connection_for_new() {
                     let p = self.draft.new_project.clone().filter(|p| self.state.project(p).is_some());
                     self.state.new_thread(&c, p.as_deref());
+                    self.draft.text.clear();
+                    self.draft.images.clear();
+                }
+            }
+            Action::NewThreadIn(project) => {
+                if let Some(c) = self.connection_for_new() {
+                    self.state.new_thread(&c, project.as_deref());
                     self.draft.text.clear();
                     self.draft.images.clear();
                 }
@@ -618,6 +706,10 @@ impl App {
             Action::TermInput { thread, id, data } => self.backend.send(Cmd::TermInput { thread, id, data }),
             Action::TermResize { thread, id, cols, rows } => self.backend.send(Cmd::TermResize { thread, id, cols, rows }),
             Action::RefreshDiff => self.want_diff = true,
+            Action::ShowChanges(id) => {
+                self.compare = Compare::Checkpoint(id);
+                self.show_tab(Pane::Changes);
+            }
             Action::Compare(c) => {
                 self.compare = c;
                 self.want_diff = true;
@@ -627,6 +719,7 @@ impl App {
             Action::CancelRestore => self.confirm_restore = None,
             Action::ConfirmRestore => {
                 if let Some((thread, checkpoint, _)) = self.confirm_restore.take() {
+                    self.undone.insert(checkpoint.clone());
                     self.backend.send(Cmd::Restore { thread, checkpoint });
                 }
             }
@@ -946,7 +1039,9 @@ impl eframe::App for App {
             self.request_diff();
         }
         self.sidebar(ui, &mut actions);
-        if self.state.code_mode {
+        if self.state.scm_mode {
+            self.scm_panel(ui);
+        } else if self.state.code_mode {
             self.code_panel(ui);
         } else {
             self.side_pane(ui, &mut actions);
@@ -974,15 +1069,30 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.side).inner_margin(Margin::symmetric(10, 12));
-        egui::Panel::left("sidebar").exact_size(268.0).frame(frame).show(ui, |ui| {
+        egui::Panel::left("sidebar").resizable(true).default_size(268.0).size_range(200.0..=520.0).frame(frame).show(ui, |ui| {
             // chat or code, top left
-            if let Some(code) = mode_switch(ui, self.state.code_mode, &p) {
-                self.state.code_mode = code;
+            let mode = if self.state.scm_mode { 2 } else if self.state.code_mode { 1 } else { 0 };
+            if let Some(m) = mode_switch(ui, mode, self.scm.change_count(), &p) {
+                self.state.code_mode = m == 1;
+                self.state.scm_mode = m == 2;
                 self.dirty = true;
             }
             ui.add_space(10.0);
-            if self.state.code_mode {
+            if self.state.code_mode || self.state.scm_mode {
                 self.code_sidebar(ui, &p);
+                // files chosen with "Add file to chat": their paths go into the message, and chat shows
+                let refs = std::mem::take(&mut self.code.chat_refs);
+                if !refs.is_empty() {
+                    for f in refs {
+                        if !self.draft.text.is_empty() && !self.draft.text.ends_with(char::is_whitespace) {
+                            self.draft.text.push(' ');
+                        }
+                        self.draft.text.push_str(&format!("{} ", f.display()));
+                    }
+                    self.state.code_mode = false;
+                    self.state.scm_mode = false;
+                    self.dirty = true;
+                }
                 return;
             }
             let conn = self.connection_for_new();
@@ -1020,31 +1130,82 @@ impl App {
 
             let needle = self.draft.search.trim().to_lowercase();
             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
-                let mut groups: Vec<(Option<String>, String)> = vec![(None, tr("Chats").into())];
-                groups.extend(self.state.projects.iter().map(|p| (Some(p.id.clone()), p.name.clone())));
-                for (pid, pname) in groups {
-                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.project == pid && (needle.is_empty() || t.title.to_lowercase().contains(&needle))).rev().collect();
-                    if threads.is_empty() {
-                        continue;
-                    }
-                    icons::header(RichText::new(pname).small().color(p.weak)).id_salt(("group", &pid)).default_open(true).show(ui, |ui| {
-                        for t in threads {
-                            let selected = self.state.selected.as_deref() == Some(t.id.as_str());
-                            let (resp, delete) = list_row(ui, selected, &t.title, t.busy || t.connecting, true, &p);
-                            if delete {
-                                actions.push(Action::DeleteThread(t.id.clone()));
-                            } else if resp.clicked() {
-                                actions.push(Action::Select(t.id.clone()));
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button(tr("Delete thread")).clicked() {
-                                    actions.push(Action::DeleteThread(t.id.clone()));
-                                    ui.close();
-                                }
-                            });
+                let thread_rows = |ui: &mut egui::Ui, threads: &[&crate::model::Thread], actions: &mut Vec<Action>, selected_id: Option<&str>| {
+                    for t in threads {
+                        let selected = selected_id == Some(t.id.as_str());
+                        let (resp, delete) = list_row(ui, selected, &t.title, t.busy || t.connecting, true, &p);
+                        if delete {
+                            actions.push(Action::DeleteThread(t.id.clone()));
+                        } else if resp.clicked() {
+                            actions.push(Action::Select(t.id.clone()));
                         }
-                    });
+                        resp.context_menu(|ui| {
+                            if ui.button(tr("Delete thread")).clicked() {
+                                actions.push(Action::DeleteThread(t.id.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                };
+                let selected_id = self.state.selected.clone();
+                let matches = |t: &&crate::model::Thread, pid: &Option<String>| t.project == *pid && (needle.is_empty() || t.title.to_lowercase().contains(&needle));
+
+                // loose chats
+                let chats: Vec<_> = self.state.threads.iter().filter(|t| matches(t, &None)).rev().collect();
+                if !chats.is_empty() {
+                    let (mut fold, _, _) = section_head(ui, &p, "chats", tr("Chats"));
+                    fold.show_body_unindented(ui, |ui| thread_rows(ui, &chats, actions, selected_id.as_deref()));
+                    ui.add_space(6.0);
                 }
+
+                // projects: a folder row each, its threads underneath
+                let (mut fold, head, _) = section_head(ui, &p, "projects", tr("Projects"));
+                let add = egui::Rect::from_center_size(egui::pos2(head.right() - 14.0, head.center().y), egui::vec2(22.0, 22.0));
+                let r = ui.interact(add, ui.make_persistent_id("projects_add"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Create project"));
+                if r.hovered() {
+                    ui.painter().rect_filled(add, 6.0, p.bubble);
+                }
+                icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(add.center(), egui::vec2(14.0, 14.0)), if r.hovered() { p.text } else { p.weak });
+                if r.clicked() {
+                    self.adding_project = true;
+                }
+                let projects: Vec<(String, String)> = self.state.projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+                fold.show_body_unindented(ui, |ui| {
+                    for (id, name) in projects {
+                        let pid = Some(id.clone());
+                        let threads: Vec<_> = self.state.threads.iter().filter(|t| matches(t, &pid)).rev().collect();
+                        if threads.is_empty() && !needle.is_empty() {
+                            continue;
+                        }
+                        let mut open = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(("group", &pid)), true);
+                        let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.hovered() {
+                            ui.painter().rect_filled(row, 8.0, p.bubble.gamma_multiply(0.55));
+                        }
+                        if resp.clicked() {
+                            open.toggle(ui);
+                        }
+                        let is_open = open.is_open();
+                        let icon = if is_open { Icon::FolderOpen } else { Icon::Folder };
+                        icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(row.left() + 18.0, row.center().y), egui::vec2(18.0, 18.0)), p.weak);
+                        ui.painter().text(egui::pos2(row.left() + 40.0, row.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(14.5), p.text);
+                        // hovering the row reveals a + that starts a thread in this project
+                        if conn.is_some() && ui.rect_contains_pointer(row) {
+                            let b = egui::Rect::from_center_size(egui::pos2(row.right() - 14.0, row.center().y), egui::vec2(22.0, 22.0));
+                            let r = ui.interact(b, ui.make_persistent_id(("group_add", &pid)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("New thread"));
+                            if r.hovered() {
+                                ui.painter().rect_filled(b, 6.0, p.bubble);
+                            }
+                            icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(b.center(), egui::vec2(14.0, 14.0)), if r.hovered() { p.text } else { p.weak });
+                            if r.clicked() {
+                                actions.push(Action::NewThreadIn(pid.clone()));
+                            }
+                        }
+                        open.store(ui.ctx());
+                        open.show_body_indented(&resp, ui, |ui| thread_rows(ui, &threads, actions, selected_id.as_deref()));
+                    }
+                });
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 if icons::labelled_row(ui, Icon::Gear, tr("Settings"), &p).on_hover_text(tr("Settings (Cmd+,)")).clicked() {
@@ -1065,13 +1226,15 @@ impl App {
     /// Code mode, left: the project and its files.
     fn code_sidebar(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let project = self.code_project();
+        let scm = self.state.scm_mode;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr("Explorer")).small().strong().color(p.weak));
+            ui.label(RichText::new(if scm { tr("Source control") } else { tr("Explorer") }).small().strong().color(p.weak));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::button(ui, Icon::Refresh, tr("Refresh"), false, p).clicked() {
                     self.code.refresh();
+                    self.scm.refresh();
                 }
-                if let Some(pr) = &project {
+                if let (false, Some(pr)) = (scm, &project) {
                     let root = std::path::PathBuf::from(&pr.path);
                     if icons::button(ui, Icon::FolderPlus, tr("New folder"), false, p).clicked() {
                         self.code.begin(crate::code::FileOp::NewDir(root.clone()));
@@ -1095,17 +1258,39 @@ impl App {
         let mut add = false;
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).show(|ui| {
             ui.set_width(240.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // roomy rows: the text sits well inside its highlight
+            let row = |ui: &mut egui::Ui, icon: Option<Icon>, text: &str, on: bool| -> bool {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if on {
+                    ui.painter().rect_filled(r, 8.0, p.accent.gamma_multiply(0.25));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, 8.0, p.bubble);
+                }
+                let mut x = r.left() + 14.0;
+                if let Some(i) = icon {
+                    icons::paint(ui.painter(), i, egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), egui::vec2(16.0, 16.0)), if on { p.accent } else { p.weak });
+                    x += 26.0;
+                }
+                ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
+                resp.clicked()
+            };
+            ui.add_space(4.0);
             for pr in &self.state.projects {
-                if ui.selectable_label(project.as_ref().is_some_and(|c| c.id == pr.id), &pr.name).clicked() {
+                if row(ui, Some(Icon::Folder), &pr.name, project.as_ref().is_some_and(|c| c.id == pr.id)) {
                     pick = Some(pr.id.clone());
                     ui.close();
                 }
             }
+            ui.add_space(2.0);
             ui.separator();
-            if ui.button(tr("Add project…")).clicked() {
+            ui.add_space(2.0);
+            if row(ui, Some(Icon::FolderPlus), tr("Add project…"), false) {
                 add = true;
                 ui.close();
             }
+            ui.add_space(4.0);
         });
         if let Some(id) = pick {
             self.code.set_project(Some(id.clone()));
@@ -1115,10 +1300,21 @@ impl App {
             self.adding_project = true;
         }
         ui.add_space(8.0);
+        self.scm.set_dirs(project.as_ref().map(|pr| pr.roots().into_iter().map(std::path::PathBuf::from).collect()).unwrap_or_default());
         match &project {
+            Some(_) if scm => {
+                let h = (ui.available_height() - 44.0).max(60.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| self.scm.sidebar(ui, p));
+                if let Some(f) = self.scm.open_request.take() {
+                    self.code.open(&f);
+                    self.state.scm_mode = false;
+                    self.state.code_mode = true;
+                    self.dirty = true;
+                }
+            }
             Some(pr) => {
-                let root = std::path::PathBuf::from(&pr.path);
-                ui.allocate_ui(egui::vec2(ui.available_width(), (ui.available_height() - 44.0).max(60.0)), |ui| self.code.explorer(ui, &root, p));
+                let roots: Vec<std::path::PathBuf> = pr.roots().into_iter().map(std::path::PathBuf::from).collect();
+                ui.allocate_ui(egui::vec2(ui.available_width(), (ui.available_height() - 44.0).max(60.0)), |ui| self.code.explorer(ui, &roots, p));
             }
             None => {
                 ui.label(RichText::new(tr("Add a project to browse its files.")).color(p.weak));
@@ -1131,12 +1327,19 @@ impl App {
         });
     }
 
+    /// Source control, centre: the diff of the chosen file.
+    fn scm_panel(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 });
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| self.scm.panel(ui, &p));
+    }
+
     /// Code mode, centre: the editor.
     fn code_panel(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
-        let root = self.code_project().map(|pr| std::path::PathBuf::from(pr.path));
+        let roots: Vec<std::path::PathBuf> = self.code_project().map(|pr| pr.roots().into_iter().map(std::path::PathBuf::from).collect()).unwrap_or_default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 });
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| self.code.editor(ui, root.as_deref(), &p));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| self.code.editor(ui, &roots, &p));
         self.code.dialogs(ui.ctx(), &p);
     }
 
@@ -1496,7 +1699,7 @@ impl App {
                 let used = self.state.threads.iter().rposition(|t| t.project.as_deref() == Some(pr.id.as_str())).map_or(-1, |n| n as i64);
                 (used * 1000 + i as i64, pr.clone())
             })
-            .filter(|(_, pr)| needle.is_empty() || pr.name.to_lowercase().contains(&needle) || pr.path.to_lowercase().contains(&needle))
+            .filter(|(_, pr)| needle.is_empty() || pr.name.to_lowercase().contains(&needle) || pr.roots().iter().any(|r| r.to_lowercase().contains(&needle)))
             .collect();
         projects.sort_by(|a, b| b.0.cmp(&a.0));
         if !projects.is_empty() {
@@ -1509,7 +1712,7 @@ impl App {
         for (_, pr) in projects {
             let selected = current.as_deref() == Some(pr.id.as_str());
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&pr.path);
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(pr.roots().join("\n"));
             if resp.hovered() {
                 ui.painter().rect_filled(rect, 8.0, p.bubble);
             }
@@ -1560,38 +1763,122 @@ impl App {
         }
         let p = palette_of(ctx);
         let mut close = scrim(ctx, "add_project_scrim");
-        egui::Window::new(tr("Add project")).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([460.0, 0.0]).show(ctx, |ui| {
-            ui.label(RichText::new(tr("Add project")).size(20.0).strong());
-            ui.add_space(4.0);
-            ui.label(RichText::new(tr("Pick a folder on this computer. The agent works on it through this app, wherever the agent runs.")).small().color(p.weak));
-            ui.add_space(10.0);
-            // the project lives on this computer: pick its folder with the system dialog
-            let pick = ui.add(egui::Button::new(format!("      {}", tr("Choose folder…"))).min_size(egui::vec2(ui.available_width(), 38.0)).corner_radius(10));
-            icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(pick.rect.left_center() + egui::vec2(24.0, 0.0), egui::vec2(18.0, 18.0)), p.text);
-            if pick.clicked() {
-                let mut dialog = rfd::FileDialog::new().set_title(tr("Choose a project folder"));
+        egui::Window::new(tr("Create project")).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(20).inner_margin(Margin::same(24))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([520.0, 0.0]).show(ctx, |ui| {
+            // title and close
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("Create project")).size(22.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                    icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(r.center(), egui::vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.weak });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(14.0);
+            // the name, with a folder glyph in a cell on the left
+            let width = ui.available_width();
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
+            let stroke = egui::Stroke::new(1.0, p.line);
+            ui.painter().rect(row, 14.0, p.card, stroke, egui::StrokeKind::Inside);
+            let cell = egui::Rect::from_min_size(row.min, egui::vec2(44.0, 44.0));
+            ui.painter().vline(cell.right(), row.y_range(), stroke);
+            icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(cell.center(), egui::vec2(18.0, 18.0)), p.text);
+            let edit = egui::Rect::from_min_max(egui::pos2(cell.right() + 8.0, row.top() + 4.0), egui::pos2(row.right() - 8.0, row.bottom() - 4.0));
+            ui.put(edit, egui::TextEdit::singleline(&mut self.add_project.name).hint_text(tr("Project name")).frame(egui::Frame::NONE).desired_width(edit.width()).align(egui::Align2::LEFT_CENTER));
+            ui.add_space(16.0);
+            // "Source folders" on the left, where they live on the right
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("Source folders")).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(tr("This computer")).color(p.weak).strong());
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 16.0), egui::Sense::hover());
+                    let st = egui::Stroke::new(1.4, p.weak);
+                    let screen = egui::Rect::from_min_max(egui::pos2(r.left() + 3.0, r.top() + 1.5), egui::pos2(r.right() - 3.0, r.bottom() - 4.5));
+                    ui.painter().rect_stroke(screen, 2.0, st, egui::StrokeKind::Inside);
+                    ui.painter().hline(r.left()..=r.right(), r.bottom() - 1.5, st);
+                });
+            });
+            ui.add_space(6.0);
+            // the folders: a card of rows, then the "add" row (or a centred invitation while empty)
+            let mut drop_at = None;
+            let mut add = false;
+            let frame = egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(14);
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if self.add_paths.is_empty() {
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(tr("Add folders on this computer")).color(p.weak));
+                        ui.add_space(10.0);
+                        let label = tr("Add");
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0 + 6.0 + galley.size().x + 28.0, 32.0), egui::Sense::click());
+                        let fill = if resp.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { p.bubble };
+                        ui.painter().rect_filled(r, 16.0, fill);
+                        let left = r.left() + 14.0;
+                        icons::paint(ui.painter(), Icon::FolderPlus, egui::Rect::from_center_size(egui::pos2(left + 9.0, r.center().y), egui::vec2(18.0, 18.0)), p.text);
+                        ui.painter().galley(egui::pos2(left + 24.0, r.center().y - galley.size().y / 2.0), galley, p.text);
+                        add = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                    });
+                    ui.add_space(18.0);
+                } else {
+                    // a long list scrolls inside the card so the buttons below stay on screen
+                    let list_h = (self.add_paths.len() as f32 * 48.0).min(192.0);
+                    egui::ScrollArea::vertical().min_scrolled_height(list_h).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                        for (i, path) in self.add_paths.iter().enumerate() {
+                            let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
+                            icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(egui::pos2(row.left() + 28.0, row.center().y), egui::vec2(20.0, 20.0)), p.weak);
+                            let name = path.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or(path.as_str());
+                            ui.painter().text(egui::pos2(row.left() + 50.0, row.center().y), egui::Align2::LEFT_CENTER, name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+                            let x = egui::Rect::from_center_size(egui::pos2(row.right() - 24.0, row.center().y), egui::vec2(24.0, 24.0));
+                            let over = ui.rect_contains_pointer(x);
+                            icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(x.center(), egui::vec2(11.0, 11.0)), if over { p.bad } else { p.weak });
+                            if over && ui.input(|i| i.pointer.primary_clicked()) {
+                                drop_at = Some(i);
+                            }
+                            resp.on_hover_text(path);
+                            ui.painter().hline(row.x_range(), row.bottom(), stroke);
+                        }
+                    });
+                    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+                    let c = if resp.hovered() { p.text } else { p.weak };
+                    icons::paint(ui.painter(), Icon::FolderPlus, egui::Rect::from_center_size(egui::pos2(row.left() + 28.0, row.center().y), egui::vec2(20.0, 20.0)), c);
+                    ui.painter().text(egui::pos2(row.left() + 50.0, row.center().y), egui::Align2::LEFT_CENTER, tr("Add folder"), egui::TextStyle::Body.resolve(ui.style()), p.text);
+                    add = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                }
+            });
+            if let Some(i) = drop_at {
+                self.add_paths.remove(i);
+            }
+            if add {
+                let mut dialog = rfd::FileDialog::new().set_title(tr("Choose project folders"));
                 if let Some(home) = dirs::home_dir() {
                     dialog = dialog.set_directory(home);
                 }
-                if let Some(dir) = dialog.pick_folder() {
-                    self.add_project.path = dir.to_string_lossy().into_owned();
+                if let Some(dirs) = dialog.pick_folders() {
+                    for dir in dirs {
+                        let d = dir.to_string_lossy().into_owned();
+                        if !self.add_paths.contains(&d) {
+                            self.add_paths.push(d);
+                        }
+                    }
                 }
             }
-            ui.add_space(8.0);
-            field(ui, &p, tr("Folder"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.path).hint_text("/Users/you/project").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-            let typed = self.add_project.path.trim().to_string();
-            let missing = !typed.is_empty() && !std::path::Path::new(&typed).is_dir();
-            if missing {
-                ui.label(RichText::new(tr("That folder does not exist on this computer.")).small().color(p.bad));
-            }
-            field(ui, &p, tr("Name (optional)"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_project.name).hint_text(tr("The folder's name")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let ok = !self.add_project.path.trim().is_empty() && std::path::Path::new(self.add_project.path.trim()).is_dir();
-                if primary_button(ui, tr("Add project"), ok, &p) {
-                    let mut pr = std::mem::take(&mut self.add_project);
+            ui.add_space(22.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = !self.add_paths.is_empty();
+                let (fill, color) = if ok { (p.text, p.card) } else { (p.bubble, p.weak) };
+                let btn = ui.add(egui::Button::new(RichText::new(tr("Create project")).color(color).strong()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(14).min_size(egui::vec2(0.0, 42.0)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
+                if ok && btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    // one project, however many folders it has
+                    let mut paths = std::mem::take(&mut self.add_paths).into_iter().map(|d| d.trim().trim_end_matches('/').to_string());
+                    let mut pr = self.add_project.clone();
                     pr.id = new_id();
-                    pr.path = pr.path.trim().trim_end_matches('/').to_string();
+                    pr.path = paths.next().unwrap_or_default();
+                    pr.extra = paths.collect();
                     if pr.name.trim().is_empty() {
                         pr.name = pr.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
                     }
@@ -1601,7 +1888,7 @@ impl App {
                     self.dirty = true;
                     close = true;
                 }
-                if ui.button(tr("Cancel")).clicked() {
+                if ui.add(egui::Button::new(RichText::new(tr("Cancel")).color(p.weak).strong()).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 42.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     close = true;
                 }
             });
@@ -1609,6 +1896,7 @@ impl App {
         if close {
             self.adding_project = false;
             self.add_project = Project::default();
+            self.add_paths.clear();
         }
     }
 
@@ -1704,7 +1992,41 @@ impl App {
                     ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.add_space(8.0);
                         let mut n = 0;
+                        // working steps hidden under a turn's "took" line: (first, last) item index
+                        let mut folded: Option<(usize, usize)> = None;
                         while n < t.items.len() {
+                            if let Some((a, b)) = folded {
+                                if n > b {
+                                    folded = None;
+                                } else if n >= a {
+                                    n = b + 1;
+                                    folded = None;
+                                    continue;
+                                }
+                            }
+                            if let Item::Elapsed(secs) = &t.items[n] {
+                                let end = t.items[n + 1..].iter().position(|i| matches!(i, Item::User(_))).map_or(t.items.len(), |i| n + 1 + i);
+                                let last = t.items[n + 1..end].iter().rposition(|i| matches!(i, Item::Tool(_) | Item::Thought(_) | Item::Permission { .. } | Item::Plan(_)));
+                                let more_id = ui.make_persistent_id(("took", &id, n));
+                                let open = ui.data_mut(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
+                                let label = trf("Took {}", &[&format_elapsed(*secs)]);
+                                let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+                                let g = ui.painter().layout_no_wrap(label, egui::TextStyle::Body.resolve(ui.style()), p.weak);
+                                let w = g.size().x;
+                                ui.painter().galley(egui::pos2(row.left(), row.center().y - g.size().y / 2.0), g, p.weak);
+                                icons::chevron_icon(ui, if open { 1.0 } else { 0.0 }, &resp.clone().with_new_rect(egui::Rect::from_center_size(egui::pos2(row.left() + w + 14.0, row.center().y), egui::vec2(14.0, 14.0))));
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    ui.data_mut(|d| d.insert_temp(more_id, !open));
+                                }
+                                if !open {
+                                    if let Some(l) = last {
+                                        folded = Some((n + 1, n + 1 + l));
+                                    }
+                                }
+                                ui.add_space(10.0);
+                                n += 1;
+                                continue;
+                            }
                             // consecutive tool calls fold into one line
                             if matches!(t.items[n], Item::Tool(_)) {
                                 let start = n;
@@ -1712,9 +2034,11 @@ impl App {
                                     n += 1;
                                 }
                                 let tools: Vec<&crate::model::ToolItem> = t.items[start..n].iter().filter_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).collect();
-                                ui.push_id(start, |ui| tool_group(ui, &tools, &p));
+                                // the review card of this turn, if the turn changed files
+                                let changes = t.items[n..].iter().take_while(|i| !matches!(i, Item::User(_))).find_map(|i| if let Item::Changes { files, .. } = i { Some(files.as_slice()) } else { None });
+                                ui.push_id(start, |ui| tool_group(ui, &tools, changes, &p));
                             } else {
-                                let shown = ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col));
+                                let shown = ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col, &self.undone));
                                 let text = match &t.items[n] {
                                     Item::User(s) => Some((s.clone(), s.clone())),
                                     Item::Agent(s) => Some((plain_text(s), s.clone())),
@@ -1862,6 +2186,19 @@ impl App {
         let box_id = ui.make_persistent_id(("composer", id));
         let focused = ui.ctx().memory(|m| m.has_focus(box_id));
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        // the agent's guess at the next message shows in the empty box; Tab takes it
+        let suggestion = if busy || !self.draft.text.is_empty() { None } else { self.state.thread(id).and_then(|t| t.suggestion.clone()) };
+        if focused && suggestion.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+            self.draft.text = suggestion.clone().unwrap_or_default();
+            if let Some(t) = self.state.thread_mut(id) {
+                t.suggestion = None;
+            }
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), box_id) {
+                let end = egui::text::CCursor::new(self.draft.text.chars().count());
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                st.store(ui.ctx(), box_id);
+            }
+        }
         let stroke = egui::Stroke::new(1.0, if focused { p.accent.gamma_multiply(0.7) } else { p.line });
         let mut go = enter;
         let mut pick_files = focused && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::U));
@@ -1913,6 +2250,10 @@ impl App {
         let dragging = !no_images && ui.input(|i| !i.raw.hovered_files.is_empty());
         let stroke = if dragging { egui::Stroke::new(2.0, p.accent) } else { stroke };
         let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
+        let hint = match &suggestion {
+            Some(sug) if !dragging => format!("{sug}   Tab"),
+            _ => hint.to_string(),
+        };
         let boxed = egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 10 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !self.draft.images.is_empty() {
@@ -2567,7 +2908,7 @@ fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
 
 /// The filled call-to-action button; true when clicked. A disabled one is drawn by hand so its
 /// text stays readable: muted fill, muted but clear text, no click.
-fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, p: &theme::Palette) -> bool {
+pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, p: &theme::Palette) -> bool {
     let (fill, color) = if enabled { (p.accent, Color32::WHITE) } else { (p.bubble, p.weak) };
     let r = ui.add(egui::Button::new(RichText::new(text).color(color).strong()).fill(fill).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 32.0)).sense(if enabled { egui::Sense::click() } else { egui::Sense::hover() }));
     if enabled {
@@ -2681,22 +3022,27 @@ fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, label: &str, c
 }
 
 /// The chat / code switch: two icon buttons in a pill. Returns the new mode when one is clicked.
-fn mode_switch(ui: &mut egui::Ui, code: bool, p: &theme::Palette) -> Option<bool> {
+fn mode_switch(ui: &mut egui::Ui, mode: usize, changes: usize, p: &theme::Palette) -> Option<usize> {
     let mut picked = None;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 32.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(123.0, 32.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 10.0, p.bubble);
-    for (n, (icon, tip, is_code)) in [(Icon::Chat, tr("Chat"), false), (Icon::Code, tr("Code"), true)].into_iter().enumerate() {
+    for (n, (icon, tip)) in [(Icon::Chat, tr("Chat")), (Icon::Code, tr("Code")), (Icon::Branch, tr("Source control"))].into_iter().enumerate() {
         let cell = egui::Rect::from_min_size(rect.min + egui::vec2(3.0 + n as f32 * 39.0, 3.0), egui::vec2(39.0, 26.0));
         let resp = ui.interact(cell, ui.make_persistent_id(("mode", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-        let on = code == is_code;
+        let on = mode == n;
         if on {
             ui.painter().rect(cell, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
         } else if resp.hovered() {
             ui.painter().rect_filled(cell, 8.0, p.line.gamma_multiply(0.5));
         }
         icons::paint(ui.painter(), icon, cell, if on { p.text } else { p.weak });
+        if n == 2 && changes > 0 {
+            let badge = egui::Rect::from_center_size(cell.right_top() + egui::vec2(-5.0, 4.0), egui::vec2(14.0, 12.0));
+            ui.painter().rect_filled(badge, 6.0, p.accent);
+            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, changes.min(99), egui::FontId::proportional(9.0), egui::Color32::WHITE);
+        }
         if resp.clicked() && !on {
-            picked = Some(is_code);
+            picked = Some(n);
         }
     }
     picked
@@ -2863,7 +3209,7 @@ fn field(ui: &mut egui::Ui, p: &theme::Palette, label: &str, input: impl FnOnce(
 }
 
 /// A file's patch, one full-width tinted row per line, scrolling sideways for long lines.
-fn diff_lines(ui: &mut egui::Ui, patch: &crate::diffview::FileDiff, p: &theme::Palette) {
+pub(crate) fn diff_lines(ui: &mut egui::Ui, patch: &crate::diffview::FileDiff, p: &theme::Palette) {
     use crate::diffview::Kind;
     if patch.binary {
         ui.label(RichText::new(tr("Binary file")).color(p.weak));
@@ -2913,6 +3259,23 @@ fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
 
 /// One clickable list row: highlight on hover/selection, text cut with "…", optional busy dot.
 /// A sidebar thread row. The bool is true when its hover trash icon was clicked.
+/// A section title with the turning chevron after it, folding on a click. Returns the fold state, the row and its response.
+fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, title: &str) -> (egui::collapsing_header::CollapsingState, egui::Rect, egui::Response) {
+    let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(("section", id)), true);
+    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let galley = ui.painter().layout_no_wrap(title.to_string(), egui::FontId::proportional(13.5), p.weak);
+    let w = galley.size().x;
+    ui.painter().galley(egui::pos2(row.left() + 6.0, row.center().y - galley.size().y / 2.0), galley, p.weak);
+    if resp.clicked() {
+        fold.toggle(ui);
+    }
+    let chev = egui::Rect::from_center_size(egui::pos2(row.left() + 6.0 + w + 12.0, row.center().y), egui::vec2(14.0, 14.0));
+    icons::chevron_icon(ui, fold.openness(ui.ctx()) , &resp.clone().with_new_rect(chev));
+    fold.store(ui.ctx());
+    (fold, row, resp)
+}
+
 fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, busy: bool, deletable: bool, p: &theme::Palette) -> (egui::Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
     if selected || resp.hovered() {
@@ -2973,20 +3336,43 @@ fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
     });
 }
 
-/// Consecutive tool calls: one is a row, several fold under "Ran N commands".
-fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], p: &theme::Palette) {
+/// Consecutive tool calls: one is a row, several fold under a summary such as
+/// "Edited ui.rs, ran 4 commands +48 \u{2212}7". `changes` are the files the turn changed.
+fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], changes: Option<&[crate::model::FileRow]>, p: &theme::Palette) {
     if let [one] = tools {
         return tool_row(ui, one, p);
     }
     let running = tools.iter().any(|t| t.status == "in_progress");
     let failed = tools.iter().filter(|t| t.status == "failed").count();
-    let mut title = trf("Ran {} commands", &[&tools.len().to_string()]);
+    let edits = tools.iter().filter(|t| matches!(t.kind.as_str(), "edit" | "delete" | "move")).count();
+    let others = tools.len() - edits;
+    let mut parts: Vec<String> = Vec::new();
+    if edits > 0 {
+        parts.push(match changes {
+            Some([one]) => trf("Edited {}", &[one.path.rsplit('/').next().unwrap_or(&one.path)]),
+            Some(files) if !files.is_empty() => trf("Edited {} files", &[&files.len().to_string()]),
+            _ => trf("Edited {} files", &[&edits.to_string()]),
+        });
+    }
+    if others > 0 {
+        parts.push(trf(if edits > 0 { "ran {} commands" } else { "Ran {} commands" }, &[&others.to_string()]));
+    }
+    let sep = if i18n::current() == i18n::Lang::Zh { "\u{ff0c}" } else { ", " };
+    let mut title = parts.join(sep);
     if failed > 0 {
         title.push_str(&trf(", {} failed", &[&failed.to_string()]));
     }
+    let totals = changes.map(|fs| fs.iter().fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions)));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&title, 0.0, egui::TextFormat::simple(font.clone(), p.weak));
+    if let Some((a, d)) = totals.filter(|(a, d)| a + d > 0) {
+        job.append(&format!("+{a}"), 10.0, egui::TextFormat::simple(font.clone(), p.ok));
+        job.append(&format!("\u{2212}{d}"), 6.0, egui::TextFormat::simple(font, p.bad));
+    }
     ui.horizontal(|ui| {
         status_icon(ui, if running { "in_progress" } else if failed > 0 { "failed" } else { "completed" }, p);
-        icons::header(RichText::new(title).color(p.weak)).id_salt(("group", &tools[0].id)).default_open(false).show(ui, |ui| {
+        icons::header(job).id_salt(("group", &tools[0].id)).default_open(false).show(ui, |ui| {
             for t in tools {
                 tool_row(ui, t, p);
             }
@@ -2994,7 +3380,16 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], p: &theme::P
     });
 }
 
-fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32) {
+/// "2m 6s", "45s", "1h 3m".
+fn format_elapsed(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32, undone: &std::collections::HashSet<String>) {
     match item {
         Item::User(t) => {
             // the bubble hugs its text and sits at the right edge
@@ -3013,7 +3408,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 ui.label(RichText::new(t).color(p.weak));
             });
         }
-        Item::Tool(_) => {}
+        Item::Tool(_) | Item::Elapsed(_) => {}
         Item::Permission { req, title, options, answer } => {
             egui::Frame::new().fill(p.warn_fill).stroke(egui::Stroke::new(1.0, p.warn_line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3060,6 +3455,81 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
         }
         Item::Notice(t) => {
             ui.label(RichText::new(tr(t)).small().color(p.bad));
+        }
+        Item::Changes { checkpoint, files } => {
+            let gone = undone.contains(checkpoint);
+            let (adds, dels) = files.iter().fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
+            let more_id = ui.make_persistent_id(("changes_more", checkpoint));
+            let mut expanded = ui.data_mut(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
+            const FIRST: usize = 3;
+            egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // header: icon tile, the count with +/-, and the two actions
+                egui::Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        // one line: the icon as big as the text, then the count and +/-
+                        let (icon, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        icons::paint(ui.painter(), Icon::Diff, icon, p.weak);
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(trf(if files.len() == 1 { "Edited {} file" } else { "Edited {} files" }, &[&files.len().to_string()])).size(15.0));
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(format!("+{adds}")).size(15.0).color(p.ok));
+                        ui.label(RichText::new(format!("\u{2212}{dels}")).size(15.0).color(p.bad));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new(tr("View changes"))).fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                actions.push(Action::ShowChanges(checkpoint.clone()));
+                            }
+                            if gone {
+                                ui.label(RichText::new(tr("Undone")).color(p.weak));
+                            } else if ui.add(egui::Button::new(RichText::new(format!("{} \u{21b6}", tr("Undo")))).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.clone(), label: tr("the start of this turn").into() });
+                            }
+                        });
+                    });
+                });
+                let shown = if expanded { files.len() } else { files.len().min(FIRST) };
+                for f in &files[..shown] {
+                    let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
+                    ui.painter().rect_filled(rule, 0.0, p.line);
+                    egui::Frame::new().inner_margin(Margin::symmetric(14, 11)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (dir, name) = f.path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n)).unwrap_or((String::new(), &f.path));
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(RichText::new(format!("\u{2212}{}", f.deletions)).color(p.bad));
+                                ui.label(RichText::new(format!("+{}", f.additions)).color(p.ok));
+                                // long paths are cut from the left of the folder part, the file name stays
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let font = egui::TextStyle::Body.resolve(ui.style());
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(&dir, 0.0, egui::TextFormat::simple(font.clone(), p.weak));
+                                    job.append(name, 0.0, egui::TextFormat::simple(font, if gone { p.weak } else { p.text }));
+                                    ui.add(egui::Label::new(job).truncate());
+                                });
+                            });
+                        });
+                    });
+                }
+                if files.len() > FIRST {
+                    let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
+                    ui.painter().rect_filled(rule, 0.0, p.line);
+                    let hidden = files.len() - FIRST;
+                    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+                    let label = if expanded { tr("Show fewer").to_string() } else { trf("Show {} more files", &[&hidden.to_string()]) };
+                    let g = ui.painter().layout_no_wrap(label, egui::TextStyle::Body.resolve(ui.style()), p.text);
+                    let w = g.size().x;
+                    ui.painter().galley(egui::pos2(row.left() + 14.0, row.center().y - g.size().y / 2.0), g, p.text);
+                    icons::chevron_icon(ui, if expanded { 1.0 } else { 0.0 }, &resp.clone().with_new_rect(egui::Rect::from_center_size(egui::pos2(row.left() + 14.0 + w + 14.0, row.center().y), egui::vec2(14.0, 14.0))));
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        expanded = !expanded;
+                    }
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(more_id, expanded));
         }
     }
 }

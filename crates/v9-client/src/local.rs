@@ -178,6 +178,9 @@ impl AgentTerms {
                 cmd.env(k, v);
             }
         }
+    // no console window flashing up for a child of a GUI app
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         // its own process group, so killing the command also ends what it started
         #[cfg(unix)]
         cmd.process_group(0);

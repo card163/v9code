@@ -43,6 +43,9 @@ pub enum Cmd {
     Probe { connection: String, link: ProxyLink },
     /// Changes the permission mode or the model of the session.
     SetChoice { thread: String, kind: acp::ChoiceKind, via: acp::Via, value: String },
+    /// Asks the agent, in a side session that stays out of the conversation, for a title (the
+    /// first turn only) and a guess at what the user will say next. Answered with `Event::Assist`.
+    Assist { thread: String, user: String, agent: String, want_title: bool },
 }
 
 #[derive(Debug)]
@@ -56,6 +59,7 @@ enum ThreadCmd {
     Prompt(String, Vec<acp::Image>),
     Cancel,
     Answer(String, Option<String>),
+    Assist { user: String, agent: String, want_title: bool },
 }
 
 pub struct Backend {
@@ -107,6 +111,12 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Prompt { thread, text, images } => forward(&threads, &thread, ThreadCmd::Prompt(text, images), &emit),
             Cmd::Cancel { thread } => forward(&threads, &thread, ThreadCmd::Cancel, &emit),
             Cmd::Answer { thread, req, option } => forward(&threads, &thread, ThreadCmd::Answer(req, option), &emit),
+            // a missing helper is no error worth showing: the title stays as it is
+            Cmd::Assist { thread, user, agent, want_title } => {
+                if let Some(t) = threads.get(&thread) {
+                    let _ = t.send(ThreadCmd::Assist { user, agent, want_title });
+                }
+            }
             Cmd::Checkpoints { ref thread }
             | Cmd::CreateCheckpoint { ref thread, .. }
             | Cmd::Diff { ref thread, .. }
@@ -214,7 +224,11 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
     let mut asking: HashMap<String, Value> = HashMap::new();
     // A turn's result goes through this loop, not straight to the UI, so that every update
     // the agent sent before it is delivered first.
-    let (done_tx, mut done_rx) = tmpsc::unbounded_channel::<Result<String, String>>();
+    let (done_tx, mut done_rx) = tmpsc::unbounded_channel::<(Result<String, String>, Option<String>)>();
+
+    // the side session for titles and suggestions: its id once made, and the text it streamed
+    let side: Arc<tokio::sync::Mutex<Option<String>>> = Arc::new(tokio::sync::Mutex::new(None));
+    let side_text: Arc<std::sync::Mutex<HashMap<String, String>>> = Arc::default();
 
     let shells = Arc::new(Shells::default());
     let agent_terms = Arc::new(AgentTerms::default());
@@ -222,8 +236,10 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
         let (client, done_tx, session, root, emit, thread) = (client.clone(), done_tx.clone(), session.clone(), root.clone(), emit.clone(), thread.clone());
         tokio::spawn(async move {
             // a checkpoint of the project before every prompt, so what the agent changes can be seen and undone
+            let mut before = None;
             if let Some(root) = &root {
                 if let Ok(checkpoint) = git::create(root, &session, &format!("Before: {text}")).await {
+                    before = Some(checkpoint.id.clone());
                     emit.event(Event::CheckpointCreated { thread, checkpoint: checkpoint_row(&checkpoint) });
                 }
             }
@@ -232,7 +248,7 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                 .await
                 .map(|r| r["stopReason"].as_str().unwrap_or("end_turn").to_string())
                 .map_err(|e| e.to_string());
-            let _ = done_tx.send(result);
+            let _ = done_tx.send((result, before));
         });
     };
     if let Some((text, images)) = first {
@@ -248,8 +264,13 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
             }
             Some(Incoming::Notification { method, params }) => {
                 if method == "session/update" {
-                    if let Some((_, update)) = acp::parse_update(&params) {
-                        if !matches!(update, Update::Other(_)) {
+                    if let Some((from, update)) = acp::parse_update(&params) {
+                        if from != session {
+                            // the side session: only its words matter
+                            if let Update::AgentText(t) = update {
+                                side_text.lock().unwrap().entry(from).or_default().push_str(&t);
+                            }
+                        } else if !matches!(update, Update::Other(_)) {
                             emit.event(Event::Update { thread: thread.clone(), update });
                         }
                     }
@@ -258,6 +279,8 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
             }
             Some(Incoming::Request { id, method, params }) => {
                 match (method.as_str(), acp::parse_permission(&params)) {
+                    // the side session must not use tools; refuse rather than ask the user
+                    ("session/request_permission", Some(p)) if p.session_id != session => client.respond(id, Ok(acp::permission_cancelled())),
                     ("session/request_permission", Some(p)) => {
                         let req = id.to_string();
                         asking.insert(req.clone(), id);
@@ -292,6 +315,19 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                     let (client, emit, thread, session, root, shells) = (client.clone(), emit.clone(), thread.clone(), session.clone(), root.clone(), shells.clone());
                     tokio::spawn(async move { run_ext(cmd, client, session, thread, root, shells, emit).await });
                 }
+                Some(ThreadCmd::Assist { user, agent, want_title }) => {
+                    let (client, emit, thread, cwd, side, side_text) = (client.clone(), emit.clone(), thread.clone(), cwd.clone(), side.clone(), side_text.clone());
+                    tokio::spawn(async move {
+                        let prompt = assist_prompt(&user, &agent, want_title);
+                        if let Some(reply) = side_ask(&client, &cwd, &side, &side_text, &prompt).await {
+                            let (title, next) = parse_assist(&reply);
+                            let title = if want_title { title } else { None };
+                            if title.is_some() || next.is_some() {
+                                emit.event(Event::Assist { thread, title, next });
+                            }
+                        }
+                    });
+                }
                 Some(ThreadCmd::Cancel) => client.notify("session/cancel", json!({"sessionId": session})),
                 Some(ThreadCmd::Answer(req, option)) => {
                     if let Some(id) = asking.remove(&req) {
@@ -308,16 +344,79 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                     break;
                 }
             }
-            Some(result) = done_rx.recv() => {
+            Some((result, before)) = done_rx.recv() => {
                 while let Ok(ev) = incoming.try_recv() {
                     if !handle(Some(ev), &mut asking) {
                         return;
                     }
                 }
                 emit.event(Event::Done { thread: thread.clone(), result });
+                // what this turn changed, for the review card in the conversation
+                if let (Some(root), Some(checkpoint)) = (&root, before) {
+                    if let Ok(d) = git::diff(root, &checkpoint, None).await {
+                        let files = d.files.iter().map(|f| FileRow { path: f.path.clone(), status: f.status.clone(), additions: f.additions, deletions: f.deletions }).collect();
+                        emit.event(Event::TurnChanges { thread: thread.clone(), checkpoint, files });
+                    }
+                }
             }
         }
     }
+}
+
+/// What to ask the agent for: a title for the whole conversation and the user's likely next message.
+fn assist_prompt(user: &str, agent: &str, want_title: bool) -> String {
+    let cut = |s: &str, n: usize| -> String {
+        let t: String = s.chars().take(n).collect();
+        if s.chars().count() > n { format!("{t}…") } else { t }
+    };
+    let title = if want_title {
+        "TITLE: a short title for this conversation, at most 20 characters (or 6 words), no quotes, no trailing punctuation\n"
+    } else {
+        ""
+    };
+    format!(
+        "You help a chat client. Do not use any tools and do not touch any files. Read the exchange below and reply with exactly these lines, nothing else:\n{title}NEXT: the single most likely next message the user would send, written in the user's own voice, one short sentence (under 60 characters). If no follow-up is natural, write NEXT: -\nWrite in the same language as the user's message.\n\n[User]\n{}\n\n[Assistant]\n{}",
+        cut(user, 600),
+        cut(agent, 1500)
+    )
+}
+
+/// Pulls the `TITLE:` and `NEXT:` lines out of the agent's answer.
+fn parse_assist(reply: &str) -> (Option<String>, Option<String>) {
+    let (mut title, mut next) = (None, None);
+    let clean = |v: &str| -> Option<String> {
+        let v = v.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '「' | '」' | '`' | '*')).trim();
+        (!v.is_empty() && v != "-" && v != "—").then(|| v.to_string())
+    };
+    for line in reply.lines() {
+        let line = line.trim().trim_start_matches(['*', '#', ' ']);
+        for (key, slot) in [("TITLE", &mut title), ("NEXT", &mut next)] {
+            if let Some(rest) = line.strip_prefix(key) {
+                if let Some(v) = rest.trim_start_matches(['*']).strip_prefix([':', '：']) {
+                    if slot.is_none() {
+                        *slot = clean(v.trim_start_matches(['*']));
+                    }
+                }
+            }
+        }
+    }
+    (title, next)
+}
+
+/// Asks one question in the side session (made on first use) and returns its whole answer.
+async fn side_ask(client: &AcpClient, cwd: &str, side: &tokio::sync::Mutex<Option<String>>, text: &std::sync::Mutex<HashMap<String, String>>, prompt: &str) -> Option<String> {
+    // one question at a time, so the answers do not mix
+    let mut slot = side.lock().await;
+    if slot.is_none() {
+        let s = client.request("session/new", acp::new_session_params(cwd, vec![])).await.ok()?;
+        *slot = Some(s["sessionId"].as_str()?.to_string());
+    }
+    let id = slot.clone()?;
+    text.lock().unwrap().remove(&id);
+    client.request("session/prompt", acp::prompt_params(&id, prompt)).await.ok()?;
+    // the last chunks may still be on their way to the loop that collects them
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    text.lock().unwrap().remove(&id)
 }
 
 fn checkpoint_row(c: &git::Checkpoint) -> CheckpointRow {
@@ -400,6 +499,16 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assist_answer_is_parsed() {
+        let (t, n) = parse_assist("TITLE: \"修复粘贴图片\"\nNEXT: 再加上拖拽支持");
+        assert_eq!((t.as_deref(), n.as_deref()), (Some("修复粘贴图片"), Some("再加上拖拽支持")));
+        let (t, n) = parse_assist("**NEXT:** run the tests");
+        assert_eq!((t, n.as_deref()), (None, Some("run the tests")));
+        assert_eq!(parse_assist("NEXT: -"), (None, None));
+        assert_eq!(parse_assist("nothing useful"), (None, None));
+    }
 
     #[test]
     fn resume_is_preferred_over_load() {

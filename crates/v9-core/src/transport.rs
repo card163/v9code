@@ -92,6 +92,9 @@ pub fn spawn_stdio(spec: Spawn<'_>) -> Result<(Lines, Child), String> {
     if let Some(dir) = spec.cwd {
         cmd.current_dir(dir);
     }
+    // no console window flashing up for a child of a GUI app
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", spec.program))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;

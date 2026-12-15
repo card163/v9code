@@ -97,6 +97,10 @@ jobs:
               ;;
             Windows)
               7z a "dist/V9-Code-$VERSION-$NAME.zip" "./$T/v9-client.exe"
+              # the installer (Inno Setup is preinstalled on the runner; install it if not)
+              command -v iscc >/dev/null || choco install innosetup -y --no-progress
+              ISCC="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
+              "$ISCC" "/DAppVersion=${VERSION#v}" "/DExePath=$(cygpath -w "$PWD/$T/v9-client.exe")" "/DOutDir=$(cygpath -w "$PWD/dist")" "/DOutName=V9-Code-$VERSION-$NAME-setup" "$(cygpath -w "$PWD/assets/installer.iss")"
               7z a "dist/v9-proxy-$VERSION-$NAME.zip" "./$T/v9-proxy.exe"
               ;;
           esac
@@ -130,7 +134,7 @@ jobs:
           cat > ../notes.md <<'NOTES'
           ## V9 Code
 
-          - **V9-Code-…**: the desktop client (egui). macOS: unzip and open `V9 Code.app`. The macOS builds are signed and notarized. If a build was made without the signing secrets, macOS warns on first launch: right-click the app and choose Open, or run `xattr -cr "V9 Code.app"`.
+          - **V9-Code-…**: the desktop client (egui). macOS: unzip and open `V9 Code.app`. Windows: run `…-windows-x64-setup.exe` to install (Start menu entry, optional desktop icon, uninstaller); it opens as a normal window app, with no console. The `.zip` is the portable exe. The macOS builds are signed and notarized. If a build was made without the signing secrets, macOS warns on first launch: right-click the app and choose Open, or run `xattr -cr "V9 Code.app"`.
           - **v9-proxy-…**: the ACP proxy for the machine that runs your agents (Claude, Codex, …). Run `v9-proxy --token <token> --listen 0.0.0.0:9765`, then add its address and token in the client's Settings. The Linux build is static.
           - `SHA256SUMS.txt` lists the checksums.
           NOTES

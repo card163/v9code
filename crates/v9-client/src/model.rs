@@ -27,6 +27,16 @@ pub struct Project {
     pub name: String,
     /// Directory on the machine the agent runs on.
     pub path: String,
+    /// Further folders of the same project (the first one is `path`).
+    #[serde(default)]
+    pub extra: Vec<String>,
+}
+
+impl Project {
+    /// Every folder of the project, the main one first.
+    pub fn roots(&self) -> Vec<String> {
+        std::iter::once(self.path.clone()).chain(self.extra.iter().cloned()).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -60,6 +70,10 @@ pub enum Item {
     Permission { req: String, title: String, options: Vec<OptionRow>, answer: Option<String> },
     Plan(Vec<PlanRow>),
     Notice(String),
+    /// What one turn did to the files, with a way back: restoring `checkpoint` undoes it.
+    Changes { checkpoint: String, files: Vec<FileRow> },
+    /// How long a turn took; folds the turn's working steps (tool calls, thoughts) away.
+    Elapsed(u64),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -82,6 +96,12 @@ pub struct Thread {
     pub connecting: bool,
     #[serde(skip)]
     pub busy: bool,
+    /// Not persisted: when the running turn began.
+    #[serde(skip)]
+    pub turn_started: Option<std::time::Instant>,
+    /// Not persisted: the agent's guess at the user's next message, shown in the empty input box.
+    #[serde(skip)]
+    pub suggestion: Option<String>,
     /// Not persisted: the proxy holds the checkpoints, per ACP session.
     #[serde(skip)]
     pub checkpoints: Vec<CheckpointRow>,
@@ -128,6 +148,9 @@ pub struct State {
     /// The window shows the code editor instead of the chat.
     #[serde(default)]
     pub code_mode: bool,
+    /// The window shows source control (the git state of the project).
+    #[serde(default)]
+    pub scm_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,7 +160,7 @@ pub struct CheckpointRow {
     pub time: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FileRow {
     pub path: String,
     pub status: String,
@@ -198,6 +221,10 @@ pub enum Event {
     Update { thread: String, update: Update },
     Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
     Done { thread: String, result: Result<String, String> },
+    /// A title for the thread and a guess at the next message, from the agent's side session.
+    Assist { thread: String, title: Option<String>, next: Option<String> },
+    /// The files a finished turn changed, measured from the checkpoint taken before it.
+    TurnChanges { thread: String, checkpoint: String, files: Vec<FileRow> },
     Closed { thread: String },
     /// What the agent offers to pick (permission mode, model), as it opened the session.
     Choices { thread: String, choices: Choices },
@@ -297,7 +324,9 @@ impl State {
             t.title = title_from(text);
         }
         t.items.push(Item::User(text.to_string()));
+        t.suggestion = None;
         t.busy = true;
+        t.turn_started = Some(std::time::Instant::now());
     }
 
     pub fn apply(&mut self, ev: Event) {
@@ -317,8 +346,13 @@ impl State {
                     t.live = true;
                     t.connecting = false;
                     t.session = Some(session);
-                    if restored == Some(false) {
-                        t.items.push(Item::Notice("The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.".into()));
+                    // only worth saying when there is history to forget, and only once
+                    let has_history = t.items.iter().any(|i| !matches!(i, Item::Notice(_)));
+                    let text = "The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.";
+                    // a restart that loses the session again must not stack a second copy
+                    let repeated = matches!(t.items.last(), Some(Item::Notice(n)) if n == text);
+                    if restored == Some(false) && has_history && !repeated {
+                        t.items.push(Item::Notice(text.into()));
                     }
                 }
             }
@@ -343,10 +377,34 @@ impl State {
             Event::Done { thread, result } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     t.busy = false;
+                    if let Some(started) = t.turn_started.take() {
+                        let from = t.items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |i| i + 1);
+                        if t.items[from..].iter().any(|i| matches!(i, Item::Tool(_) | Item::Thought(_))) {
+                            t.items.insert(from, Item::Elapsed(started.elapsed().as_secs()));
+                        }
+                    }
                     match result {
                         Ok(reason) if reason == "cancelled" => t.items.push(Item::Notice("Stopped.".into())),
                         Ok(_) => {}
                         Err(e) => t.items.push(Item::Notice(e)),
+                    }
+                }
+            }
+            Event::Assist { thread, title, next } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    if let Some(title) = title {
+                        t.title = title.chars().take(40).collect();
+                    }
+                    // an answer that arrives after the user has moved on is stale
+                    if !t.busy {
+                        t.suggestion = next.map(|n| n.chars().take(120).collect());
+                    }
+                }
+            }
+            Event::TurnChanges { thread, checkpoint, files } => {
+                if let Some(t) = self.thread_mut(&thread) {
+                    if !files.is_empty() {
+                        t.items.push(Item::Changes { checkpoint, files });
                     }
                 }
             }

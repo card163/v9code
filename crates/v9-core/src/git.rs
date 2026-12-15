@@ -46,6 +46,9 @@ async fn git(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, 
         Some(i) => cmd.env("GIT_INDEX_FILE", i),
         None => cmd.env_remove("GIT_INDEX_FILE"),
     };
+    // no console window flashing up for a child of a GUI app
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let out = cmd.output().await.map_err(|e| format!("cannot run git: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);

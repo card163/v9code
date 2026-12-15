@@ -10,6 +10,7 @@ pub mod icons;
 pub mod local;
 pub mod model;
 pub mod runtime;
+pub mod scm;
 pub mod store;
 pub mod termview;
 pub mod theme;

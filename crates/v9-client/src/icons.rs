@@ -21,6 +21,8 @@ pub enum Icon {
     PaneRight,
     More,
     Folder,
+    /// An opened folder: a project whose threads are showing.
+    FolderOpen,
     ArrowDown,
     Trash,
     Refresh,
@@ -43,6 +45,11 @@ pub enum Icon {
     Plug,
     /// A square with a slash: slash commands.
     Slash,
+    /// A git branch.
+    Branch,
+    Minus,
+    /// A curved arrow back: discard changes.
+    Undo,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -108,7 +115,59 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             }
         }
         Icon::Folder => {
-            line(p, &[at(-7.0, -4.0), at(-7.0, 5.0), at(7.0, 5.0), at(7.0, -2.0), at(0.5, -2.0), at(-1.0, -4.0), at(-7.0, -4.0)], s);
+            // a rounded outline with a small tab at the top left
+            let mut pts: Vec<Pos2> = Vec::new();
+            let corner = |pts: &mut Vec<Pos2>, cx: f32, cy: f32, a0: f32, a1: f32| {
+                for k in 0..=6 {
+                    let a = (a0 + (a1 - a0) * k as f32 / 6.0).to_radians();
+                    pts.push(at(cx + 2.2 * a.cos(), cy + 2.2 * a.sin()));
+                }
+            };
+            pts.push(at(-1.6, -5.0));
+            corner(&mut pts, -4.8, -2.8, 270.0, 180.0); // tab's top-left
+            corner(&mut pts, -4.8, 2.8, 180.0, 90.0); // bottom-left
+            corner(&mut pts, 4.8, 2.8, 90.0, 0.0); // bottom-right
+            corner(&mut pts, 4.8, -0.4, 0.0, -90.0); // top-right
+            pts.push(at(0.2, -2.6));
+            pts.push(at(-1.6, -5.0));
+            p.add(Shape::line(pts, s));
+        }
+        Icon::FolderOpen => {
+            // rounded corners: cut each vertex back by `r` along both edges and bend through it
+            let round = |v: &[(f32, f32)], closed: bool, r: f32| -> Vec<Pos2> {
+                let n = v.len();
+                let mut out = Vec::new();
+                for i in 0..n {
+                    let cur = v[i];
+                    if !closed && (i == 0 || i == n - 1) {
+                        out.push(at(cur.0, cur.1));
+                        continue;
+                    }
+                    let prev = v[(i + n - 1) % n];
+                    let next = v[(i + 1) % n];
+                    let toward = |o: (f32, f32)| {
+                        let (dx, dy) = (o.0 - cur.0, o.1 - cur.1);
+                        let l = (dx * dx + dy * dy).sqrt().max(0.001);
+                        let k = r.min(l / 2.0) / l;
+                        (cur.0 + dx * k, cur.1 + dy * k)
+                    };
+                    let (a, b) = (toward(prev), toward(next));
+                    for k in 0..=5 {
+                        let t = k as f32 / 5.0;
+                        let (u, w) = ((1.0 - t) * (1.0 - t), t * t);
+                        let m = 2.0 * t * (1.0 - t);
+                        out.push(at(u * a.0 + m * cur.0 + w * b.0, u * a.1 + m * cur.1 + w * b.1));
+                    }
+                }
+                if closed {
+                    out.push(out[0]);
+                }
+                out
+            };
+            // the back of the folder, with its tab, open at the bottom right
+            p.add(Shape::line(round(&[(-5.5, 3.5), (-7.0, 3.5), (-7.0, -4.6), (-1.8, -4.6), (-0.2, -2.8), (5.0, -2.8), (5.0, -0.8)], false, 1.8), s));
+            // the lifted front flap
+            p.add(Shape::line(round(&[(-7.0, 5.0), (-4.2, -0.6), (7.6, -0.6), (4.8, 5.0)], true, 1.6), s));
         }
         Icon::Attach => {
             // a paperclip: outer loop, then the inner hook, tilted 40 degrees
@@ -151,6 +210,24 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
         Icon::File => {
             line(p, &[at(-5.0, -7.0), at(2.0, -7.0), at(5.5, -3.5), at(5.5, 7.0), at(-5.0, 7.0), at(-5.0, -7.0)], s);
             line(p, &[at(2.0, -7.0), at(2.0, -3.5), at(5.5, -3.5)], s);
+        }
+        Icon::Minus => line(p, &[at(-6.0, 0.0), at(6.0, 0.0)], s),
+        Icon::Branch => {
+            p.circle_stroke(at(-3.5, -5.0), 2.0, s);
+            p.circle_stroke(at(-3.5, 5.0), 2.0, s);
+            p.circle_stroke(at(4.5, -2.5), 2.0, s);
+            line(p, &[at(-3.5, -3.0), at(-3.5, 3.0)], s);
+            line(p, &[at(4.5, -0.5), at(4.5, 1.0), at(-3.5, 2.0)], s);
+        }
+        Icon::Undo => {
+            let pts: Vec<Pos2> = (0..=10).map(|k| {
+                let a = (-90.0 + 180.0 * k as f32 / 10.0).to_radians();
+                at(1.0 + 4.5 * a.cos(), 1.0 + 4.5 * a.sin())
+            }).collect();
+            line(p, &pts, s);
+            line(p, &[at(1.0, -3.5), at(-4.0, -3.5)], s);
+            line(p, &[at(-1.0, -6.0), at(-4.0, -3.5), at(-1.0, -1.0)], s);
+            line(p, &[at(1.0, 5.5), at(-3.0, 5.5)], s);
         }
         Icon::Slash => {
             line(p, &[at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0), at(-6.0, -6.0)], s);

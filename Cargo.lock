@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "v9-client"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64",
  "dirs",
@@ -3799,7 +3799,7 @@ dependencies = [
 
 [[package]]
 name = "v9-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64",
  "futures-util",
@@ -3811,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "v9-proxy"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-util",
  "serde",
