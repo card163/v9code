@@ -226,7 +226,7 @@ impl AgentTerms {
                 _ = kill_rx.recv() => {
                     #[cfg(unix)]
                     if let Some(pid) = child.id() {
-                        let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status();
+                        let _ = tokio::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status().await;
                     }
                     let _ = child.kill().await;
                     child.wait().await

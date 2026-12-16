@@ -81,7 +81,7 @@ pub struct Backend {
 
 impl Backend {
     pub fn start(repaint: Arc<dyn Fn() + Send + Sync>) -> Backend {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(worker_threads()).thread_name("v9-backend").enable_all().build().expect("tokio runtime");
         let (cmds, rx) = tmpsc::unbounded_channel();
         let (out_tx, out) = mpsc::channel();
         let focus: Arc<Mutex<Option<String>>> = Arc::default();
@@ -102,6 +102,13 @@ impl Backend {
             *f = thread.map(String::from);
         }
     }
+}
+
+/// Every open thread keeps a connection, a reader and its tool calls on this runtime, so with
+/// several agents at once two workers leave them waiting on each other. The workers are idle
+/// threads when nothing happens, so a few more cost nothing.
+fn worker_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8)
 }
 
 /// When the window was last asked to repaint, and whether a later ask is already waiting.
