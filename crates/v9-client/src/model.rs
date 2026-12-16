@@ -308,6 +308,19 @@ pub enum Event {
     TermExit { thread: String, id: String, code: i64 },
 }
 
+impl Event {
+    /// The thread the event belongs to.
+    pub fn thread(&self) -> &str {
+        use Event::*;
+        match self {
+            Opened { thread, .. } | TakesImages { thread, .. } | Plugins { thread, .. } | OpenFailed { thread, .. } | Update { thread, .. } | Permission { thread, .. }
+            | Done { thread, .. } | Assist { thread, .. } | Completion { thread, .. } | TurnChanges { thread, .. } | Closed { thread } | Choices { thread, .. }
+            | ChoiceSet { thread, .. } | ChoiceFailed { thread, .. } | Checkpoints { thread, .. } | CheckpointCreated { thread, .. } | Diff { thread, .. }
+            | Restored { thread, .. } | TermOpened { thread, .. } | TermFailed { thread, .. } | TermOutput { thread, .. } | TermExit { thread, .. } => thread,
+        }
+    }
+}
+
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);

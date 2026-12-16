@@ -2,8 +2,10 @@
 //! [`Cmd`]s and drains [`Out`]s each frame, so no UI code ever awaits.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc as tmpsc;
@@ -73,6 +75,7 @@ enum ThreadCmd {
 pub struct Backend {
     cmds: tmpsc::UnboundedSender<Cmd>,
     pub out: mpsc::Receiver<Out>,
+    focus: Arc<Mutex<Option<String>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -81,26 +84,91 @@ impl Backend {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
         let (cmds, rx) = tmpsc::unbounded_channel();
         let (out_tx, out) = mpsc::channel();
-        runtime.spawn(dispatch(rx, Emit { tx: out_tx, repaint }));
-        Backend { cmds, out, _runtime: runtime }
+        let focus: Arc<Mutex<Option<String>>> = Arc::default();
+        let emit = Emit { tx: out_tx, repaint, focus: focus.clone(), gate: Arc::default(), handle: runtime.handle().clone() };
+        runtime.spawn(dispatch(rx, emit));
+        Backend { cmds, out, focus, _runtime: runtime }
     }
 
     pub fn send(&self, cmd: Cmd) {
         let _ = self.cmds.send(cmd);
     }
+
+    /// The thread on screen. What the other threads stream does not wake the window: it is
+    /// stored as it arrives and shows when the thread is opened.
+    pub fn set_focus(&self, thread: Option<&str>) {
+        let mut f = self.focus.lock().unwrap();
+        if f.as_deref() != thread {
+            *f = thread.map(String::from);
+        }
+    }
 }
+
+/// When the window was last asked to repaint, and whether a later ask is already waiting.
+#[derive(Default)]
+struct Gate {
+    last: Mutex<Option<Instant>>,
+    waiting: AtomicBool,
+}
+
+/// How often streamed words (agent text, tool output) repaint the window at most.
+const STREAM_GAP: Duration = Duration::from_millis(33);
+/// The same for terminal output, which should feel immediate.
+const TERM_GAP: Duration = Duration::from_millis(10);
 
 #[derive(Clone)]
 pub(crate) struct Emit {
     tx: mpsc::Sender<Out>,
     repaint: Arc<dyn Fn() + Send + Sync>,
+    focus: Arc<Mutex<Option<String>>>,
+    gate: Arc<Gate>,
+    handle: tokio::runtime::Handle,
 }
 
 impl Emit {
     fn out(&self, o: Out) {
+        // How soon the window has to show this: at once for anything that changes what the user
+        // can do (a request, a result, a status), within a frame or two for streamed words, and
+        // not at all for words of a thread that is not on screen.
+        let gap = match &o {
+            Out::Event(e @ Event::Update { .. }) => (self.on_screen(e.thread())).then_some(STREAM_GAP),
+            Out::Event(e @ Event::TermOutput { .. }) => (self.on_screen(e.thread())).then_some(TERM_GAP),
+            _ => Some(Duration::ZERO),
+        };
         let _ = self.tx.send(o);
-        (self.repaint)();
+        if let Some(gap) = gap {
+            self.repaint_within(gap);
+        }
     }
+
+    fn on_screen(&self, thread: &str) -> bool {
+        self.focus.lock().unwrap().as_deref() == Some(thread)
+    }
+
+    /// Repaints now if the last repaint was `gap` ago or more, otherwise once `gap` has passed
+    /// since it; asks that arrive meanwhile ride along on that one repaint.
+    fn repaint_within(&self, gap: Duration) {
+        let wait = {
+            let mut last = self.gate.last.lock().unwrap();
+            let wait = last.map_or(Duration::ZERO, |t| gap.saturating_sub(t.elapsed()));
+            if wait.is_zero() {
+                *last = Some(Instant::now());
+            }
+            wait
+        };
+        if wait.is_zero() {
+            (self.repaint)();
+        } else if !self.gate.waiting.swap(true, Ordering::SeqCst) {
+            let (gate, repaint) = (self.gate.clone(), self.repaint.clone());
+            self.handle.spawn(async move {
+                tokio::time::sleep(wait).await;
+                *gate.last.lock().unwrap() = Some(Instant::now());
+                gate.waiting.store(false, Ordering::SeqCst);
+                repaint();
+            });
+        }
+    }
+
     pub(crate) fn event(&self, e: Event) {
         self.out(Out::Event(e));
     }
@@ -651,5 +719,42 @@ mod tests {
         assert_eq!(restore_method(&both), Some(Restore::Resume));
         assert_eq!(restore_method(&load), Some(Restore::Load));
         assert_eq!(restore_method(&none), None);
+    }
+
+    #[test]
+    fn streamed_words_are_throttled_and_only_for_the_thread_on_screen() {
+        use std::sync::atomic::AtomicUsize;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let counter = repaints.clone();
+        let (tx, rx) = mpsc::channel();
+        let emit = Emit {
+            tx,
+            repaint: Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            focus: Arc::new(Mutex::new(Some("a".to_string()))),
+            gate: Arc::default(),
+            handle: rt.handle().clone(),
+        };
+        let words = |thread: &str| Event::Update { thread: thread.into(), update: Update::AgentText("x".into()) };
+        // another thread's words: stored, no repaint
+        for _ in 0..200 {
+            emit.event(words("b"));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(repaints.load(Ordering::SeqCst), 0);
+        // the thread on screen: many words, few repaints, and the last one is not lost
+        for _ in 0..200 {
+            emit.event(words("a"));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let n = repaints.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&n), "{n} repaints for 200 words");
+        // a request or a result is shown at once
+        let before = repaints.load(Ordering::SeqCst);
+        emit.event(Event::Done { thread: "b".into(), result: Ok("end_turn".into()) });
+        assert_eq!(repaints.load(Ordering::SeqCst), before + 1);
+        assert_eq!(rx.try_iter().count(), 401, "no event is dropped");
     }
 }

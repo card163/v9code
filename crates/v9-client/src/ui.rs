@@ -787,9 +787,14 @@ impl App {
     }
 
     fn drain(&mut self) {
+        self.backend.set_focus(self.state.selected.as_deref());
         while let Ok(out) = self.backend.out.try_recv() {
             self.dirty = true;
-            self.scroll_down = true;
+            // only what happens in the thread on screen moves its scroll position
+            self.scroll_down |= match &out {
+                Out::Event(e) => self.state.selected.as_deref() == Some(e.thread()),
+                _ => true,
+            };
             match out {
                 Out::Event(e) => {
                     let refresh = match &e {
