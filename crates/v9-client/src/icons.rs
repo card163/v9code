@@ -56,6 +56,8 @@ pub enum Icon {
     Minus,
     /// A curved arrow back: discard changes.
     Undo,
+    /// A pencil: edit.
+    Edit,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -79,13 +81,18 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(2.2, 2.2), at(6.5, 6.5)], s);
         }
         Icon::Gear => {
-            p.circle_stroke(c, 3.0, s);
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                let d = vec2(a.cos(), a.sin());
-                line(p, &[c + d * 5.2, c + d * 7.4], Stroke::new(2.0, color));
+            // a six-toothed cog outline with a ring in the middle
+            let mut pts = Vec::new();
+            for k in 0..6 {
+                let mid = k as f32 * std::f32::consts::FRAC_PI_3;
+                for (da, rad) in [(-24.0f32, 5.6f32), (-12.0, 7.6), (12.0, 7.6), (24.0, 5.6)] {
+                    let a = mid + da.to_radians();
+                    pts.push(c + vec2(a.cos(), a.sin()) * rad);
+                }
             }
-            p.circle_stroke(c, 5.4, Stroke::new(1.2, color));
+            pts.push(pts[0]);
+            line(p, &pts, Stroke::new(1.5, color));
+            p.circle_stroke(c, 2.6, Stroke::new(1.5, color));
         }
         Icon::Copy => {
             p.rect_stroke(Rect::from_min_size(at(-6.0, -3.0), vec2(8.5, 9.0)), 2.0, s, StrokeKind::Inside);
@@ -218,7 +225,17 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[r(0.0, 4.0), r(0.0, 8.0)], s);
         }
         Icon::Chat => {
-            line(p, &[at(-6.5, -5.0), at(6.5, -5.0), at(6.5, 3.0), at(1.0, 3.0), at(-3.0, 6.5), at(-3.0, 3.0), at(-6.5, 3.0), at(-6.5, -5.0)], s);
+            // two bubbles: a round one with a tail at the lower right, and an open arc behind it
+            let round = at(2.0, 2.0);
+            p.circle_stroke(round, 5.2, s);
+            line(p, &[at(5.4, 5.6), at(7.2, 7.4), at(4.0, 7.0)], s);
+            let arc: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = (-40.0f32 - 190.0 * i as f32 / 16.0).to_radians();
+                    at(-1.5, -1.5) + vec2(a.cos(), a.sin()) * 5.6
+                })
+                .collect();
+            line(p, &arc, s);
         }
         Icon::Code => {
             line(p, &[at(-3.5, -4.5), at(-8.0, 0.0), at(-3.5, 4.5)], s);
@@ -231,11 +248,22 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
         }
         Icon::Minus => line(p, &[at(-6.0, 0.0), at(6.0, 0.0)], s),
         Icon::Branch => {
-            p.circle_stroke(at(-3.5, -5.0), 2.0, s);
-            p.circle_stroke(at(-3.5, 5.0), 2.0, s);
-            p.circle_stroke(at(4.5, -2.5), 2.0, s);
-            line(p, &[at(-3.5, -3.0), at(-3.5, 3.0)], s);
-            line(p, &[at(4.5, -0.5), at(4.5, 1.0), at(-3.5, 2.0)], s);
+            // two nodes on top, one below on the left; the right one curves down into the stem
+            p.circle_stroke(at(-4.5, -5.0), 2.1, s);
+            p.circle_stroke(at(4.5, -5.0), 2.1, s);
+            p.circle_stroke(at(-4.5, 5.0), 2.1, s);
+            line(p, &[at(-4.5, -2.9), at(-4.5, 2.9)], s);
+            let curve: Vec<Pos2> = (0..=10)
+                .map(|k| {
+                    let a = (k as f32 / 10.0) * std::f32::consts::FRAC_PI_2;
+                    at(-4.5 + 9.0 * a.cos(), 0.8 - 3.7 * (1.0 - a.sin()))
+                })
+                .collect();
+            line(p, &curve, s);
+        }
+        Icon::Edit => {
+            line(p, &[at(-6.0, 6.0), at(-5.0, 2.0), at(3.5, -6.5), at(6.5, -3.5), at(-2.0, 5.0), at(-6.0, 6.0)], s);
+            line(p, &[at(1.0, -4.0), at(4.5, -0.5)], s);
         }
         Icon::Undo => {
             let pts: Vec<Pos2> = (0..=10).map(|k| {

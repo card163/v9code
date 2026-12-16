@@ -141,6 +141,6 @@ The client speaks English and Chinese. With no choice saved it follows the syste
 
 ## Releases
 
-Push a tag like `v0.0.3` and the `Release` workflow builds the client and the proxy for macOS (Apple silicon and Intel), Linux and Windows and publishes them as a GitHub release. Run it by hand from the Actions tab (with the tag) to add platforms to an existing release.
+Push a tag like `v0.0.4` and the `Release` workflow builds the client and the proxy for macOS (Apple silicon and Intel), Linux and Windows and publishes them as a GitHub release. Run it by hand from the Actions tab (with the tag) to add platforms to an existing release.
 
 macOS builds are signed with a Developer ID certificate and notarized when these repository secrets are set (the same ones the V8 project uses): `APPLE_CERTIFICATE` (base64 of the `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`. Without them the macOS build is left unsigned.

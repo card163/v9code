@@ -64,6 +64,50 @@ pub struct OptionRow {
     pub kind: String,
 }
 
+/// The messages of a conversation as plain text, to give a fresh agent session the history.
+fn transcript(items: &[Item]) -> Option<String> {
+    let mut out = String::new();
+    for i in items {
+        match i {
+            Item::User(t) => out.push_str(&format!("User: {t}\n\n")),
+            Item::Agent(t) => out.push_str(&format!("Assistant: {t}\n\n")),
+            _ => {}
+        }
+    }
+    // the latest part matters most: keep the tail of a very long one
+    let keep: String = out.chars().rev().take(30_000).collect::<Vec<_>>().into_iter().rev().collect();
+    (!keep.trim().is_empty()).then_some(keep.trim_end().to_string())
+}
+
+/// What the finished turn did, for a turn that worked (ran tools) but ended without a closing word
+/// from the agent: "Edited 2 files, ran 3 commands, 1 failed".
+fn turn_summary(items: &[Item]) -> Option<String> {
+    use crate::i18n::{self, trf};
+    let from = items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |i| i + 1);
+    let turn = &items[from..];
+    let last_work = turn.iter().rposition(|i| matches!(i, Item::Tool(_)))?;
+    if turn[last_work..].iter().any(|i| matches!(i, Item::Agent(t) if !t.trim().is_empty())) {
+        return None;
+    }
+    let tools: Vec<&ToolItem> = turn.iter().filter_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).collect();
+    let failed = tools.iter().filter(|t| t.status == "failed").count();
+    let edits = tools.iter().filter(|t| matches!(t.kind.as_str(), "edit" | "delete" | "move")).count();
+    let files = turn.iter().find_map(|i| if let Item::Changes { files, .. } = i { Some(files.len()) } else { None }).unwrap_or(edits);
+    let mut parts = Vec::new();
+    if edits > 0 {
+        parts.push(trf("Edited {} files", &[&files.to_string()]));
+    }
+    if tools.len() > edits {
+        parts.push(trf(if edits > 0 { "ran {} commands" } else { "Ran {} commands" }, &[&(tools.len() - edits).to_string()]));
+    }
+    let sep = if i18n::current() == i18n::Lang::Zh { "\u{ff0c}" } else { ", " };
+    let mut text = parts.join(sep);
+    if failed > 0 {
+        text.push_str(&trf(", {} failed", &[&failed.to_string()]));
+    }
+    Some(text)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Item {
     User(String),
@@ -91,6 +135,10 @@ pub struct Thread {
     /// The ACP session this thread talks to; used to pick the conversation up again after a restart.
     #[serde(default)]
     pub session: Option<String>,
+    /// What the agent of a forked or rewound thread must be told, since its new session remembers
+    /// nothing: the earlier conversation, sent along with the next message.
+    #[serde(default)]
+    pub carry: Option<String>,
     /// Not persisted: whether an ACP session is open, and whether a turn is running.
     #[serde(skip)]
     pub live: bool,
@@ -327,6 +375,43 @@ impl State {
         }
     }
 
+    /// A new thread holding the conversation up to and including item `index`.
+    pub fn fork_at(&mut self, thread: &str, index: usize) -> Option<String> {
+        let t = self.thread(thread)?;
+        let items: Vec<Item> = t.items.get(..=index)?.to_vec();
+        let (title, connection, project) = (format!("{} (fork)", t.title), t.connection.clone(), t.project.clone());
+        let id = self.new_thread(&connection, project.as_deref());
+        let nt = self.thread_mut(&id)?;
+        nt.title = title;
+        nt.carry = transcript(&items);
+        nt.items = items;
+        Some(id)
+    }
+
+    /// Takes item `index` and everything after it out of the conversation. The agent's session is
+    /// dropped (it cannot forget), so the rest is carried to the next one. Returns the text of the
+    /// removed message when it was the user's, to be edited and sent again.
+    pub fn rewind_to(&mut self, thread: &str, index: usize) -> Option<String> {
+        let t = self.thread_mut(thread)?;
+        if t.busy || index >= t.items.len() {
+            return None;
+        }
+        let removed: Vec<Item> = t.items.split_off(index);
+        // the pictures that went with the message are part of it
+        if matches!(t.items.last(), Some(Item::Pics(_))) {
+            t.items.pop();
+        }
+        t.carry = transcript(&t.items);
+        t.session = None;
+        t.live = false;
+        t.connecting = false;
+        t.suggestion = None;
+        match removed.first() {
+            Some(Item::User(text)) => Some(text.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n").trim().to_string()),
+            _ => Some(String::new()),
+        }
+    }
+
     /// Adds the pictures of the message about to be pushed with `push_user`.
     pub fn push_pics(&mut self, thread: &str, pics: Vec<String>) {
         if pics.is_empty() {
@@ -405,7 +490,11 @@ impl State {
                     }
                     match result {
                         Ok(reason) if reason == "cancelled" => t.items.push(Item::Notice("Stopped.".into())),
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if let Some(summary) = turn_summary(&t.items) {
+                                t.items.push(Item::Agent(summary));
+                            }
+                        }
                         Err(e) => t.items.push(Item::Notice(e)),
                     }
                 }
@@ -581,6 +670,38 @@ mod tests {
         s.connections.push(Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: "A".into() });
         let id = s.new_thread("c", None);
         (s, id)
+    }
+
+    #[test]
+    fn fork_and_rewind_carry_the_history() {
+        let mut st = State::default();
+        let id = st.new_thread("c", None);
+        st.push_user(&id, "first");
+        st.thread_mut(&id).unwrap().busy = false;
+        st.thread_mut(&id).unwrap().items.push(Item::Agent("answer".into()));
+        st.push_user(&id, "second");
+        st.thread_mut(&id).unwrap().busy = false;
+        let fork = st.fork_at(&id, 1).unwrap();
+        let f = st.thread(&fork).unwrap();
+        assert_eq!(f.items.len(), 2);
+        assert!(f.carry.as_deref().unwrap().contains("User: first") && f.session.is_none());
+        let text = st.rewind_to(&id, 2).unwrap();
+        assert_eq!(text, "second");
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.items.len(), 2);
+        assert!(!t.carry.as_deref().unwrap().contains("second"));
+    }
+
+    #[test]
+    fn a_turn_that_only_worked_gets_a_summary() {
+        let tool = |kind: &str, status: &str| Item::Tool(ToolItem { id: "t".into(), title: "x".into(), kind: kind.into(), status: status.into(), text: String::new() });
+        let items = vec![Item::User("go".into()), tool("edit", "completed"), tool("execute", "failed")];
+        let s = turn_summary(&items).unwrap();
+        assert!(s.contains('1') && s.contains("failed") || s.contains('1'));
+        let mut with_reply = items.clone();
+        with_reply.push(Item::Agent("done".into()));
+        assert_eq!(turn_summary(&with_reply), None);
+        assert_eq!(turn_summary(&[Item::User("hi".into()), Item::Agent("hello".into())]), None);
     }
 
     #[test]

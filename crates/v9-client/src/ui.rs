@@ -39,6 +39,9 @@ pub enum Block {
     Quote(String),
     /// `---`
     Rule,
+    /// A pipe table: its rows of cells (the divider row left out); the first row is the header
+    /// when a divider followed it.
+    Table(Vec<Vec<String>>, bool),
     Para(String),
 }
 
@@ -87,6 +90,21 @@ pub fn blocks(text: &str) -> Vec<Block> {
                 }
                 _ => out.push(Block::Quote(q.to_string())),
             }
+        } else if t.starts_with('|') && t.trim_end().len() > 1 {
+            flush(&mut para, &mut out);
+            let cells: Vec<String> = t.trim().trim_start_matches('|').trim_end_matches('|').split('|').map(|c| c.trim().to_string()).collect();
+            let divider = cells.iter().all(|c| !c.is_empty() && c.chars().all(|x| matches!(x, '-' | ':' | ' ')));
+            match out.last_mut() {
+                Some(Block::Table(rows, header)) => {
+                    if divider {
+                        *header = rows.len() == 1;
+                    } else {
+                        rows.push(cells);
+                    }
+                }
+                _ if divider => {}
+                _ => out.push(Block::Table(vec![cells], false)),
+            }
         } else if is_rule(t) {
             flush(&mut para, &mut out);
             out.push(Block::Rule);
@@ -133,8 +151,13 @@ pub enum Style {
 /// Splits one line of text into styled runs: `code`, **bold**, *italic*. A marker without a
 /// partner stays literal, so half-streamed text never flickers into odd shapes.
 pub fn inline(text: &str) -> Vec<(Style, String)> {
+    inline_ex(text).into_iter().map(|(s, t, _)| (s, t)).collect()
+}
+
+/// `inline`, with the address of each link run (empty for the other runs).
+fn inline_ex(text: &str) -> Vec<(Style, String, String)> {
     let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<(Style, String)> = Vec::new();
+    let mut out: Vec<(Style, String, String)> = Vec::new();
     let mut plain = String::new();
     let mut i = 0;
     let find = |from: usize, pat: &[char]| -> Option<usize> { (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..j + pat.len()] == *pat) };
@@ -144,9 +167,9 @@ pub fn inline(text: &str) -> Vec<(Style, String)> {
             if let Some(close) = (i + 1..chars.len()).find(|&j| chars[j] == ']').filter(|&j| j > i + 1 && chars.get(j + 1) == Some(&'(')) {
                 if let Some(end) = (close + 2..chars.len()).find(|&j| chars[j] == ')') {
                     if !plain.is_empty() {
-                        out.push((Style::Plain, std::mem::take(&mut plain)));
+                        out.push((Style::Plain, std::mem::take(&mut plain), String::new()));
                     }
-                    out.push((Style::Link, chars[i + 1..close].iter().collect()));
+                    out.push((Style::Link, chars[i + 1..close].iter().collect(), chars[close + 2..end].iter().collect()));
                     i = end + 1;
                     continue;
                 }
@@ -169,9 +192,9 @@ pub fn inline(text: &str) -> Vec<(Style, String)> {
         match end {
             Some(e) => {
                 if !plain.is_empty() {
-                    out.push((Style::Plain, std::mem::take(&mut plain)));
+                    out.push((Style::Plain, std::mem::take(&mut plain), String::new()));
                 }
-                out.push((style, chars[start..e].iter().collect()));
+                out.push((style, chars[start..e].iter().collect(), String::new()));
                 i = e + marker.len();
             }
             None => {
@@ -181,7 +204,7 @@ pub fn inline(text: &str) -> Vec<(Style, String)> {
         }
     }
     if !plain.is_empty() {
-        out.push((Style::Plain, plain));
+        out.push((Style::Plain, plain, String::new()));
     }
     out
 }
@@ -193,9 +216,10 @@ fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
     let strong = if ui.visuals().dark_mode { Color32::WHITE } else { Color32::BLACK };
     // code runs get a background painted below, so keep their neighbours that far away
     let mut code_spans: Vec<(usize, usize)> = Vec::new();
+    let mut link_spans: Vec<(usize, usize, String)> = Vec::new();
     let mut chars_so_far = 0usize;
     let mut after_code = false;
-    for (i, (style, run)) in inline(text).into_iter().enumerate() {
+    for (i, (style, run, url)) in inline_ex(text).into_iter().enumerate() {
         let gap = match (style == Style::Code, after_code) {
             (true, _) if i > 0 => 5.0,
             (false, true) => 5.0,
@@ -214,10 +238,28 @@ fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
         if style == Style::Code {
             code_spans.push((chars_so_far, chars_so_far + n));
         }
+        if style == Style::Link {
+            link_spans.push((chars_so_far, chars_so_far + n, url));
+        }
         chars_so_far += n;
         job.append(&run, gap, fmt);
     }
     let (pos, galley, resp) = egui::Label::new(job).wrap().layout_in_ui(ui);
+    // links: a pointing hand over them, a click opens web addresses and local files
+    if !link_spans.is_empty() {
+        if let Some(at) = ui.input(|i| i.pointer.hover_pos()).filter(|at| resp.rect.contains(*at)) {
+            let index = galley.cursor_from_pos(at - pos).index.0;
+            if let Some((_, _, url)) = link_spans.iter().find(|(a, b, _)| index >= *a && index < *b) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if ui.input(|i| i.pointer.primary_clicked()) && !url.is_empty() {
+                    let target = if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") { url.clone() } else if url.starts_with('/') { format!("file://{url}") } else { String::new() };
+                    if !target.is_empty() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(target));
+                    }
+                }
+            }
+        }
+    }
     if ui.is_rect_visible(resp.rect) {
         // the background is drawn here, not by the text, so it can sit around what you see
         // (the middle of the lower-case letters) instead of around the font's full height
@@ -300,9 +342,47 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
                 ui.painter().rect_filled(rect, 0.0, p.line);
                 ui.add_space(2.0);
             }
+            Block::Table(rows, header) => table(ui, &rows, header, &p),
             Block::Para(t) => inline_label(ui, &t, &p),
         }
     }
+}
+
+/// A pipe table, as Claude Code draws it: no frame, columns spread over the width in proportion
+/// to their text, a bold header and a thin rule under every row.
+fn table(ui: &mut egui::Ui, rows: &[Vec<String>], header: bool, p: &theme::Palette) {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return;
+    }
+    // each column's share: its longest cell, kept between 6 and 40 characters
+    let weight: Vec<f32> = (0..cols).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|t| inline(t).iter().map(|(_, s)| s.chars().count()).sum::<usize>()).max().unwrap_or(1).clamp(6, 40) as f32).collect();
+    let total: f32 = weight.iter().sum();
+    let width = ui.available_width();
+    let widths: Vec<f32> = weight.iter().map(|w| (width * w / total).max(60.0)).collect();
+    let saved = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+    for (r, row) in rows.iter().enumerate() {
+        let top = ui.cursor().top();
+        let mut bottom = top;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            for (c, w) in widths.iter().enumerate() {
+                let cell = row.get(c).map(String::as_str).unwrap_or("");
+                let shown = if header && r == 0 && !cell.is_empty() { format!("**{cell}**") } else { cell.to_string() };
+                let out = ui.allocate_ui_with_layout(egui::vec2(*w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(*w - 12.0);
+                    ui.add_space(8.0);
+                    inline_label(ui, &shown, p);
+                    ui.add_space(8.0);
+                });
+                bottom = bottom.max(out.response.rect.bottom());
+            }
+        });
+        let left = ui.min_rect().left();
+        ui.painter().line_segment([egui::pos2(left, bottom), egui::pos2(left + width, bottom)], egui::Stroke::new(1.0, p.line));
+    }
+    ui.spacing_mut().item_spacing = saved;
 }
 
 /// One list item: the marker in its own column, the text wrapping beside it.
@@ -313,7 +393,11 @@ fn list_item(ui: &mut egui::Ui, level: usize, marker: &str, text: &str, p: &them
         let w = if marker.len() > 2 { 26.0 } else { 18.0 };
         ui.allocate_ui_with_layout(egui::vec2(w, 22.0), egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new(marker).color(p.weak));
+            if marker == "•" {
+                ui.label(RichText::new(marker).size(17.0).color(p.text));
+            } else {
+                ui.label(RichText::new(marker).color(p.weak));
+            }
         });
         ui.vertical(|ui| inline_label(ui, text, p));
     });
@@ -330,6 +414,7 @@ pub fn plain_text(md: &str) -> String {
             Block::Bullet(l, t) => format!("{}• {}", "  ".repeat(l), runs(&t)),
             Block::Numbered(l, n, t) => format!("{}{n}. {}", "  ".repeat(l), runs(&t)),
             Block::Rule => "---".to_string(),
+            Block::Table(rows, _) => rows.iter().map(|r| r.iter().map(|c| runs(c)).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -395,6 +480,14 @@ enum Action {
     AskRestore { thread: String, id: String, label: String },
     ConfirmRestore,
     CancelRestore,
+    /// Starts a new thread from a message of this one.
+    Fork { thread: String, index: usize },
+    /// Takes a message and what follows out of the conversation.
+    Rewind { thread: String, index: usize },
+    /// Quotes a message in the box.
+    AttachMessage(String),
+    /// Sends the edited text of an earlier message in its place.
+    EditSend { thread: String, index: usize, text: String, pics: Vec<String> },
     /// Marks (or unmarks) a model as drawing on paid usage credits.
     SetCreditModel { value: String, name: String, on: bool },
 }
@@ -431,6 +524,10 @@ pub enum Compare {
 /// The right-click menu of one message.
 struct CtxMenu {
     pos: egui::Pos2,
+    thread: String,
+    /// The item in the thread, and whether it is the user's own message.
+    index: usize,
+    user: bool,
     /// The message without markup, and as written.
     plain: String,
     markdown: String,
@@ -494,6 +591,8 @@ pub struct App {
     paste_error: Option<String>,
     /// The right-click menu of a message, while it is open.
     ctx_menu: Option<CtxMenu>,
+    /// A sent message being edited: its thread, its item, the text so far.
+    editing: Option<(String, usize, String, Vec<String>)>,
     /// Code mode: the explorer and the editor tabs.
     code: crate::code::CodeView,
     scm: crate::scm::Scm,
@@ -558,6 +657,7 @@ impl App {
             busy_since: HashMap::new(),
             paste_error: None,
             ctx_menu: None,
+            editing: None,
             scm: crate::scm::Scm::default(),
             code: {
                 // developer aid: V9_DEMO_CODE=<file> starts in code mode with that file open
@@ -730,6 +830,34 @@ impl App {
                 self.state.delete_thread(&id);
             }
             Action::Stop(thread) => self.backend.send(Cmd::Cancel { thread }),
+            Action::Fork { thread, index } => {
+                if let Some(id) = self.state.fork_at(&thread, index) {
+                    self.draft = Draft::default();
+                    self.jump_bottom = true;
+                    self.dirty = true;
+                    self.save_soon(true);
+                    let _ = id;
+                }
+            }
+            Action::Rewind { thread, index } => {
+                if let Some(text) = self.state.rewind_to(&thread, index) {
+                    self.backend.send(Cmd::Close { thread });
+                    self.draft.text = text;
+                    self.draft.images.clear();
+                    self.dirty = true;
+                    self.save_soon(true);
+                }
+            }
+            // needs the window context for the pictures: see `edit_send`
+            Action::EditSend { .. } => {}
+            Action::AttachMessage(text) => {
+                let quoted: String = text.lines().map(|l| format!("> {l}\n")).collect();
+                if !self.draft.text.is_empty() && !self.draft.text.ends_with('\n') {
+                    self.draft.text.push('\n');
+                }
+                self.draft.text.push_str(&quoted);
+                self.draft.text.push('\n');
+            }
             Action::SetCreditModel { value, name, on } => {
                 self.state.set_credit_model(&value, &name, on);
                 self.dirty = true;
@@ -1058,6 +1186,25 @@ impl App {
         self.backend.send(Cmd::Open { thread: id, link, cwd, prompt: None, images: vec![], resume });
     }
 
+    /// Sends an edited message in place of the old one, with the pictures that were kept.
+    fn edit_send(&mut self, ctx: &egui::Context, thread: &str, index: usize, text: String, pics: Vec<String>) {
+        if self.state.rewind_to(thread, index).is_none() {
+            return;
+        }
+        self.backend.send(Cmd::Close { thread: thread.to_string() });
+        self.draft.text = text;
+        self.draft.images.clear();
+        for data in pics {
+            use base64::Engine;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else { continue };
+            let Ok(img) = attach::decode_bytes(&bytes) else { continue };
+            let size = img.size;
+            let thumb = ctx.load_texture("edited-image", img, egui::TextureOptions::LINEAR);
+            self.draft.images.push(Pasted { image: acp::Image { mime_type: "image/jpeg".into(), data }, thumb, size });
+        }
+        self.send(thread);
+    }
+
     fn send(&mut self, thread: &str) {
         let text = self.draft.text.trim().to_string();
         let Some(t) = self.state.thread(thread) else { return };
@@ -1080,11 +1227,17 @@ impl App {
             }
         }
         self.draft.text.clear();
+        // a forked or rewound thread's new session starts from the earlier conversation
+        let shown_text = text.clone();
+        let text = match self.state.thread_mut(thread).and_then(|t| t.carry.take()) {
+            Some(history) => format!("Earlier conversation, for context only:\n\n{history}\n\nNew message:\n{text}"),
+            None => text,
+        };
         let images: Vec<acp::Image> = std::mem::take(&mut self.draft.images).into_iter().map(|p| p.image).collect();
         self.state.push_pics(thread, images.iter().filter_map(attach::thumbnail).collect());
         // the thread shows "[Image #1]" where an image went, as Claude Code does
         let marks: Vec<String> = (1..=images.len()).map(|n| format!("[Image #{n}]")).collect();
-        let shown = [marks.join(" "), text.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        let shown = [marks.join(" "), shown_text].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         self.state.push_user(thread, &shown);
         if live {
             self.backend.send(Cmd::Prompt { thread: thread.into(), text, images });
@@ -1140,7 +1293,10 @@ impl eframe::App for App {
         self.settings(ui.ctx());
         self.add_project_dialog(ui.ctx());
         for a in actions {
-            self.apply(a);
+            match a {
+                Action::EditSend { thread, index, text, pics } => self.edit_send(ui.ctx(), &thread, index, text, pics),
+                a => self.apply(a),
+            }
         }
         self.save_soon(false);
         if self.dirty {
@@ -2068,11 +2224,11 @@ impl App {
                 ui.separator();
             }
             let width = ui.available_width();
-            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
-            if std::mem::take(&mut self.jump_bottom) {
-                area = area.vertical_scroll_offset(f32::MAX);
-            }
+            let area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
+            // "jump to latest": scroll to the end of the content (an enormous offset breaks the layout maths)
+            let jump = std::mem::take(&mut self.jump_bottom);
             let mut opened: Option<CtxMenu> = None;
+            let mut editing = self.editing.take();
             let out = area.show(ui, |ui| {
                 ui.set_width(width);
                 if stick {
@@ -2129,7 +2285,66 @@ impl App {
                                 let changes = t.items[n..].iter().take_while(|i| !matches!(i, Item::User(_))).find_map(|i| if let Item::Changes { files, .. } = i { Some(files.as_slice()) } else { None });
                                 ui.push_id(start, |ui| tool_group(ui, &tools, changes, &p));
                             } else {
-                                let shown = ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col, &self.undone));
+                                let is_editing = matches!(&editing, Some((th, i, _, _)) if *th == id && *i == n);
+                                let shown = if let (true, Some((_, _, buf, pics))) = (is_editing, editing.as_mut()) {
+                                    let mut finish: Option<bool> = None; // Some(true): send, Some(false): cancel
+                                    let r = ui.push_id(("edit", n), |ui| {
+                                        ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                            ui.scope(|ui| {
+                                                ui.set_width((col * 0.82).max(200.0));
+                                                egui::Frame::new().fill(p.bubble).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    if !pics.is_empty() {
+                                                        let mut drop = None;
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            for (i, data) in pics.iter().enumerate() {
+                                                                let Some(tex) = pic_texture(ui.ctx(), ui.make_persistent_id(("edit-pic", data.len(), i)), data) else { continue };
+                                                                let [w, h] = tex.size();
+                                                                let sc = (72.0 / h as f32).min(1.0);
+                                                                let img = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * sc, h as f32 * sc)).corner_radius(8));
+                                                                // a small cross on the corner takes the picture out
+                                                                let cross = egui::Rect::from_center_size(egui::pos2(img.rect.right() - 9.0, img.rect.top() + 9.0), egui::vec2(18.0, 18.0));
+                                                                let resp = ui.interact(cross, ui.make_persistent_id(("edit-pic-x", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove image"));
+                                                                ui.painter().circle_filled(cross.center(), 9.0, p.card);
+                                                                icons::paint(ui.painter(), Icon::Close, cross.shrink(3.0), p.text);
+                                                                if resp.clicked() {
+                                                                    drop = Some(i);
+                                                                }
+                                                            }
+                                                        });
+                                                        if let Some(i) = drop {
+                                                            pics.remove(i);
+                                                        }
+                                                        ui.add_space(6.0);
+                                                    }
+                                                    let edit = ui.add(egui::TextEdit::multiline(buf).desired_width(f32::INFINITY).desired_rows(1).frame(egui::Frame::NONE));
+                                                    edit.request_focus();
+                                                    ui.add_space(6.0);
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        let empty = buf.trim().is_empty();
+                                                        if ui.add_enabled(!empty, egui::Button::new(RichText::new(tr("Send")).color(Color32::WHITE)).fill(p.accent)).clicked() {
+                                                            finish = Some(true);
+                                                        }
+                                                        if ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                                                            finish = Some(false);
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        });
+                                    });
+                                    match finish {
+                                        Some(true) => {
+                                            actions.push(Action::EditSend { thread: id.clone(), index: n, text: buf.trim().to_string(), pics: pics.clone() });
+                                            editing = None;
+                                        }
+                                        Some(false) => editing = None,
+                                        None => {}
+                                    }
+                                    r
+                                } else {
+                                    ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col, &self.undone))
+                                };
                                 let text = match &t.items[n] {
                                     Item::User(s) => Some((s.clone(), s.clone())),
                                     Item::Agent(s) => Some((plain_text(s), s.clone())),
@@ -2142,21 +2357,74 @@ impl App {
                                             // the selection is cleared by the next press: take it now
                                             ui.input_mut(|i| i.events.push(egui::Event::Copy));
                                         }
-                                        opened = ui.input(|i| i.pointer.interact_pos()).map(|pos| CtxMenu { pos, plain, markdown, selection });
+                                        opened = ui.input(|i| i.pointer.interact_pos()).map(|pos| CtxMenu { pos, thread: id.clone(), index: n, user: matches!(t.items[n], Item::User(_)), plain, markdown, selection });
                                     }
                                 }
+                                // hovering a message shows what can be done with it, under it
+                                if matches!(t.items[n], Item::User(_) | Item::Agent(_)) {
+                                    let user = matches!(t.items[n], Item::User(_));
+                                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+                                    let hot = ui.rect_contains_pointer(shown.response.rect.union(row));
+                                    if hot {
+                                        let layout = if user { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+                                        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
+                                        bar.spacing_mut().item_spacing.x = 2.0;
+                                        let (copy_text, id2) = match &t.items[n] {
+                                            Item::User(s) => (s.clone(), id.clone()),
+                                            Item::Agent(s) => (plain_text(s), id.clone()),
+                                            _ => (String::new(), id.clone()),
+                                        };
+                                        // the user's row is laid out from the right: copy first, then edit, rewind, fork
+                                        let mut buttons: Vec<(Icon, &str)> = vec![(Icon::Copy, tr("Copy message"))];
+                                        if user {
+                                            buttons.push((Icon::Edit, tr("Edit message")));
+                                            buttons.push((Icon::Undo, tr("Rewind to here")));
+                                        }
+                                        buttons.push((Icon::Branch, tr("Fork from here")));
+                                        for (icon, tip) in buttons {
+                                            // editing and rewinding wait until the agent is done
+                                            if t.busy && matches!(icon, Icon::Edit | Icon::Undo) {
+                                                let (rect, resp) = bar.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                                                icons::paint(bar.painter(), icon, rect, p.weak.gamma_multiply(0.45));
+                                                resp.on_hover_text(tr("Not available while the agent is working."));
+                                                continue;
+                                            }
+                                            if icons::button(&mut bar, icon, tip, false, &p).clicked() {
+                                                match icon {
+                                                    Icon::Copy => bar.ctx().copy_text(copy_text.clone()),
+                                                    Icon::Branch => actions.push(Action::Fork { thread: id2.clone(), index: n }),
+                                                    Icon::Edit => {
+                                                        let text = copy_text.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
+                                                        let pics = match n.checked_sub(1).and_then(|i| t.items.get(i)) {
+                                                            Some(Item::Pics(p)) => p.clone(),
+                                                            _ => Vec::new(),
+                                                        };
+                                                        editing = Some((id2.clone(), n, text.trim().to_string(), pics));
+                                                    }
+                                                    _ => actions.push(Action::Rewind { thread: id2.clone(), index: n }),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.add_space(if matches!(t.items[n], Item::User(_) | Item::Agent(_)) { 2.0 } else { 10.0 });
                                 n += 1;
+                                continue;
                             }
                             ui.add_space(10.0);
                         }
                         ui.add_space(24.0);
+                        if jump {
+                            ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                        }
                     });
                 });
             });
+            self.editing = editing;
             if opened.is_some() {
                 self.ctx_menu = opened;
             }
-            self.message_menu(ui.ctx(), ui.make_persistent_id("message_menu"), &p);
+            self.message_menu(ui.ctx(), ui.make_persistent_id("message_menu"), &p, actions);
             // away from the end of a long conversation: a way back
             let away = out.content_size.y - (out.state.unclamped_offset().y + out.inner_rect.height()) > 80.0;
             if away {
@@ -2177,7 +2445,7 @@ impl App {
 
     /// The rounded input box with the send/stop button, and a quiet status line under it.
     /// The right-click menu of a message: copy what is selected, the message, or its markdown.
-    fn message_menu(&mut self, ctx: &egui::Context, id: egui::Id, p: &theme::Palette) {
+    fn message_menu(&mut self, ctx: &egui::Context, id: egui::Id, p: &theme::Palette, actions: &mut Vec<Action>) {
         let Some(menu) = &self.ctx_menu else { return };
         let mut done = false;
         let mut copy: Option<String> = None;
@@ -2209,6 +2477,30 @@ impl App {
                 }
                 if row(ui, tr("Copy message as Markdown"), "", true) {
                     copy = Some(menu.markdown.clone());
+                }
+                ui.separator();
+                if row(ui, tr("Attach message as context"), "", true) {
+                    actions.push(Action::AttachMessage(menu.plain.clone()));
+                    done = true;
+                }
+                ui.separator();
+                let sub = |ui: &mut egui::Ui, text: &str, note: &str| -> bool {
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::click());
+                    if r.hovered() {
+                        ui.painter().rect_filled(rect, 8.0, p.bubble);
+                    }
+                    ui.painter().text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
+                    let g = ui.painter().layout(note.to_string(), egui::TextStyle::Small.resolve(ui.style()), p.weak, rect.width() - 20.0);
+                    ui.painter().galley(rect.left_top() + egui::vec2(10.0, 28.0), g, p.weak);
+                    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                };
+                if menu.user && sub(ui, tr("Rewind to here"), tr("Takes this and what follows out of the conversation")) {
+                    actions.push(Action::Rewind { thread: menu.thread.clone(), index: menu.index });
+                    done = true;
+                }
+                if sub(ui, tr("Fork from here"), tr("Starts a new thread, keeps this one")) {
+                    actions.push(Action::Fork { thread: menu.thread.clone(), index: menu.index });
+                    done = true;
                 }
             });
         });
@@ -2276,6 +2568,20 @@ impl App {
         }
         let box_id = ui.make_persistent_id(("composer", id));
         let focused = ui.ctx().memory(|m| m.has_focus(box_id));
+        // Ctrl+Enter breaks the line where the cursor is (Shift+Enter does too); Enter alone sends
+        if focused && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), box_id) {
+                let at = st.cursor.char_range().map_or(self.draft.text.chars().count(), |r| r.primary.index.0.min(r.secondary.index.0)).min(self.draft.text.chars().count());
+                let to = st.cursor.char_range().map_or(at, |r| r.primary.index.0.max(r.secondary.index.0)).min(self.draft.text.chars().count());
+                let byte = |n: usize| self.draft.text.char_indices().nth(n).map_or(self.draft.text.len(), |(b, _)| b);
+                let (a, b) = (byte(at), byte(to));
+                self.draft.text.replace_range(a..b, "\n");
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at + 1))));
+                st.store(ui.ctx(), box_id);
+            } else {
+                self.draft.text.push('\n');
+            }
+        }
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         // the agent's guess at the next message shows in the empty box; Tab takes it
         let suggestion = if busy || !self.draft.text.is_empty() { None } else { self.state.thread(id).and_then(|t| t.suggestion.clone()) };
@@ -2340,7 +2646,7 @@ impl App {
         }
         let dragging = !no_images && ui.input(|i| !i.raw.hovered_files.is_empty());
         let stroke = if dragging { egui::Stroke::new(2.0, p.accent) } else { stroke };
-        let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter for a new line.") };
+        let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Ctrl+Enter for a new line.") };
         let hint = match &suggestion {
             Some(sug) if !dragging => format!("{sug}   Tab"),
             _ => hint.to_string(),
@@ -3592,7 +3898,7 @@ fn status_icon(ui: &mut egui::Ui, status: &str, p: &theme::Palette) {
 fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
     ui.horizontal(|ui| {
         status_icon(ui, &t.status, p);
-        let label = if t.kind.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.kind) };
+        let label = t.title.clone();
         if t.text.is_empty() {
             ui.add(egui::Label::new(RichText::new(label).color(p.weak)).truncate());
         } else {
@@ -3625,7 +3931,12 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], changes: Opt
         });
     }
     if others > 0 {
-        parts.push(trf(if edits > 0 { "ran {} commands" } else { "Ran {} commands" }, &[&others.to_string()]));
+        parts.push(match (others, edits > 0) {
+            (1, true) => tr("ran a command").to_string(),
+            (1, false) => tr("Ran a command").to_string(),
+            (_, true) => trf("ran {} commands", &[&others.to_string()]),
+            (_, false) => trf("Ran {} commands", &[&others.to_string()]),
+        });
     }
     let sep = if i18n::current() == i18n::Lang::Zh { "\u{ff0c}" } else { ", " };
     let mut title = parts.join(sep);
@@ -3641,7 +3952,10 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], changes: Opt
         job.append(&format!("\u{2212}{d}"), 6.0, egui::TextFormat::simple(font, p.bad));
     }
     ui.horizontal(|ui| {
-        status_icon(ui, if running { "in_progress" } else if failed > 0 { "failed" } else { "completed" }, p);
+        // as in the reference: a finished group is just its grey summary; only running or failed ones get a mark
+        if running || failed > 0 {
+            status_icon(ui, if running { "in_progress" } else { "failed" }, p);
+        }
         icons::header(job).id_salt(("group", &tools[0].id)).default_open(false).show(ui, |ui| {
             for t in tools {
                 tool_row(ui, t, p);
@@ -3659,22 +3973,24 @@ fn format_elapsed(secs: u64) -> String {
     }
 }
 
+/// The texture of a stored picture (base64), decoded once and remembered under `key`.
+fn pic_texture(ctx: &egui::Context, key: egui::Id, data: &str) -> Option<egui::TextureHandle> {
+    if let Some(t) = ctx.data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
+        return t;
+    }
+    use base64::Engine;
+    let t = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| attach::decode_bytes(&b).ok()).map(|img| ctx.load_texture("sent-pic", img, egui::TextureOptions::LINEAR));
+    ctx.data_mut(|d| d.insert_temp(key, t.clone()));
+    t
+}
+
 /// One picture of a sent message; decoded once and kept as a texture. Click to see it larger.
 fn pic_ui(ui: &mut egui::Ui, data: &str, col: f32) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     data.hash(&mut h);
     let key = ui.make_persistent_id(("sent-pic", h.finish()));
-    let cached = ui.ctx().data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(key));
-    let tex = match cached {
-        Some(t) => t,
-        None => {
-            use base64::Engine;
-            let t = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| attach::decode_bytes(&b).ok()).map(|img| ui.ctx().load_texture("sent-pic", img, egui::TextureOptions::LINEAR));
-            ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));
-            t
-        }
-    };
+    let tex = pic_texture(ui.ctx(), key, data);
     let Some(tex) = tex else { return };
     let open_id = key.with("open");
     let [w, h] = tex.size();
@@ -3701,14 +4017,14 @@ fn pic_ui(ui: &mut egui::Ui, data: &str, col: f32) {
 fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32, undone: &std::collections::HashSet<String>) {
     match item {
         Item::User(t) => {
-            // the bubble hugs its text and sits at the right edge
-            let (pad_x, pad_y) = (14.0, 10.0);
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let galley = ui.painter().layout(t.clone(), font, p.text, (col * 0.82 - 2.0 * pad_x).max(80.0));
+            // the bubble hugs its text and sits at the right edge; the text is a label, so it can be selected
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(2.0 * pad_x, 2.0 * pad_y), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 16, p.bubble);
-                ui.painter().galley(rect.min + egui::vec2(pad_x, pad_y), galley, p.text);
+                ui.scope(|ui| {
+                    ui.set_max_width((col * 0.82).max(80.0));
+                    egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(t).color(p.text)).selectable(true));
+                    });
+                });
             });
         }
         Item::Pics(pics) => {
@@ -3780,6 +4096,33 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
             let more_id = ui.make_persistent_id(("changes_more", checkpoint));
             let mut expanded = ui.data_mut(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
             const FIRST: usize = 3;
+            // one file: a single row, the way Claude Code shows it
+            if let [f] = files.as_slice() {
+                let row = egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (icon, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        icons::paint(ui.painter(), Icon::Diff, icon, p.weak);
+                        ui.add_space(2.0);
+                        let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+                        ui.add(egui::Label::new(RichText::new(name).size(15.0).color(if gone { p.weak } else { p.text })).truncate());
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(format!("+{adds}")).size(15.0).color(p.ok));
+                        ui.label(RichText::new(format!("\u{2212}{dels}")).size(15.0).color(p.bad));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if gone {
+                                ui.label(RichText::new(tr("Undone")).color(p.weak));
+                            } else if ui.add(egui::Button::new(RichText::new(tr("Undo")).color(p.weak)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.clone(), label: tr("the start of this turn").into() });
+                            }
+                        });
+                    });
+                });
+                if ui.interact(row.response.rect, ui.make_persistent_id(("one_file", checkpoint)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    actions.push(Action::ShowFile { checkpoint: checkpoint.clone(), path: f.path.clone() });
+                }
+                return;
+            }
             egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -3897,6 +4240,16 @@ mod tests {
     fn reconnect_waits_longer_each_time() {
         let secs: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
         assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[test]
+    fn pipe_tables_become_one_block() {
+        let md = "intro\n| a | b |\n|---|---|\n| 1 | `x` |\n| 2 | y |\nafter";
+        assert_eq!(blocks(md), vec![
+            Block::Para("intro".into()),
+            Block::Table(vec![vec!["a".into(), "b".into()], vec!["1".into(), "`x`".into()], vec!["2".into(), "y".into()]], true),
+            Block::Para("after".into()),
+        ]);
     }
 
     #[test]

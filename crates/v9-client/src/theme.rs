@@ -43,16 +43,17 @@ pub fn palette(dark: bool) -> Palette {
             warn_line: rgb(120, 100, 56),
         }
     } else {
+        // Claude's light look: a white conversation next to a warm light-grey sidebar
         Palette {
-            bg: rgb(247, 248, 250),
-            side: rgb(236, 239, 245),
-            bubble: rgb(226, 231, 240),
+            bg: rgb(255, 255, 255),
+            side: rgb(247, 247, 245),
+            bubble: rgb(241, 241, 239),
             card: rgb(255, 255, 255),
-            line: rgb(215, 221, 232),
-            text: rgb(26, 32, 44),
-            weak: rgb(98, 108, 126),
+            line: rgb(230, 230, 227),
+            text: rgb(28, 28, 27),
+            weak: rgb(112, 112, 108),
             accent: rgb(47, 91, 230),
-            code: rgb(239, 242, 248),
+            code: rgb(243, 243, 241),
             ok: rgb(30, 138, 98),
             bad: rgb(200, 58, 68),
             warn_fill: rgb(253, 244, 222),
