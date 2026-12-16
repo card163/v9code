@@ -63,4 +63,36 @@ mod tests {
         assert_eq!(load(&dir.join("state.json")), State::default());
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// `cargo test -p v9-client --release store::tests::saving_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn saving_cost() {
+        let mut s = State::default();
+        s.connections.push(Connection { id: "c".into(), name: "n".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+        let ids: Vec<String> = (0..20).map(|_| s.new_thread("c", None)).collect();
+        for id in &ids {
+            for n in 0..250 {
+                s.push_user(id, &format!("question {n} {}", "x".repeat(200)));
+                s.thread_mut(id).unwrap().items.push(Item::Agent(format!("answer {n} {}", "y".repeat(1800))));
+            }
+        }
+        let time = |s: &State| {
+            let t = std::time::Instant::now();
+            let bytes = serde_json::to_vec(s).unwrap();
+            (t.elapsed(), bytes.len())
+        };
+        let (cold, size) = time(&s);
+        let plain = {
+            let copy = s.clone(); // a copy has no cache
+            time(&copy).0
+        };
+        // one thread streams: each save, only it is written out again
+        let mut warm = Vec::new();
+        for n in 0..5 {
+            s.thread_mut(&ids[0]).unwrap().items.push(Item::Agent(format!("more {n}")));
+            warm.push(time(&s).0);
+        }
+        println!("{} KB: without cache {plain:.2?}, first save {cold:.2?}, later saves {warm:.2?}", size / 1024);
+    }
 }

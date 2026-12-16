@@ -17,7 +17,7 @@ path = "src/main.rs"
 v9-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 eframe = "0.37.0"
 dirs = "7.0.0"
 rfd = "0.18.0"

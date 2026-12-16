@@ -178,12 +178,67 @@ pub struct Thread {
     /// Not persisted: context window used and its size, as the agent last reported.
     #[serde(skip)]
     pub usage: Option<(u64, u64)>,
+    /// Not persisted: this thread as JSON, kept so that saving only writes out again the threads
+    /// that changed. Cleared whenever the thread is borrowed for writing (see [`State::thread_mut`]).
+    #[serde(skip)]
+    saved: Saved,
+}
+
+/// A thread's JSON for the state file, worked out once per change. Copies start empty, and two
+/// threads are equal whatever they have cached.
+#[derive(Default)]
+struct Saved(std::sync::Mutex<Option<std::sync::Arc<Box<serde_json::value::RawValue>>>>);
+
+impl Saved {
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn get(&self, thread: &Thread) -> Result<std::sync::Arc<Box<serde_json::value::RawValue>>, serde_json::Error> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(json) = &*slot {
+            return Ok(json.clone());
+        }
+        let json = std::sync::Arc::new(serde_json::value::to_raw_value(thread)?);
+        *slot = Some(json.clone());
+        Ok(json)
+    }
+}
+
+impl Clone for Saved {
+    fn clone(&self) -> Saved {
+        Saved::default()
+    }
+}
+
+impl PartialEq for Saved {
+    fn eq(&self, _: &Saved) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Saved")
+    }
+}
+
+/// Writes the threads from their cached JSON; the result is the same as serialising them directly.
+fn serialize_threads<S: serde::Serializer>(threads: &[Thread], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{Error, SerializeSeq};
+    let mut seq = s.serialize_seq(Some(threads.len()))?;
+    for t in threads {
+        let json = t.saved.get(t).map_err(S::Error::custom)?;
+        seq.serialize_element(&**json)?;
+    }
+    seq.end()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct State {
     pub connections: Vec<Connection>,
     pub projects: Vec<Project>,
+    #[serde(serialize_with = "serialize_threads")]
     pub threads: Vec<Thread>,
     pub selected: Option<String>,
     /// "" follows the system, otherwise "light" or "dark".
@@ -333,8 +388,12 @@ impl State {
         self.threads.iter().find(|t| t.id == id)
     }
 
+    /// A thread to change. Every change to a thread goes through here (or [`Self::delete_project`]),
+    /// which is what lets saving skip the threads that were not touched.
     pub fn thread_mut(&mut self, id: &str) -> Option<&mut Thread> {
-        self.threads.iter_mut().find(|t| t.id == id)
+        let t = self.threads.iter_mut().find(|t| t.id == id)?;
+        t.saved.clear();
+        Some(t)
     }
 
     pub fn connection(&self, id: &str) -> Option<&Connection> {
@@ -393,6 +452,7 @@ impl State {
     pub fn delete_project(&mut self, id: &str) {
         self.projects.retain(|p| p.id != id);
         for t in self.threads.iter_mut().filter(|t| t.project.as_deref() == Some(id)) {
+            t.saved.clear();
             t.project = None;
         }
     }
@@ -893,5 +953,45 @@ mod tests {
     fn long_titles_are_cut() {
         assert_eq!(title_from("   "), "New thread");
         assert!(title_from(&"x".repeat(100)).ends_with('…'));
+    }
+
+    #[test]
+    fn saving_rewrites_only_the_threads_that_changed() {
+        let (mut s, a) = state();
+        let b = s.new_thread("c", None);
+        s.push_user(&a, "first");
+        s.push_user(&b, "second");
+        let plain = |s: &State| serde_json::to_string(&s.clone()).unwrap(); // a copy has no cache: the reference
+        assert_eq!(serde_json::to_string(&s).unwrap(), plain(&s));
+        let cached = |s: &State, id: &str| s.thread(id).unwrap().saved.get(s.thread(id).unwrap()).unwrap();
+        let (a1, b1) = (cached(&s, &a), cached(&s, &b));
+
+        // nothing changed: the same JSON is reused, not made again
+        serde_json::to_string(&s).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a1, &cached(&s, &a)));
+
+        // a change to one thread is saved, and the other is left alone
+        s.push_user(&a, "third");
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("third") && json.contains("second"));
+        assert_eq!(json, plain(&s));
+        assert!(!std::sync::Arc::ptr_eq(&a1, &cached(&s, &a)));
+        assert!(std::sync::Arc::ptr_eq(&b1, &cached(&s, &b)));
+
+        // events and removing a project change threads the same way
+        s.apply(Event::Update { thread: b.clone(), update: Update::AgentText("streamed".into()) });
+        assert!(serde_json::to_string(&s).unwrap().contains("streamed"));
+        s.projects.push(Project { id: "p".into(), name: "p".into(), ..Default::default() });
+        s.thread_mut(&a).unwrap().project = Some("p".into());
+        serde_json::to_string(&s).unwrap();
+        s.delete_project("p");
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, plain(&s));
+        assert!(!json.contains("\"project\":\"p\""));
+
+        // what is read back is what was written
+        let back: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.threads.len(), 2);
+        assert_eq!(back.thread(&b).unwrap().items, s.thread(&b).unwrap().items);
     }
 }
