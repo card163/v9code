@@ -48,6 +48,64 @@ pub enum Block {
     Para(String),
 }
 
+/// The conversation view as the last frame left it.
+struct ChatView {
+    thread: String,
+    offset: f32,
+    content: f32,
+    view: f32,
+}
+
+/// What the last frame of the conversation did, for the tests.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+struct ChatStats {
+    /// Items laid out for real.
+    laid_out: usize,
+    /// Messages left as a guessed gap.
+    estimated: usize,
+    /// Messages measured in the hidden scratch area.
+    measured: usize,
+}
+
+/// How far beyond the visible part (in points) messages are still laid out for real.
+const BAND: f32 = 400.0;
+/// How many guessed messages are measured per frame while the conversation is at its end.
+const MEASURE_PER_FRAME: usize = 12;
+
+fn height_key(thread: &str, n: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (thread, n).hash(&mut h);
+    h.finish()
+}
+
+/// A guess at the height of a message that was never laid out, from its text: good enough to keep
+/// the scroll bar sensible until the real height is measured.
+fn estimate_height(item: &Item, col: f32) -> f32 {
+    let lines = |s: &str, per_line: f32| -> f32 { s.lines().map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum::<f32>().max(1.0) };
+    match item {
+        Item::User(s) => lines(s, ((col * 0.82 - 28.0) / 8.0).max(12.0)) * 23.0 + 20.0 + 30.0,
+        Item::Agent(s) => lines(s, (col / 8.0).max(12.0)) * 23.0 + 30.0,
+        _ => 30.0,
+    }
+}
+
+/// The height a message takes in the column, laid out in a hidden scratch area with the same
+/// widgets and spacing as the real thing (nothing is drawn, and the view does not grow).
+fn measure_item(ui: &mut egui::Ui, thread: &str, items: &[Item], n: usize, p: &theme::Palette, col: f32, undone: &std::collections::HashSet<String>) -> f32 {
+    let start = ui.cursor().min;
+    let mut m = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(start, egui::vec2(col, 100_000.0))).layout(egui::Layout::top_down(egui::Align::Min)).invisible());
+    m.push_id(("measure", n), |ui| item_ui(ui, thread, &items[n], &mut Vec::new(), p, col, undone));
+    let ends_reply = items.get(n + 1).is_none_or(|i| matches!(i, Item::User(_) | Item::Elapsed(_)));
+    let has_bar = matches!(items[n], Item::User(_)) || (matches!(items[n], Item::Agent(_)) && ends_reply);
+    if has_bar {
+        let w = m.available_width();
+        m.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::hover());
+    }
+    m.add_space(if has_bar { 4.0 } else if matches!(items[n], Item::Agent(_)) { 8.0 } else { 6.0 });
+    m.cursor().top() - start.y
+}
+
 /// Whether the agent is asked, after a turn, for a title and a next-message suggestion right away:
 /// for the thread on screen, and for a first turn (its title shows in the sidebar either way).
 fn assist_now(on_screen: bool, first_turn: bool) -> bool {
@@ -664,6 +722,15 @@ pub struct App {
     box_rect: Option<egui::Rect>,
     /// Height of the floating message box with its status line (it covers the end of the conversation).
     composer_h: f32,
+    /// Measured height of each laid-out message (keyed by thread, index, width and length), so
+    /// messages far off screen are skipped instead of laid out again every frame.
+    heights: HashMap<u64, (usize, f32, f32)>,
+    /// What the conversation showed last frame: whether it was at the end decides how unmeasured
+    /// messages far above are treated.
+    chat_view: Option<ChatView>,
+    /// Whether messages never laid out are given a guessed height while far off screen.
+    estimate_cold: bool,
+    chat_stats: ChatStats,
     /// A picture from the message box shown large over the window.
     viewing: Option<egui::TextureHandle>,
     /// Threads whose agent the app has already tried to start by itself.
@@ -767,6 +834,10 @@ impl App {
             },
             box_rect: None,
             composer_h: 90.0,
+            heights: HashMap::new(),
+            chat_view: None,
+            estimate_cold: true,
+            chat_stats: ChatStats::default(),
             viewing: None,
             started: Default::default(),
             reconnect: HashMap::new(),
@@ -2693,6 +2764,26 @@ impl App {
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let Some(t) = self.state.thread(&id) else { return };
             let width = ui.available_width();
+            // At the end of the conversation (as a thread is opened) what is far above is not laid
+            // out: it is a gap of guessed height until it is measured, a few messages a frame. The
+            // view follows the end, so heights changing up there move nothing that is on screen.
+            let stuck = self.chat_view.as_ref().filter(|v| v.thread == id).is_none_or(|v| v.offset + v.view >= v.content - 8.0);
+            let live_from = if stuck && self.estimate_cold {
+                let known = |i: usize| match &t.items[i] {
+                    Item::User(s) | Item::Agent(s) => self.heights.get(&height_key(&id, i)).filter(|(l, ..)| *l == s.len()).map(|(_, _, h)| *h),
+                    _ => None,
+                };
+                let (mut sum, mut i) = (0.0, t.items.len());
+                while i > 0 && sum < ui.available_height() + 2.0 * BAND {
+                    i -= 1;
+                    sum += known(i).unwrap_or_else(|| estimate_height(&t.items[i], col));
+                }
+                i
+            } else {
+                0
+            };
+            let mut pending: Vec<usize> = Vec::new();
+            self.chat_stats = ChatStats::default();
             let area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
             // "jump to latest": scroll to the end of the content (an enormous offset breaks the layout maths)
             let jump = std::mem::take(&mut self.jump_bottom);
@@ -2740,7 +2831,7 @@ impl App {
                                         folded = Some((n + 1, n + 1 + l));
                                     }
                                 }
-                                ui.add_space(10.0);
+                                ui.add_space(6.0);
                                 n += 1;
                                 continue;
                             }
@@ -2756,6 +2847,41 @@ impl App {
                                 ui.push_id(start, |ui| tool_group(ui, &tools, changes, &p));
                             } else {
                                 let is_editing = matches!(&editing, Some((th, i, _, _)) if *th == id && *i == n);
+                                // a message far off screen is not laid out: its measured height stands in for it
+                                // keyed by thread and position; the text length it was measured with is kept
+                                // beside the height, so a message that grew is measured again and replaces its
+                                // entry (a key with the length in it left one stale entry per streamed word)
+                                let height_key = (!is_editing)
+                                    .then(|| match &t.items[n] {
+                                        Item::User(s) | Item::Agent(s) => Some(s.len()),
+                                        _ => None,
+                                    })
+                                    .flatten()
+                                    .map(|len| (height_key(&id, n), len));
+                                let top = ui.cursor().top();
+                                if let Some((_, w, h)) = height_key.and_then(|(k, len)| self.heights.get(&k).copied().filter(|(l, ..)| *l == len)) {
+                                    // measured at another width (the window is being resized): text height
+                                    // scales about inversely with the width, near enough for what is off screen
+                                    let h = if (w - col).abs() > 0.5 { h * w / col.max(1.0) } else { h };
+                                    let view = ui.clip_rect();
+                                    if top + h < view.top() - BAND || top > view.bottom() + BAND {
+                                        ui.add_space(h);
+                                        n += 1;
+                                        continue;
+                                    }
+                                } else if height_key.is_some() && self.estimate_cold {
+                                    // never measured: a gap of the guessed height, if it is far from what is shown
+                                    let guess = estimate_height(&t.items[n], col);
+                                    let view = ui.clip_rect();
+                                    let far = if stuck { n < live_from } else { top + guess < view.top() - BAND || top > view.bottom() + BAND };
+                                    if far {
+                                        ui.add_space(guess);
+                                        pending.push(n);
+                                        self.chat_stats.estimated += 1;
+                                        n += 1;
+                                        continue;
+                                    }
+                                }
                                 let shown = if let (true, Some((_, _, buf, pics))) = (is_editing, editing.as_mut()) {
                                     let mut finish: Option<bool> = None; // Some(true): send, Some(false): cancel
                                     let r = ui.push_id(("edit", n), |ui| {
@@ -2813,6 +2939,7 @@ impl App {
                                     }
                                     r
                                 } else {
+                                    self.chat_stats.laid_out += 1;
                                     ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col, &self.undone))
                                 };
                                 let text = match &t.items[n] {
@@ -2831,9 +2958,13 @@ impl App {
                                     }
                                 }
                                 // hovering a message shows what can be done with it, under it
-                                if matches!(t.items[n], Item::User(_) | Item::Agent(_)) {
+                                // only under a user message or the last text of a reply: a line of text between
+                                // two tool calls would get a tall empty row it never uses
+                                let ends_reply = t.items.get(n + 1).is_none_or(|i| matches!(i, Item::User(_) | Item::Elapsed(_)));
+                                let has_bar = matches!(t.items[n], Item::User(_)) || (matches!(t.items[n], Item::Agent(_)) && ends_reply);
+                                if has_bar {
                                     let user = matches!(t.items[n], Item::User(_));
-                                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+                                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
                                     let hot = ui.rect_contains_pointer(shown.response.rect.union(row));
                                     if hot {
                                         let layout = if user { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
@@ -2877,11 +3008,35 @@ impl App {
                                         }
                                     }
                                 }
-                                ui.add_space(if matches!(t.items[n], Item::User(_) | Item::Agent(_)) { 2.0 } else { 10.0 });
+                                // one rhythm: a text between tool calls sits 8pt from its neighbours, the rest 6pt
+                                ui.add_space(if has_bar { 4.0 } else if matches!(t.items[n], Item::Agent(_)) { 8.0 } else { 6.0 });
+                                if let Some((k, len)) = height_key {
+                                    // one entry per message position; threads that were deleted leave theirs behind
+                                    if self.heights.len() > 20_000 {
+                                        self.heights.clear();
+                                    }
+                                    self.heights.insert(k, (len, col, ui.cursor().top() - top));
+                                }
                                 n += 1;
                                 continue;
                             }
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
+                        }
+                        // measure some of the guessed messages, nearest the end first, so that they are
+                        // known by the time the user scrolls up to them
+                        if stuck {
+                            let mut left = pending.len();
+                            for &i in pending.iter().rev().take(MEASURE_PER_FRAME) {
+                                if let Item::User(s) | Item::Agent(s) = &t.items[i] {
+                                    let h = measure_item(ui, &id, &t.items, i, &p, col, &self.undone);
+                                    self.heights.insert(height_key(&id, i), (s.len(), col, h));
+                                    self.chat_stats.measured += 1;
+                                    left -= 1;
+                                }
+                            }
+                            if left > 0 {
+                                ui.ctx().request_repaint();
+                            }
                         }
                         // room for the floating box
                         ui.add_space(24.0 + self.composer_h);
@@ -2892,6 +3047,7 @@ impl App {
                 });
             });
             self.chat_rect = Some(out.inner_rect);
+            self.chat_view = Some(ChatView { thread: id.clone(), offset: out.state.clamped_offset().y, content: out.content_size.y, view: out.inner_rect.height() });
             self.editing = editing;
             if opened.is_some() {
                 self.ctx_menu = opened;
@@ -5237,6 +5393,180 @@ mod tests {
             Block::Table(vec![vec!["a".into(), "b".into()], vec!["1".into(), "`x`".into()], vec!["2".into(), "y".into()]], true),
             Block::Para("after".into()),
         ]);
+    }
+
+    fn reply(n: usize) -> String {
+        format!(
+            "## Step {n}\n\nI looked at `src/module_{n}.rs` and found the cause: the **state** is rebuilt on every call, so the cache never hits. \
+             Here is what I changed and why it is safe, in a few sentences that wrap over several lines of the column.\n\n\
+             - first change in `fn load_{n}`\n- second change: keep the map between calls\n- third: add a test\n\n\
+             ```rust\nfn load_{n}(x: u32) -> u32 {{\n    let y = x + {n};\n    y * 2\n}}\n```\n\n**Result**: the test passes."
+        )
+    }
+
+    /// An app with one thread of `turns` question/answer pairs, selected, and the window to draw it in.
+    fn chat_app(turns: usize, estimate: bool) -> (App, egui::Context, String) {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!("v9-chat-{}-{}.json", std::process::id(), crate::model::new_id()));
+        // the language is a setting of the whole process: say English in the saved state, so that
+        // opening the app does not switch to the system's language under the tests running beside
+        let saved = State { language: "en".into(), ..Default::default() };
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut app = App::new(ctx.clone(), path.clone());
+        let _ = std::fs::remove_file(&path);
+        app.estimate_cold = estimate;
+        app.state.connections.push(crate::model::Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+        let id = app.state.new_thread("c", None);
+        let t = app.state.thread_mut(&id).unwrap();
+        for n in 0..turns {
+            t.items.push(Item::User(format!("question {n}: can you look at module_{n} and fix the cache?")));
+            t.items.push(Item::Agent(reply(n)));
+            t.items.push(Item::Elapsed(5));
+        }
+        (app, ctx, id)
+    }
+
+    struct Window {
+        time: f64,
+    }
+
+    impl Window {
+        fn frame(&mut self, app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput { events, time: Some(self.time), focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut actions = Vec::new();
+                app.main_panel(ui, &mut actions);
+            });
+            out.textures_delta.clear();
+        }
+
+        /// Frames until nothing is left to measure (at most `limit`); how many it took.
+        fn settle(&mut self, app: &mut App, ctx: &egui::Context, limit: usize) -> usize {
+            for n in 1..=limit {
+                self.frame(app, ctx, vec![]);
+                if app.chat_stats.estimated == 0 && n > 2 {
+                    return n;
+                }
+            }
+            limit
+        }
+    }
+
+    fn at_end(app: &App) -> bool {
+        let v = app.chat_view.as_ref().unwrap();
+        v.offset + v.view >= v.content - 8.0
+    }
+
+    #[test]
+    fn opening_a_long_thread_lays_out_only_what_is_near_its_end() {
+        let (mut app, ctx, _) = chat_app(600, true);
+        let mut w = Window { time: 0.0 };
+        w.frame(&mut app, &ctx, vec![]);
+        let first = app.chat_stats;
+        assert!(first.laid_out < 60, "{first:?} of 1800 items laid out in the first frame");
+        assert!(first.estimated > 1000 && first.measured <= MEASURE_PER_FRAME, "{first:?}");
+        // a few frames later the rest is measured, a few at a time
+        let frames = w.settle(&mut app, &ctx, 400);
+        assert!(frames < 400, "still estimating after {frames} frames: {:?}", app.chat_stats);
+        assert!(at_end(&app), "the view stays at the end of the conversation");
+    }
+
+    #[test]
+    fn measured_heights_add_up_to_what_laying_everything_out_gives() {
+        let (mut lazy, ctx_a, _) = chat_app(150, true);
+        let (mut full, ctx_b, _) = chat_app(150, false);
+        let (mut a, mut b) = (Window { time: 0.0 }, Window { time: 0.0 });
+        a.settle(&mut lazy, &ctx_a, 200);
+        for _ in 0..4 {
+            b.frame(&mut full, &ctx_b, vec![]);
+        }
+        let (x, y) = (lazy.chat_view.as_ref().unwrap().content, full.chat_view.as_ref().unwrap().content);
+        println!("content height: measured ahead {x:.0}, laid out in full {y:.0}");
+        assert!((x - y).abs() / y < 0.005, "{x} against {y}");
+        assert!(at_end(&lazy) && at_end(&full));
+    }
+
+    #[test]
+    fn scrolling_up_through_a_measured_thread_shows_real_messages() {
+        let (mut app, ctx, _) = chat_app(200, true);
+        let mut w = Window { time: 0.0 };
+        w.settle(&mut app, &ctx, 300);
+        let end = app.chat_view.as_ref().unwrap().content;
+        let at = egui::pos2(500.0, 400.0);
+        w.frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        w.frame(&mut app, &ctx, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 5000.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]);
+        w.frame(&mut app, &ctx, vec![]);
+        let v = app.chat_view.as_ref().unwrap();
+        assert!(!at_end(&app), "scrolled away from the end");
+        assert!(v.offset < end - 4000.0 - v.view, "offset {} of {end}", v.offset);
+        assert_eq!(app.chat_stats.estimated, 0, "nothing is guessed any more");
+        assert!((v.content - end).abs() < 1.0, "scrolling does not change the content height");
+        assert!(app.chat_stats.laid_out < 80, "{:?}: only what is near the view is laid out", app.chat_stats);
+    }
+
+    #[test]
+    fn a_streaming_reply_keeps_the_view_at_the_end_and_the_cache_bounded() {
+        let (mut app, ctx, id) = chat_app(100, true);
+        let mut w = Window { time: 0.0 };
+        w.settle(&mut app, &ctx, 200);
+        let size = app.heights.len();
+        for n in 0..300 {
+            if let Some(Item::Agent(s)) = app.state.thread_mut(&id).unwrap().items.iter_mut().rev().find(|i| matches!(i, Item::Agent(_))) {
+                s.push_str(&format!("word{n} "));
+            }
+            w.frame(&mut app, &ctx, vec![]);
+        }
+        assert!(at_end(&app));
+        assert_eq!(app.heights.len(), size, "one entry per message, however long it streams");
+    }
+
+    /// `cargo test -p v9-client --release ui::tests::opening_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn opening_cost() {
+        for (label, estimate) in [("laid out in full", false), ("guessed far from the end", true)] {
+            let (mut app, ctx, _) = chat_app(600, estimate);
+            let mut w = Window { time: 0.0 };
+            let mut times = Vec::new();
+            for _ in 0..8 {
+                let t = std::time::Instant::now();
+                w.frame(&mut app, &ctx, vec![]);
+                times.push(t.elapsed());
+            }
+            println!("1800 items, {label}: first frames {:.2?}", &times[..5]);
+        }
+    }
+
+    /// `cargo test -p v9-client --release ui::tests::conversation_layout_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn conversation_layout_cost() {
+        let ctx = egui::Context::default();
+        let p = crate::theme::palette(true);
+        let items: Vec<Item> = (0..500).flat_map(|n| [Item::User(format!("question {n}: can you look at module_{n} and fix the cache?")), Item::Agent(reply(n))]).collect();
+        let undone = std::collections::HashSet::new();
+        let mut t = 0.0;
+        let mut frame = |range: std::ops::Range<usize>| {
+            t += 0.05;
+            let input = egui::RawInput { time: Some(t), screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() };
+            let start = std::time::Instant::now();
+            let mut actions = Vec::new();
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for n in range.clone() {
+                            ui.push_id(n, |ui| item_ui(ui, "t", &items[n], &mut actions, &p, 760.0, &undone));
+                        }
+                    });
+                });
+            });
+            start.elapsed()
+        };
+        let cold = frame(0..items.len());
+        let warm = frame(0..items.len());
+        let visible = frame(990..1000);
+        println!("{} items: all laid out, first time {cold:.2?}; again {warm:.2?}; the 10 on screen {visible:.2?}", items.len());
     }
 
     #[test]
