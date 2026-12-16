@@ -178,6 +178,10 @@ pub struct Thread {
     /// Not persisted: context window used and its size, as the agent last reported.
     #[serde(skip)]
     pub usage: Option<(u64, u64)>,
+    /// Not persisted: a turn ended while the thread was not on screen, so the agent was not asked
+    /// for a next-message suggestion; it is asked when the thread is opened.
+    #[serde(skip)]
+    pub assist_owed: bool,
     /// Not persisted: this thread as JSON, kept so that saving only writes out again the threads
     /// that changed. Cleared whenever the thread is borrowed for writing (see [`State::thread_mut`]).
     #[serde(skip)]

@@ -48,6 +48,12 @@ pub enum Block {
     Para(String),
 }
 
+/// Whether the agent is asked, after a turn, for a title and a next-message suggestion right away:
+/// for the thread on screen, and for a first turn (its title shows in the sidebar either way).
+fn assist_now(on_screen: bool, first_turn: bool) -> bool {
+    on_screen || first_turn
+}
+
 /// Splits agent text into the few block kinds the client renders. Inline markup is left
 /// as written.
 pub fn blocks(text: &str) -> Vec<Block> {
@@ -854,6 +860,9 @@ impl App {
 
     /// After a turn: asks the agent for the next-message suggestion, and on the very first turn
     /// also for a title that fits what the thread is about. The title is made once, never again.
+    /// A thread that is not on screen is not asked for a suggestion (nobody sees it, and every
+    /// ask is a request to an agent that other threads are waiting on): it is owed until the
+    /// thread is opened.
     fn assist(&mut self, id: &str) {
         let Some(t) = self.state.thread(id).filter(|t| t.live) else { return };
         let users = t.items.iter().filter(|i| matches!(i, Item::User(_))).count();
@@ -863,7 +872,25 @@ impl App {
         if user.is_empty() || agent.is_empty() {
             return;
         }
-        self.backend.send(Cmd::Assist { thread: id.to_string(), user, agent, want_title: users == 1 });
+        let on_screen = self.state.selected.as_deref() == Some(id);
+        let want_title = users == 1;
+        if let Some(t) = self.state.thread_mut(id) {
+            t.assist_owed = !assist_now(on_screen, want_title);
+        }
+        if assist_now(on_screen, want_title) {
+            self.backend.send(Cmd::Assist { thread: id.to_string(), user, agent, want_title });
+        }
+    }
+
+    /// Asks for the suggestion a thread was owed while it was out of sight, now that it is open.
+    fn pay_assist(&mut self) {
+        let Some(id) = self.state.selected.clone() else { return };
+        if self.state.thread(&id).is_some_and(|t| t.assist_owed && !t.busy) {
+            if let Some(t) = self.state.thread_mut(&id) {
+                t.assist_owed = false;
+            }
+            self.assist(&id);
+        }
     }
 
     fn save_soon(&mut self, force: bool) {
@@ -1413,6 +1440,7 @@ impl eframe::App for App {
         let _ = frame;
         self.chat_rect = None;
         self.drain();
+        self.pay_assist();
         self.send_queued();
         self.autostart();
         self.reconnect_tick(ui.ctx());
@@ -5209,6 +5237,14 @@ mod tests {
             Block::Table(vec![vec!["a".into(), "b".into()], vec!["1".into(), "`x`".into()], vec!["2".into(), "y".into()]], true),
             Block::Para("after".into()),
         ]);
+    }
+
+    #[test]
+    fn only_the_thread_on_screen_and_first_turns_are_asked_for_help() {
+        assert!(assist_now(true, false), "the thread on screen");
+        assert!(assist_now(true, true));
+        assert!(assist_now(false, true), "a first turn needs its title");
+        assert!(!assist_now(false, false), "a suggestion nobody sees is not worth a request");
     }
 
     #[test]
