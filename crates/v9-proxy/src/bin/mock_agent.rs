@@ -3,6 +3,7 @@
 //!   `meta?`            replies with the `_meta` it was given at session/new
 //!   `mcpcall:<tool>:<json>` calls a tool of the v9-workspace MCP server it was given
 //!   `mcp?`             replies with the MCP servers it was given at session/new
+//!   `stream:<n>:<ms>`  streams n one-word chunks, <ms> apart
 //!   `tool`             reports a tool call that completes
 //!   `permission`       asks permission and says what the client answered
 //!   `state?`           replies with the current mode and model
@@ -168,6 +169,14 @@ fn main() {
                     chunk(&session, &rest[..mid]);
                     chunk(&session, &rest[mid..]);
                     update(&session, json!({"sessionUpdate":"usage_update","used":53000,"size":200000}));
+                } else if let Some(rest) = text.strip_prefix("stream:") {
+                    // `stream:<chunks>:<ms between them>`: a long reply arriving word by word
+                    let (n, ms) = rest.split_once(':').unwrap_or((rest, "0"));
+                    let (n, ms): (usize, u64) = (n.parse().unwrap_or(0), ms.parse().unwrap_or(0));
+                    for i in 0..n {
+                        chunk(&session, &format!("word{i} "));
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
                 } else if let Some(path) = text.strip_prefix("fs:read:") {
                     let said = match ask_client(&mut lines, &mut next_client, "fs/read_text_file", json!({"sessionId": session, "path": path})) {
                         Ok(r) => format!("read: {}", r["content"].as_str().unwrap_or("")),
