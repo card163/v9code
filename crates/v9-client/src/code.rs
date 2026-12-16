@@ -478,28 +478,29 @@ fn markdown_tokens(text: &str) -> Vec<(usize, usize, Kind)> {
     out
 }
 
+/// Token colours of VS Code's Dark+ and Light+ themes.
 fn kind_color(kind: Kind, dark: bool) -> Color32 {
-    match (kind, dark) {
-        (Kind::Comment, false) => Color32::from_rgb(0x6e, 0x7a, 0x8a),
-        (Kind::Comment, true) => Color32::from_rgb(0x7f, 0x8b, 0x9d),
-        (Kind::Str, false) => Color32::from_rgb(0x0a, 0x7d, 0x4b),
-        (Kind::Str, true) => Color32::from_rgb(0x8c, 0xd1, 0x9a),
-        (Kind::Number, false) => Color32::from_rgb(0xb4, 0x5a, 0x00),
-        (Kind::Number, true) => Color32::from_rgb(0xe8, 0xb0, 0x6a),
-        (Kind::Keyword, false) => Color32::from_rgb(0x8a, 0x2b, 0xb8),
-        (Kind::Keyword, true) => Color32::from_rgb(0xc7, 0x92, 0xea),
-        (Kind::Type, false) => Color32::from_rgb(0x1f, 0x5f, 0xbf),
-        (Kind::Type, true) => Color32::from_rgb(0x7f, 0xb4, 0xff),
-        (Kind::Heading, false) => Color32::from_rgb(0x1f, 0x5f, 0xbf),
-        (Kind::Heading, true) => Color32::from_rgb(0x7f, 0xb4, 0xff),
-    }
+    let (d, l) = match kind {
+        Kind::Comment => ((0x6a, 0x99, 0x55), (0x00, 0x80, 0x00)),
+        Kind::Str => ((0xce, 0x91, 0x78), (0xa3, 0x15, 0x15)),
+        Kind::Number => ((0xb5, 0xce, 0xa8), (0x09, 0x86, 0x58)),
+        Kind::Keyword => ((0x56, 0x9c, 0xd6), (0x00, 0x00, 0xff)),
+        Kind::Type => ((0x4e, 0xc9, 0xb0), (0x26, 0x7f, 0x99)),
+        Kind::Heading => ((0x56, 0x9c, 0xd6), (0x80, 0x00, 0x00)),
+    };
+    let (r, g, b) = if dark { d } else { l };
+    Color32::from_rgb(r, g, b)
 }
+
+/// Editor text as in VS Code: 14px, line height 1.5x on macOS (1.35x elsewhere).
+const EDITOR_FONT: f32 = 14.0;
+const EDITOR_LINE: f32 = if cfg!(target_os = "macos") { 21.0 } else { 19.0 };
 
 /// The text as a layout job: plain between the coloured runs, never wrapped.
 fn layout_job(text: &str, runs: &[(usize, usize, Kind)], font: &egui::FontId, plain: Color32, dark: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
-    let fmt = |color| TextFormat { font_id: font.clone(), color, ..Default::default() };
+    let fmt = |color| TextFormat { font_id: font.clone(), color, line_height: Some(EDITOR_LINE), ..Default::default() };
     let mut at = 0;
     for &(s, e, kind) in runs {
         if s < at || e > text.len() || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
@@ -535,6 +536,8 @@ pub struct CodeView {
     listings: HashMap<PathBuf, Vec<Entry>>,
     pub tabs: Vec<OpenFile>,
     pub active: usize,
+    /// A file tab (`active`) is in front; else the conversation.
+    pub file_front: bool,
     /// A tab with unsaved changes that the user is closing.
     closing: Option<usize>,
     pub notice: Option<String>,
@@ -631,12 +634,14 @@ impl CodeView {
     pub fn open(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             self.active = i;
+            self.file_front = true;
             return;
         }
         match OpenFile::load(path) {
             Ok(f) => {
                 self.tabs.push(f);
                 self.active = self.tabs.len() - 1;
+                self.file_front = true;
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
@@ -847,49 +852,59 @@ impl CodeView {
         }
     }
 
-    /// The editor: tabs, the path of the file, its text with line numbers, a status line.
-    pub fn editor(&mut self, ui: &mut egui::Ui, roots: &[PathBuf], p: &Palette) {
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save_active();
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) && !self.tabs.is_empty() {
-            self.find.open = true;
-            self.find.focus = true;
-            self.find.prefill = true;
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) && !self.tabs.is_empty() {
-            let i = self.active;
-            if self.tabs[i].dirty() {
-                self.closing = Some(i);
-            } else {
-                self.close(i);
-            }
-        }
-        // tabs
+    /// The strip above the center: the conversation first, then one tab per open file.
+    pub fn tab_strip(&mut self, ui: &mut egui::Ui, p: &Palette, chat_title: &str) {
         let mut switch = None;
         let mut close = None;
-        ui.horizontal(|ui| {
+        let mut chat = false;
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        // one-line label, cut with an ellipsis past `max` points
+        let label = |ui: &egui::Ui, text: String, color: Color32, max: f32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text, font.clone(), color);
+            job.wrap = egui::text::TextWrapping { max_width: max, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            ui.painter().layout_job(job)
+        };
+        ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            egui::ScrollArea::horizontal().id_salt("code_tabs").auto_shrink([false, true]).show(ui, |ui| {
-                ui.horizontal(|ui| {
+            // the conversation is the first tab and stays
+            {
+                let on = !self.file_front;
+                let galley = label(ui, chat_title.to_string(), if on { p.text } else { p.weak }, 210.0);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 44.0, 32.0), egui::Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(chat_title);
+                if on {
+                    ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 8.0, p.bubble);
+                }
+                icons::paint(ui.painter(), Icon::Chat, egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::vec2(14.0, 14.0)), if on { p.accent } else { p.weak });
+                ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+                chat = resp.clicked();
+            }
+            egui::ScrollArea::horizontal().id_salt("code_tabs").auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (i, t) in self.tabs.iter().enumerate() {
+                        let on = self.file_front && i == self.active;
                         let title = if t.dirty() { format!("● {}", t.name()) } else { t.name() };
-                        let galley = ui.painter().layout_no_wrap(title, egui::TextStyle::Body.resolve(ui.style()), if i == self.active { p.text } else { p.weak });
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 44.0, 30.0), egui::Sense::click());
+                        let galley = label(ui, title, if on { p.text } else { p.weak }, 170.0);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 66.0, 32.0), egui::Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t.path.display().to_string());
-                        if i == self.active {
-                            ui.painter().rect_filled(rect, 8.0, p.card);
-                            ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+                        if on {
+                            ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
                         } else if resp.hovered() {
                             ui.painter().rect_filled(rect, 8.0, p.bubble);
                         }
-                        ui.painter().galley(egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+                        paint_file_icon(ui.painter(), &t.name(), egui::pos2(rect.left() + 17.0, rect.center().y), p);
+                        ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
                         let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(18.0, 18.0));
                         let xr = ui.interact(x, resp.id.with("x"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                         if xr.hovered() {
                             ui.painter().rect_filled(x, 5.0, p.line);
                         }
-                        icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(x.center(), egui::vec2(11.0, 11.0)), p.weak);
+                        if on || resp.hovered() || xr.hovered() {
+                            icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(x.center(), egui::vec2(11.0, 11.0)), p.weak);
+                        }
                         if xr.clicked() {
                             close = Some(i);
                         } else if resp.clicked() {
@@ -899,8 +914,12 @@ impl CodeView {
                 });
             });
         });
+        if chat {
+            self.file_front = false;
+        }
         if let Some(i) = switch {
             self.active = i;
+            self.file_front = true;
         }
         if let Some(i) = close {
             if self.tabs[i].dirty() {
@@ -909,6 +928,14 @@ impl CodeView {
                 self.close(i);
             }
         }
+    }
+
+    pub fn has_prompt(&self) -> bool {
+        self.closing.is_some_and(|i| i < self.tabs.len()) || self.notice.is_some()
+    }
+
+    /// The unsaved-changes question of a tab being closed, and the last error.
+    pub fn close_prompt(&mut self, ui: &mut egui::Ui, p: &Palette) {
         // unsaved changes of a tab being closed
         if let Some(i) = self.closing.filter(|i| *i < self.tabs.len()) {
             let name = self.tabs[i].name();
@@ -943,6 +970,26 @@ impl CodeView {
         if let Some(n) = &self.notice {
             ui.label(RichText::new(n).color(p.bad));
         }
+    }
+
+    /// The editor: tabs, the path of the file, its text with line numbers, a status line.
+    pub fn editor(&mut self, ui: &mut egui::Ui, roots: &[PathBuf], p: &Palette) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            self.save_active();
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) && !self.tabs.is_empty() {
+            self.find.open = true;
+            self.find.focus = true;
+            self.find.prefill = true;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) && !self.tabs.is_empty() {
+            let i = self.active;
+            if self.tabs[i].dirty() {
+                self.closing = Some(i);
+            } else {
+                self.close(i);
+            }
+        }
         // other tabs of the same language feed the word suggestions
         let split = self.active.min(self.tabs.len());
         let (head, tail) = self.tabs.split_at_mut(split);
@@ -964,7 +1011,7 @@ impl CodeView {
 
         let ctx = ui.ctx().clone();
         let dark = ui.visuals().dark_mode;
-        let font = egui::FontId::monospace(13.5);
+        let font = egui::FontId::monospace(EDITOR_FONT);
         let edit_id = ui.make_persistent_id(("code_edit", &file.path));
         let find_id = ui.make_persistent_id("code_find");
         if self.extras_file.as_deref() != Some(file.path.as_path()) {
@@ -1278,9 +1325,10 @@ impl CodeView {
         });
 
         let lines = file.text.bytes().filter(|b| *b == b'\n').count() + 1;
-        let digits = lines.to_string().len().max(2);
+        let digits = lines.to_string().len().max(3);
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-        let gutter_w = char_w * digits as f32 + 20.0;
+        let gutter_w = char_w * digits as f32 + 26.0;
+        let gutter = if dark { Color32::from_rgb(0x85, 0x85, 0x85) } else { Color32::from_rgb(0x23, 0x78, 0x93) };
         let runs: Vec<(usize, usize, Kind)> = file.tokens().to_vec();
 
         // ---- the minimap on the right
@@ -1355,9 +1403,9 @@ impl CodeView {
                 let numbers: String = (1..=lines).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
                 ui.allocate_ui_with_layout(egui::vec2(gutter_w, 0.0), egui::Layout::top_down(egui::Align::Max), |ui| {
                     ui.set_width(gutter_w);
-                    ui.add(egui::Label::new(RichText::new(numbers).font(font.clone()).color(p.weak)).selectable(false));
+                    ui.add(egui::Label::new(RichText::new(numbers).font(font.clone()).line_height(Some(EDITOR_LINE)).color(gutter)).selectable(false));
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
                     let job = layout_job(text.as_str(), &runs, &font, plain, dark);
                     ui.fonts_mut(|f| f.layout_job(job))
@@ -1978,7 +2026,7 @@ mod suggest_ui_tests {
         frame(&mut cv, vec![]);
         frame(&mut cv, vec![]);
         // click in the empty indented line 4 to focus the text and put the caret there
-        let click = egui::pos2(120.0, 118.0);
+        let click = egui::pos2(120.0, 105.0);
         let btn = |pressed| egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(&mut cv, vec![egui::Event::PointerMoved(click)]);
         frame(&mut cv, vec![btn(true)]);
@@ -2019,7 +2067,7 @@ mod suggest_ui_tests {
             frame(&mut cv, 0.05, vec![]);
         }
         // click at the end of line 3 (empty), then type
-        let click = egui::pos2(120.0, 100.0);
+        let click = egui::pos2(120.0, 85.0);
         let btn = |pressed| egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(&mut cv, 0.05, vec![egui::Event::PointerMoved(click)]);
         frame(&mut cv, 0.05, vec![btn(true)]);

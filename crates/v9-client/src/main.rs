@@ -6,6 +6,11 @@ use v9_client::{store, ui};
 fn main() -> eframe::Result<()> {
     let path = std::env::var_os("V9_STATE").map(std::path::PathBuf::from).unwrap_or_else(store::default_path);
     let mut viewport = eframe::egui::ViewportBuilder::default().with_title("V9 Code").with_inner_size([1100.0, 760.0]).with_min_inner_size([640.0, 420.0]);
+    // macOS: the window's own title bar goes; the app draws its top bar under the window buttons
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport.with_fullsize_content_view(true).with_title_shown(false).with_titlebar_shown(false);
+    }
     // the app icon, for the window and the task switcher
     if let Ok(img) = image::load_from_memory(include_bytes!("../../../assets/icon-256.png")) {
         let img = img.to_rgba8();

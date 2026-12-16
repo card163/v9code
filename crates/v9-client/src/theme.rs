@@ -80,8 +80,10 @@ fn visuals(dark: bool) -> Visuals {
     v.override_text_color = Some(p.text);
     v.weak_text_color = Some(p.weak);
     v.hyperlink_color = p.accent;
-    v.selection.bg_fill = p.accent.gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0, p.accent);
+    // selected text: the soft opaque blue of macOS and Claude, the text itself keeps its colour
+    v.selection.bg_fill = if dark { rgb(52, 82, 140) } else { rgb(179, 212, 252) };
+    // egui paints selected text in this colour: keep it the normal text colour
+    v.selection.stroke = Stroke::new(1.0, p.text);
     let radius = CornerRadius::same(8);
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = radius;

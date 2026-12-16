@@ -1005,6 +1005,11 @@ impl Scm {
         self.views.iter().filter_map(|v| v.info()).map(|i| i.changes.len()).sum()
     }
 
+    /// The branch the first folder is on, when it is a repository.
+    pub fn branch(&self) -> Option<String> {
+        self.views.iter().find_map(|v| v.info()).map(|i| i.branch.clone()).filter(|b| !b.is_empty())
+    }
+
     /// Keeps the git state fresh while only the explorer is on screen.
     pub fn poll(&mut self, ctx: &egui::Context) {
         for v in &mut self.views {

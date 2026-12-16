@@ -181,10 +181,25 @@ impl Bridge {
             "write_file" => self.write_file(args).await,
             "edit_file" => self.edit_file(args).await,
             "run_command" => self.run_command(args).await,
+            "browser" | "simulator" => return self.device(name, args).await,
             other => Err(format!("unknown tool {other}")),
         };
         match outcome {
             Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+            Err(e) => json!({"isError": true, "content": [{"type": "text", "text": e}]}),
+        }
+    }
+
+    /// The browser and the iOS Simulator live in the client; its answer is text and maybe a picture.
+    async fn device(&self, name: &str, args: &Value) -> Value {
+        match self.ask_client(&format!("v9/{name}"), args.clone()).await {
+            Ok(r) => {
+                let mut content = vec![json!({"type": "text", "text": r["text"].as_str().unwrap_or("")})];
+                if let Some(data) = r["image"]["data"].as_str() {
+                    content.push(json!({"type": "image", "data": data, "mimeType": r["image"]["mimeType"].as_str().unwrap_or("image/jpeg")}));
+                }
+                json!({"content": content})
+            }
             Err(e) => json!({"isError": true, "content": [{"type": "text", "text": e}]}),
         }
     }
@@ -302,6 +317,25 @@ fn tools() -> Value {
                 "command": {"type": "string"}, "cwd": {"type": "string", "description": "A folder inside the project (default: the project folder)"},
                 "timeout_secs": {"type": "integer", "description": "Default 120"}}, "required": ["command"]},
         },
+        {
+            "name": "browser",
+            "description": "A web browser on the user's own computer, which the user watches in a side panel. Every action except `text` and `eval` returns a screenshot (1000x700) and the page URL. Actions: navigate{url}, back, forward, reload, screenshot, elements (lists the clickable things in view with selectors and coordinates), click{selector | x,y}, type{text, selector?, submit?}, key{key: Enter, Tab, Escape, ArrowDown, ...}, scroll{dy}, text (the page's readable text), eval{expression} (JavaScript, returns JSON). Use it to try out a web app you are building, read documentation or check a page.",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["navigate", "back", "forward", "reload", "screenshot", "elements", "click", "type", "key", "scroll", "text", "eval"]},
+                "url": {"type": "string"}, "selector": {"type": "string", "description": "A CSS selector"},
+                "x": {"type": "number"}, "y": {"type": "number"}, "dy": {"type": "number", "description": "Pixels to scroll down (negative: up)"},
+                "text": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after typing"},
+                "key": {"type": "string"}, "expression": {"type": "string"}}, "required": ["action"]},
+        },
+        {
+            "name": "simulator",
+            "description": "The iOS Simulator on the user's Mac (macOS only), which the user watches in a side panel. Every action except `list` returns a screenshot. Actions: list, boot{device? (name or udid; default: the newest iPhone)}, shutdown, install{app_path}, launch{bundle_id}, terminate{bundle_id}, open_url{url}, appearance{mode: light|dark}, screenshot, tap{x,y}, swipe{x,y,x2,y2}, type{text}, button{name: HOME|LOCK|SIDE_BUTTON|SIRI}. Coordinates are pixels of the last screenshot (one pixel per point). Tap, swipe, type and button need `idb`. Build the app with run_command (xcodebuild), then install and launch it here.",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["list", "boot", "shutdown", "install", "launch", "terminate", "open_url", "appearance", "screenshot", "tap", "swipe", "type", "button"]},
+                "device": {"type": "string"}, "app_path": {"type": "string"}, "bundle_id": {"type": "string"}, "url": {"type": "string"}, "mode": {"type": "string"},
+                "x": {"type": "number"}, "y": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
+                "text": {"type": "string"}, "name": {"type": "string"}}, "required": ["action"]},
+        },
     ])
 }
 
@@ -310,7 +344,8 @@ pub fn instructions(root: &str) -> String {
     format!(
         "The user's project is a folder on the user's own computer: {root}. You are running on a different machine, so \
          your own file and shell tools do not see it. Use the {SERVER_NAME} tools (read_file, write_file, edit_file, run_command) for \
-         everything in the project: reading and changing files, listing and searching them, running tests and git."
+         everything in the project: reading and changing files, listing and searching them, running tests and git. \
+         The `browser` and `simulator` tools drive a web browser and the iOS Simulator on that computer, which the user watches."
     )
 }
 

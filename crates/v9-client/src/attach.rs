@@ -35,6 +35,69 @@ pub fn thumbnail(img: &acp::Image) -> Option<String> {
     Some(STANDARD.encode(out))
 }
 
+/// A picture being prepared off the UI thread: decoded, scaled, encoded and given a small preview.
+pub struct Ready {
+    pub image: acp::Image,
+    /// A small copy to show in the box.
+    pub preview: egui::ColorImage,
+    /// Pixel size of the original (for the shape of the preview).
+    pub size: [usize; 2],
+}
+
+pub struct Pending(std::sync::Arc<(std::sync::Mutex<Option<Result<Ready, String>>>, std::sync::Condvar)>);
+
+impl Pending {
+    /// Runs `work` on its own thread; the UI polls `peek` and carries on meanwhile.
+    pub fn spawn(work: impl FnOnce() -> Result<Ready, String> + Send + 'static) -> Pending {
+        let cell = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let theirs = cell.clone();
+        std::thread::spawn(move || {
+            let out = work();
+            *theirs.0.lock().unwrap() = Some(out);
+            theirs.1.notify_all();
+        });
+        Pending(cell)
+    }
+
+    /// Already done (for pictures that come back from the thread record).
+    pub fn done(r: Ready) -> Pending {
+        Pending(std::sync::Arc::new((std::sync::Mutex::new(Some(Ok(r))), std::sync::Condvar::new())))
+    }
+
+    /// `Some` once finished: the picture, or why it failed.
+    pub fn peek<T>(&self, f: impl FnOnce(&Result<Ready, String>) -> T) -> Option<T> {
+        self.0 .0.lock().unwrap().as_ref().map(f)
+    }
+
+    /// The encoded picture, waiting for the thread if it is still at it (sending needs it).
+    pub fn wait(&self) -> Result<acp::Image, String> {
+        let mut g = self.0 .0.lock().unwrap();
+        while g.is_none() {
+            g = self.0 .1.wait(g).unwrap();
+        }
+        g.as_ref().unwrap().as_ref().map(|r| r.image.clone()).map_err(Clone::clone)
+    }
+}
+
+/// Prepares a picture for sending and showing (pixels already in hand).
+pub fn prepare(img: &egui::ColorImage) -> Result<Ready, String> {
+    let e = encode(img)?;
+    // the preview: at most 160px on the long side
+    let [w, h] = img.size;
+    let long = w.max(h).max(1);
+    let preview = if long > 160 {
+        let mut raw = Vec::with_capacity(w * h * 4);
+        for px in &img.pixels {
+            raw.extend_from_slice(&px.to_srgba_unmultiplied());
+        }
+        let small = imageops::thumbnail(&RgbaImage::from_raw(w as u32, h as u32, raw).ok_or("bad image size")?, (w * 160 / long).max(1) as u32, (h * 160 / long).max(1) as u32);
+        egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw())
+    } else {
+        img.clone()
+    };
+    Ok(Ready { image: e.image, preview, size: [w, h] })
+}
+
 /// The largest file taken from a drop.
 const MAX_FILE: u64 = 30 << 20;
 
@@ -85,6 +148,16 @@ pub fn encode(img: &egui::ColorImage) -> Result<Encoded, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_prepared_on_its_own_thread() {
+        let img = std::sync::Arc::new(egui::ColorImage::filled([800, 400], egui::Color32::from_rgb(1, 2, 3)));
+        let pending = Pending::spawn(move || prepare(&img));
+        let sent = pending.wait().unwrap();
+        assert_eq!(sent.mime_type, "image/png");
+        let preview = pending.peek(|r| r.as_ref().unwrap().preview.size).unwrap();
+        assert_eq!(preview, [160, 80]);
+    }
 
     #[test]
     fn thumbnail_is_a_small_jpeg_that_decodes_again() {

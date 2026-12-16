@@ -192,6 +192,15 @@ pub struct State {
     /// "" (follow the system), "en" or "zh".
     #[serde(default)]
     pub language: String,
+    /// Whisper language code for dictation; "" detects it.
+    #[serde(default)]
+    pub voice_lang: String,
+    /// The microphone for dictation by name; "" is the system's default.
+    #[serde(default)]
+    pub voice_device: String,
+    /// Dictation records only while the microphone button is held down.
+    #[serde(default)]
+    pub voice_hold: bool,
     /// Models (their id or their name, any case) the user marked as drawing on paid usage credits.
     #[serde(default)]
     pub credit_models: Vec<String>,
@@ -410,6 +419,26 @@ impl State {
             Some(Item::User(text)) => Some(text.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n").trim().to_string()),
             _ => Some(String::new()),
         }
+    }
+
+    /// Moves a thread to another connection (agent). The new agent has no session of its own, so it
+    /// is given the conversation so far with the next message, the way a rewound thread is.
+    pub fn switch_connection(&mut self, thread: &str, connection: &str) -> bool {
+        let Some(t) = self.thread_mut(thread) else { return false };
+        if t.busy || t.connection == connection {
+            return false;
+        }
+        t.connection = connection.to_string();
+        if !t.items.is_empty() {
+            t.carry = transcript(&t.items);
+        }
+        t.session = None;
+        t.live = false;
+        t.connecting = false;
+        t.takes_images = None;
+        t.choices = Default::default();
+        t.suggestion = None;
+        true
     }
 
     /// Adds the pictures of the message about to be pushed with `push_user`.
@@ -767,6 +796,20 @@ mod tests {
         assert_eq!(items.len(), 2);
         let Item::Tool(t) = &items[0] else { panic!() };
         assert_eq!((t.status.as_str(), t.text.as_str(), t.title.as_str()), ("completed", "ok", "Read"));
+    }
+
+    #[test]
+    fn switching_agent_hands_over_the_conversation() {
+        let mut s = State::default();
+        let id = s.new_thread("a", None);
+        s.push_user(&id, "hello");
+        assert!(!s.switch_connection(&id, "b"), "not while the agent is working");
+        s.thread_mut(&id).unwrap().busy = false;
+        assert!(s.switch_connection(&id, "b"));
+        let t = s.thread(&id).unwrap();
+        assert_eq!(t.connection, "b");
+        assert!(t.carry.as_deref().is_some_and(|c| c.contains("hello")));
+        assert!(!s.switch_connection(&id, "b"));
     }
 
     #[test]

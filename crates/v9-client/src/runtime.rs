@@ -318,6 +318,14 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                         let options = p.options.into_iter().map(|o| OptionRow { id: o.id, name: o.name, kind: o.kind }).collect();
                         emit.event(Event::Permission { thread: thread.clone(), req, title: p.tool.title, options });
                     }
+                    _ if method == "v9/browser" || method == "v9/simulator" => {
+                        // the browser and the iOS Simulator the agent drives
+                        let (client, id) = (client.clone(), id);
+                        tokio::spawn(async move {
+                            let result = crate::devices::handle(&method, params).await;
+                            client.respond(id, result);
+                        });
+                    }
                     _ if method.starts_with("fs/") || method.starts_with("terminal/") => {
                         // the agent works on the project through the client
                         let (client, root, terms, id) = (client.clone(), root.clone(), agent_terms.clone(), id);

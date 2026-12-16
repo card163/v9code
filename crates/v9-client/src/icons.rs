@@ -8,6 +8,9 @@ use crate::theme::Palette;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Icon {
     ChevronRight,
+    ChevronLeft,
+    /// A box with an arrow leaving it: share or export.
+    Share,
     ChevronDown,
     Plus,
     Search,
@@ -16,6 +19,10 @@ pub enum Icon {
     Check,
     Close,
     Terminal,
+    /// A globe: the browser.
+    Globe,
+    /// A phone: the iOS Simulator.
+    Phone,
     Diff,
     Sidebar,
     PaneRight,
@@ -58,6 +65,10 @@ pub enum Icon {
     Undo,
     /// A pencil: edit.
     Edit,
+    /// A microphone: dictate.
+    Mic,
+    /// Vertical bars of different heights: voice input.
+    Wave,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -67,11 +78,27 @@ fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
 /// Draws `icon` centred in `r`, about 16 units across.
 pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
     let c = r.center();
-    let s = Stroke::new(1.6, color);
+    let s = Stroke::new(1.25, color);
     let at = |x: f32, y: f32| pos2(c.x + x, c.y + y);
     match icon {
         Icon::ChevronRight => line(p, &[at(-2.5, -5.0), at(2.5, 0.0), at(-2.5, 5.0)], s),
+        Icon::ChevronLeft => line(p, &[at(2.5, -5.0), at(-2.5, 0.0), at(2.5, 5.0)], s),
+        Icon::Share => {
+            line(p, &[at(-3.5, -1.5), at(-6.0, -1.5), at(-6.0, 6.0), at(6.0, 6.0), at(6.0, -1.5), at(3.5, -1.5)], s);
+            line(p, &[at(0.0, 3.0), at(0.0, -7.0)], s);
+            line(p, &[at(-3.0, -4.0), at(0.0, -7.0), at(3.0, -4.0)], s);
+        }
         Icon::ChevronDown => line(p, &[at(-5.0, -2.5), at(0.0, 2.5), at(5.0, -2.5)], s),
+        Icon::Mic => {
+            p.rect_stroke(Rect::from_center_size(at(0.0, -2.5), vec2(6.0, 10.0)), 3.0, s, egui::StrokeKind::Middle);
+            line(p, &[at(-6.0, 0.5), at(-6.0, 1.5), at(-3.5, 5.5), at(0.0, 6.5), at(3.5, 5.5), at(6.0, 1.5), at(6.0, 0.5)], s);
+            line(p, &[at(0.0, 6.5), at(0.0, 9.0)], s);
+        }
+        Icon::Wave => {
+            for (x, h) in [(-7.0, 1.5), (-3.5, 4.5), (0.0, 7.5), (3.5, 3.5), (7.0, 1.5)] {
+                line(p, &[at(x, -h), at(x, h)], s);
+            }
+        }
         Icon::Plus => {
             line(p, &[at(-6.0, 0.0), at(6.0, 0.0)], s);
             line(p, &[at(0.0, -6.0), at(0.0, 6.0)], s);
@@ -91,14 +118,14 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
                 }
             }
             pts.push(pts[0]);
-            line(p, &pts, Stroke::new(1.5, color));
-            p.circle_stroke(c, 2.6, Stroke::new(1.5, color));
+            line(p, &pts, Stroke::new(1.2, color));
+            p.circle_stroke(c, 2.6, Stroke::new(1.2, color));
         }
         Icon::Copy => {
             p.rect_stroke(Rect::from_min_size(at(-6.0, -3.0), vec2(8.5, 9.0)), 2.0, s, StrokeKind::Inside);
             line(p, &[at(-3.0, -6.0), at(5.0, -6.0), at(5.0, 3.0)], s);
         }
-        Icon::Check => line(p, &[at(-6.0, 0.5), at(-2.0, 4.5), at(6.0, -4.5)], Stroke::new(1.9, color)),
+        Icon::Check => line(p, &[at(-6.0, 0.5), at(-2.0, 4.5), at(6.0, -4.5)], Stroke::new(1.5, color)),
         Icon::Close => {
             line(p, &[at(-4.5, -4.5), at(4.5, 4.5)], s);
             line(p, &[at(4.5, -4.5), at(-4.5, 4.5)], s);
@@ -107,6 +134,15 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
             line(p, &[at(-4.0, -2.5), at(-1.0, 0.0), at(-4.0, 2.5)], s);
             line(p, &[at(1.0, 3.0), at(4.5, 3.0)], s);
+        }
+        Icon::Globe => {
+            p.circle_stroke(c, 7.0, s);
+            p.add(Shape::ellipse_stroke(c, vec2(3.2, 7.0), s));
+            line(p, &[at(-7.0, 0.0), at(7.0, 0.0)], s);
+        }
+        Icon::Phone => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(9.5, 15.0)), 2.5, s, StrokeKind::Inside);
+            line(p, &[at(-1.5, 5.0), at(1.5, 5.0)], s);
         }
         Icon::Diff => {
             p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 14.0)), 3.0, s, StrokeKind::Inside);
@@ -370,7 +406,7 @@ pub fn chevron_icon(ui: &mut Ui, openness: f32, resp: &Response) {
     let (sin, cos) = a.sin_cos();
     let rot = |x: f32, y: f32| pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos);
     let color = if resp.hovered() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
-    ui.painter().add(Shape::line(vec![rot(-2.0, -3.5), rot(2.0, 0.0), rot(-2.0, 3.5)], Stroke::new(1.5, color)));
+    ui.painter().add(Shape::line(vec![rot(-2.0, -3.5), rot(2.0, 0.0), rot(-2.0, 3.5)], Stroke::new(1.25, color)));
 }
 
 /// An icon followed by a label, as one clickable row (sidebar entries and the like).
