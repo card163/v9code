@@ -95,7 +95,7 @@ OPTIONS (each also readable from an env var):
     --default-agent <NAME>  agent used when the client names none         [V9_DEFAULT_AGENT]
     --cwd <DIR>             working directory of agents and fallback for
                             directories that do not exist here            [V9_CWD]
-    --max-conn <N>          concurrent sessions (default 4)               [V9_MAX_CONN]
+    --max-conn <N>          concurrent sessions (default 16)              [V9_MAX_CONN]
     --allow <IP/CIDR>       only accept these sources (repeatable; loopback is
                             always accepted)                              [V9_ALLOW]
     --no-collab             do not offer agents the v9 collaboration tools [V9_NO_COLLAB]
@@ -205,7 +205,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         agents,
         default_agent,
         cwd: get("cwd", "V9_CWD"),
-        max_conn: num("max_conn", "V9_MAX_CONN", 4)? as usize,
+        max_conn: num("max_conn", "V9_MAX_CONN", 16)? as usize,
         allow,
         collab: !flag("no_collab", "V9_NO_COLLAB"),
         workspace: !flag("no_workspace", "V9_NO_WORKSPACE"),
@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(cfg.find_agent(Some("a")).unwrap().name, "A");
         assert!(cfg.find_agent(Some("zzz")).is_none());
         assert!(!cfg.collab);
-        assert_eq!((cfg.max_conn, cfg.max_depth, cfg.collab_timeout_secs), (4, 2, 600));
+        assert_eq!((cfg.max_conn, cfg.max_depth, cfg.collab_timeout_secs), (16, 2, 600));
         assert!(parse_args(args(&["--token", "short"]), &HashMap::new()).is_err());
         assert!(parse_args(args(&[]), &HashMap::new()).is_err());
         assert!(parse_args(args(&["--agent", "A=a", "--agent", "a=b"]), &env).is_err());
