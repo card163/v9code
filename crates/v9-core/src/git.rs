@@ -69,15 +69,47 @@ async fn worktree_tree(root: &Path) -> Result<String, String> {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let index = Path::new(gitdir.trim()).join(format!("v9-index-{}-{n}", std::process::id()));
     let _ = std::fs::remove_file(&index);
-    // start from HEAD's tree so unchanged files are not re-hashed
-    let _ = git(root, Some(&index), &["read-tree", "HEAD"]).await;
-    let result = async {
-        git(root, Some(&index), &["add", "-A", "--", "."]).await?;
-        git(root, Some(&index), &["write-tree"]).await.map(|s| s.trim().to_string())
+    // Seed the private index with a copy of the real one: it carries the stat cache, so `add -A`
+    // hashes only the files that changed. (An index built by `read-tree` has no stat data and
+    // makes git read every file.) Without a usable index, fall back to HEAD's tree.
+    let mut result = Err(String::new());
+    if copy_index(&Path::new(gitdir.trim()).join("index"), &index) {
+        result = stage_and_write(root, &index).await;
     }
-    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(&index);
+        let _ = git(root, Some(&index), &["read-tree", "HEAD"]).await;
+        result = stage_and_write(root, &index).await;
+    }
     let _ = std::fs::remove_file(&index);
     result
+}
+
+/// How many working-tree scans (`add -A`) run at once. Many agents starting together would
+/// otherwise all walk the same tree at the same moment and slow each other down.
+static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+async fn stage_and_write(root: &Path, index: &Path) -> Result<String, String> {
+    {
+        let _slot = SCANS.acquire().await.map_err(|e| e.to_string())?;
+        git(root, Some(index), &["add", "-A", "--", "."]).await?;
+    }
+    git(root, Some(index), &["write-tree"]).await.map(|s| s.trim().to_string())
+}
+
+/// Copies `from` to `to`, keeping the modification time: git treats entries newer than the
+/// index file as "racy" and re-checks them, so the copy must not look newer than the original.
+fn copy_index(from: &Path, to: &Path) -> bool {
+    let copy = || -> std::io::Result<()> {
+        let modified = std::fs::metadata(from)?.modified()?;
+        std::fs::copy(from, to)?;
+        std::fs::OpenOptions::new().write(true).open(to)?.set_modified(modified)
+    };
+    if copy().is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(to);
+    false
 }
 
 fn ref_prefix(session: &str) -> String {
@@ -88,16 +120,20 @@ fn ref_prefix(session: &str) -> String {
 pub async fn create(cwd: &Path, session: &str, label: &str) -> Result<Checkpoint, String> {
     let root = repo_root(cwd).await?;
     let root = Path::new(&root);
-    let tree = worktree_tree(root).await?;
-    let head = git(root, None, &["rev-parse", "-q", "--verify", "HEAD"]).await.ok().map(|s| s.trim().to_string());
+    let prefix = ref_prefix(session);
+    // the three lookups do not depend on each other
+    let (tree, head, refs) = tokio::join!(
+        worktree_tree(root),
+        git(root, None, &["rev-parse", "-q", "--verify", "HEAD"]),
+        list_refs(root, &prefix),
+    );
+    let (tree, head, n) = (tree?, head.ok().map(|s| s.trim().to_string()), refs?.len() + 1);
     let label: String = label.lines().next().unwrap_or("").chars().take(120).collect();
     let mut args = vec!["commit-tree", tree.as_str(), "-m", label.as_str()];
     if let Some(h) = &head {
         args.extend(["-p", h.as_str()]);
     }
     let sha = git(root, None, &args).await?.trim().to_string();
-    let prefix = ref_prefix(session);
-    let n = list_refs(root, &prefix).await?.len() + 1;
     git(root, None, &["update-ref", &format!("{prefix}/{n:05}"), &sha]).await?;
     Ok(Checkpoint { id: sha, label, time: now() })
 }
@@ -256,6 +292,28 @@ mod tests {
     fn now_nanos() -> u64 {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn a_same_size_edit_right_after_a_commit_is_still_captured() {
+        // the case git's stat cache can get wrong: same size, same second as the index
+        let d = repo().await;
+        for round in 0..5 {
+            let text = format!("{}\n", ["two", "six", "ten", "far", "tee"][round]);
+            fs::write(d.join("a.txt"), &text).unwrap();
+            let cp = create(&d, "s:1", "x").await.unwrap();
+            let shown = git(&d, None, &["show", &format!("{}:a.txt", cp.id)]).await.unwrap();
+            assert_eq!(shown, text, "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoints_work_without_a_usable_index() {
+        let d = repo().await;
+        fs::remove_file(d.join(".git/index")).unwrap();
+        fs::write(d.join("a.txt"), "changed\n").unwrap();
+        let cp = create(&d, "s:1", "x").await.unwrap();
+        assert_eq!(git(&d, None, &["show", &format!("{}:a.txt", cp.id)]).await.unwrap(), "changed\n");
     }
 
     #[tokio::test]
