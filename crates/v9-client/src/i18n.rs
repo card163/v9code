@@ -279,6 +279,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "Takes this and what follows out of the conversation" => "把这条及之后的内容从对话中移除",
         "Not available while the agent is working." => "智能体工作中，暂不可用。",
         "Edit message" => "编辑消息",
+        "Saving sends this as your latest message and restarts from here." => "保存后会作为你的最新消息发送，并从这里重新开始。",
         "Fork from here" => "从这里分叉",
         "Starts a new thread, keeps this one" => "开一个新线程，保留当前线程",
         "Copy message as Markdown" => "复制消息为 Markdown",

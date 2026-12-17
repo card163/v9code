@@ -354,9 +354,21 @@ impl Shells {
         let (tid, thread, terms) = (id.clone(), thread.to_string(), self.terms.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            // Windows ConPTY asks "where is the cursor?" (ESC[6n) on start and withholds the shell's
+            // output until it is answered, so answer for the screen: the model has no reply channel.
+            let mut tail: Vec<u8> = Vec::new();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
+                }
+                tail.extend_from_slice(&buf[..n]);
+                let asked = tail.windows(4).any(|w| w == b"\x1b[6n");
+                let keep = tail.len().saturating_sub(3);
+                tail.drain(..keep);
+                if asked {
+                    if let Some(t) = terms.lock().unwrap().get_mut(&tid) {
+                        let _ = t.writer.write_all(b"\x1b[1;1R").and_then(|_| t.writer.flush());
+                    }
                 }
                 emit.event(Event::TermOutput { thread: thread.clone(), id: tid.clone(), data: buf[..n].to_vec() });
             }

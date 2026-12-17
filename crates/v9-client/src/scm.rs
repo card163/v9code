@@ -2,6 +2,7 @@
 //! stash, resolve conflicts, sync and publish. Git itself does the work: every operation is a
 //! `git` (or `gh`) command. A project with several folders gets one view per folder.
 
+use crate::ui::BoldText;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1043,7 +1044,7 @@ impl Scm {
             ui.spacing_mut().item_spacing.y = 4.0;
             if many {
                 // the repositories: a row each, the chosen one owns the history below
-                ui.label(RichText::new(tr("Repositories")).small().strong().color(p.weak));
+                ui.label(RichText::new(tr("Repositories")).small().bold().color(p.weak));
                 for (i, v) in self.views.iter().enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(v.dir.display().to_string());
@@ -1071,7 +1072,7 @@ impl Scm {
                     }
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new(tr("Changes")).small().strong().color(p.weak));
+                ui.label(RichText::new(tr("Changes")).small().bold().color(p.weak));
             }
             for (i, v) in self.views.iter_mut().enumerate() {
                 if many {
@@ -1128,10 +1129,10 @@ impl Scm {
         };
         if let (Some((path, staged)), Some(diff)) = (&v.selected, &v.diff) {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(path).strong());
+                ui.label(RichText::new(path).bold());
                 let count = |k: Kind| diff.lines.iter().filter(|(l, _)| *l == k).count();
-                ui.label(RichText::new(format!("+{}", count(Kind::Add))).color(p.ok).strong());
-                ui.label(RichText::new(format!("-{}", count(Kind::Del))).color(p.bad).strong());
+                ui.label(RichText::new(format!("+{}", count(Kind::Add))).color(p.ok).bold());
+                ui.label(RichText::new(format!("-{}", count(Kind::Del))).color(p.bad).bold());
                 if *staged {
                     ui.label(RichText::new(tr("Staged changes")).small().color(p.weak));
                 }

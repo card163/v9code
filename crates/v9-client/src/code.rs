@@ -533,7 +533,7 @@ pub struct CodeView {
     expanded: HashSet<PathBuf>,
     /// Project folders folded shut in the explorer (a project with several folders lists each as a top row).
     collapsed_roots: HashSet<PathBuf>,
-    listings: HashMap<PathBuf, Vec<Entry>>,
+    listings: HashMap<PathBuf, std::rc::Rc<Vec<Entry>>>,
     pub tabs: Vec<OpenFile>,
     pub active: usize,
     /// A file tab (`active`) is in front; else the conversation.
@@ -736,8 +736,8 @@ impl CodeView {
     }
 
     fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, active: &Option<PathBuf>, open: &mut Option<PathBuf>, scm: &crate::scm::Scm, p: &Palette) {
-        let entries = self.listings.entry(dir.to_path_buf()).or_insert_with(|| list_dir(dir)).clone();
-        for e in entries {
+        let entries = self.listings.entry(dir.to_path_buf()).or_insert_with(|| std::rc::Rc::new(list_dir(dir))).clone();
+        for e in entries.iter() {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 26.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let selected = active.as_deref() == Some(e.path.as_path());

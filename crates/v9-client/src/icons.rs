@@ -421,6 +421,58 @@ pub fn labelled_row(ui: &mut Ui, icon: Icon, label: &str, p: &Palette) -> Respon
     resp
 }
 
+/// The state of a tool call as one small disc, `c` its centre: a green ring with a check (done), a
+/// red ring with a cross (failed), a turning arc (running), a plain ring (waiting).
+pub fn status_disc(ui: &Ui, c: Pos2, status: &str, p: &Palette, open: bool, hovered: bool) {
+    let paint = ui.painter();
+    let r = 7.5;
+    // one colour for every state: the glyph says what happened, not a hue
+    let ink = p.text;
+    let glyph: u8 = match status {
+        "completed" => 1,
+        "failed" => 2,
+        // a call that has been announced or is running: both are work in progress
+        _ => 3,
+    };
+    if open || hovered {
+        paint.circle_filled(c, r, ink.gamma_multiply(if open { 0.16 } else { 0.1 }));
+    }
+    if glyph == 3 {
+        // a faint ring with a bright arc running round it, easing in and out, and a dot breathing in the middle
+        let t = ui.input(|i| i.time) as f32;
+        paint.circle_stroke(c, r, Stroke::new(1.4, ink.gamma_multiply(0.18)));
+        let turn = t * 2.0 * std::f32::consts::PI / 1.1;
+        let sweep = std::f32::consts::PI * (0.55 + 0.35 * (t * 2.6).sin());
+        let pts: Vec<Pos2> = (0..=20).map(|k| {
+            let a = turn + k as f32 / 20.0 * sweep;
+            pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+        }).collect();
+        paint.add(Shape::line(pts, Stroke::new(1.8, ink)));
+        paint.circle_filled(c, 1.6 + 0.7 * (t * 4.0).sin().abs(), ink.gamma_multiply(0.55));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        return;
+    }
+    paint.circle_stroke(c, r, Stroke::new(1.4, ink));
+    let st = Stroke::new(1.5, ink);
+    match glyph {
+        1 => {
+            paint.add(Shape::line(vec![c + vec2(-3.0, 0.2), c + vec2(-0.8, 2.6), c + vec2(3.2, -2.2)], st));
+        }
+        2 => {
+            paint.line_segment([c + vec2(-2.7, -2.7), c + vec2(2.7, 2.7)], st);
+            paint.line_segment([c + vec2(-2.7, 2.7), c + vec2(2.7, -2.7)], st);
+        }
+        _ => {}
+    }
+}
+
+/// A collapsing header whose arrow is the status disc: one mark that shows how the call ended
+/// and folds the section.
+pub fn status_header(text: impl Into<egui::WidgetText>, status: &str, p: &Palette) -> egui::CollapsingHeader {
+    let (status, p) = (status.to_string(), *p);
+    egui::CollapsingHeader::new(text).icon(move |ui, openness, resp| status_disc(ui, resp.rect.center(), &status, &p, openness > 0.5, resp.hovered()))
+}
+
 /// A collapsing header with the turning chevron.
 pub fn header(text: impl Into<egui::WidgetText>) -> egui::CollapsingHeader {
     egui::CollapsingHeader::new(text).icon(chevron_icon)

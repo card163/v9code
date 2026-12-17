@@ -12,6 +12,8 @@ pub struct Palette {
     pub text: Color32,
     pub weak: Color32,
     pub accent: Color32,
+    /// Links in conversation text: a deep blue, darker than the accent.
+    pub link: Color32,
     pub code: Color32,
     pub ok: Color32,
     pub bad: Color32,
@@ -36,6 +38,7 @@ pub fn palette(dark: bool) -> Palette {
             text: rgb(226, 231, 240),
             weak: rgb(138, 148, 166),
             accent: rgb(78, 106, 226),
+            link: rgb(120, 156, 240),
             code: rgb(14, 17, 24),
             ok: rgb(86, 196, 150),
             bad: rgb(240, 112, 120),
@@ -43,18 +46,20 @@ pub fn palette(dark: bool) -> Palette {
             warn_line: rgb(120, 100, 56),
         }
     } else {
-        // Claude's light look: a white conversation next to a warm light-grey sidebar
+        // Claude's light look: a white conversation next to a light-grey sidebar. Text is
+        // near-black neutral grey, secondary text mid grey, chips and bubbles a flat #f3f3f3.
         Palette {
             bg: rgb(255, 255, 255),
-            side: rgb(247, 247, 245),
-            bubble: rgb(241, 241, 239),
+            side: rgb(247, 247, 247),
+            bubble: rgb(243, 243, 243),
             card: rgb(255, 255, 255),
-            line: rgb(230, 230, 227),
-            text: rgb(28, 28, 27),
-            weak: rgb(112, 112, 108),
+            line: rgb(229, 229, 229),
+            text: rgb(17, 17, 17),
+            weak: rgb(95, 95, 95),
             accent: rgb(47, 91, 230),
-            code: rgb(243, 243, 241),
-            ok: rgb(30, 138, 98),
+            link: rgb(32, 76, 140),
+            code: rgb(243, 243, 243),
+            ok: rgb(5, 95, 17),
             bad: rgb(200, 58, 68),
             warn_fill: rgb(253, 244, 222),
             warn_line: rgb(232, 208, 150),
@@ -107,11 +112,11 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_visuals_of(Theme::Light, visuals(false));
     ctx.set_visuals_of(Theme::Dark, visuals(true));
     ctx.all_styles_mut(|s| {
-        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
-        s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+        s.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));
+        s.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
         s.text_styles.insert(TextStyle::Heading, FontId::proportional(18.0));
-        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
-        s.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
+        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+        s.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.5));
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
         s.spacing.scroll.bar_width = 6.0;

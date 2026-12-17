@@ -13,18 +13,47 @@ pub fn load(path: &Path) -> State {
     std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-pub fn save(path: &Path, state: &State) -> std::io::Result<()> {
+/// Writes are serialised, so a slow one never overtakes a newer one.
+static WRITING: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `ticket` orders the saves: one that arrives after a newer save was already written is dropped.
+fn write(path: &Path, bytes: &[u8], ticket: u64) -> std::io::Result<()> {
+    let mut last = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if ticket < *last {
+        return Ok(());
+    }
+    *last = ticket;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?)?;
+    std::fs::write(&tmp, bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::rename(tmp, path)
+}
+
+pub fn save(path: &Path, state: &State) -> std::io::Result<()> {
+    let ticket = TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    write(path, &serde_json::to_vec(state).map_err(std::io::Error::other)?, ticket)
+}
+
+/// Serialises here (cheap next to the disk) and leaves the writing to a thread, so a save never
+/// stalls a frame.
+pub fn save_async(path: &Path, state: &State) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    let path = path.to_path_buf();
+    let ticket = TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || {
+        if let Err(e) = write(&path, &bytes, ticket) {
+            eprintln!("cannot save {}: {e}", path.display());
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]

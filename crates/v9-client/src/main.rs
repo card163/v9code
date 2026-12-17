@@ -11,6 +11,12 @@ fn main() -> eframe::Result<()> {
     {
         viewport = viewport.with_fullsize_content_view(true).with_title_shown(false).with_titlebar_shown(false);
     }
+    // Windows: no system title bar either; the top strip carries the tabs and the app draws the
+    // minimise / maximise / close buttons (ui::window_caption)
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_decorations(false);
+    }
     // the app icon, for the window and the task switcher
     if let Ok(img) = image::load_from_memory(include_bytes!("../../../assets/icon-256.png")) {
         let img = img.to_rgba8();

@@ -186,7 +186,60 @@ pub fn blocks(text: &str) -> Vec<Block> {
         out.push(Block::Code(buf.join("\n")));
     }
     flush(&mut para, &mut out);
+    for b in out.iter_mut() {
+        if let Block::Para(t) | Block::Bullet(_, t) | Block::Numbered(_, _, t) = b {
+            if let Some(s) = bold_label(t) {
+                *t = s;
+            }
+        }
+    }
+    bold_pseudo_headings(&mut out);
     out
+}
+
+/// A lead-in such as `原因：…`, `Fix: …` or `位置:…` at the start of a paragraph or list item:
+/// the short label and its colon are drawn bold, as if written `**原因：**…`. The label must be
+/// short, free of markup and punctuation, and followed by text; times (`10:30`), addresses
+/// (`http://…`) and sentences with a colon in the middle are left alone.
+fn bold_label(text: &str) -> Option<String> {
+    let t = text.trim_start();
+    if t.starts_with(['*', '`', '[', '>', '|']) {
+        return None;
+    }
+    let (at, colon) = t.char_indices().take(26).find(|(_, c)| matches!(c, ':' | '：'))?;
+    let (label, rest) = (&t[..at], &t[at + colon.len_utf8()..]);
+    if rest.trim().is_empty() {
+        return None;
+    }
+    let ascii = label.is_ascii();
+    // ASCII colon: only before a space or CJK text, never inside `a:b`, `10:30` or `http://`
+    if colon == ':' && rest.chars().next().is_some_and(|c| c.is_ascii() && !c.is_whitespace()) {
+        return None;
+    }
+    let short = if ascii { label.chars().count() <= 24 && label.split_whitespace().count() <= 3 } else { label.chars().count() <= 12 };
+    let clean = !label.trim().is_empty() && !label.chars().any(|c| matches!(c, '*' | '`' | '[' | ']' | '(' | ')' | '（' | '）' | ',' | '，' | '.' | '。' | ';' | '；' | '、' | '"' | '“' | '/' | '\\' | '=' | '<' | '>'));
+    let numeric = label.chars().all(|c| c.is_ascii_digit() || c == ' ');
+    (short && clean && !numeric).then(|| format!("**{label}{colon}**{rest}"))
+}
+
+/// Some agents write a section title as a plain short line above a list. Such a line (one line,
+/// short, no closing punctuation, no markup of its own) followed by a list
+/// is drawn bold, as if it had been written `**like this**`. Only lists count: a short line before
+/// a table or code block is usually a lead-in sentence.
+fn bold_pseudo_headings(out: &mut [Block]) {
+    for i in 0..out.len().saturating_sub(1) {
+        let next_is_body = matches!(out[i + 1], Block::Bullet(..) | Block::Numbered(..));
+        if !next_is_body {
+            continue;
+        }
+        if let Block::Para(t) = &mut out[i] {
+            let s = t.trim();
+            let ends_like_sentence = s.ends_with(['。', '.', '!', '！', '?', '？', ',', '，', ';', '；', '、', ')', '）', '"', '”']);
+            if !s.is_empty() && !s.contains('\n') && s.chars().count() <= 30 && !ends_like_sentence && !s.contains(['*', '`', '[']) {
+                *t = format!("**{}**", s.trim_end_matches([':', '：']));
+            }
+        }
+    }
 }
 
 /// `---`, `***` or `___` on a line of its own.
@@ -277,8 +330,14 @@ fn inline_ex(text: &str) -> Vec<(Style, String, String)> {
 }
 
 fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
+    inline_label_ex(ui, text, p, false)
+}
+
+/// `inline_label`; with `all_bold` the plain runs are bold too (a heading).
+fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette, all_bold: bool) {
     use egui::text::{LayoutJob, TextFormat};
     let body = egui::TextStyle::Body.resolve(ui.style());
+    // conversation text: 15px on a 21px line, as in Claude
     let mut job = LayoutJob::default();
     let strong = if ui.visuals().dark_mode { Color32::WHITE } else { Color32::BLACK };
     // code runs get a background painted below, so keep their neighbours that far away
@@ -287,6 +346,7 @@ fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
     let mut chars_so_far = 0usize;
     let mut after_code = false;
     for (i, (style, run, url)) in inline_ex(text).into_iter().enumerate() {
+        let style = if all_bold && style == Style::Plain { Style::Bold } else { style };
         let gap = match (style == Style::Code, after_code) {
             (true, _) if i > 0 => 5.0,
             (false, true) => 5.0,
@@ -295,12 +355,12 @@ fn inline_label(ui: &mut egui::Ui, text: &str, p: &theme::Palette) {
         after_code = style == Style::Code;
         let fmt = match style {
             Style::Plain => TextFormat::simple(body.clone(), p.text),
-            Style::Bold => TextFormat::simple(body.clone(), strong),
+            Style::Bold => TextFormat::simple(bold_font(body.size), strong),
             Style::Italic => TextFormat { italics: true, ..TextFormat::simple(body.clone(), p.text) },
-            Style::Code => TextFormat::simple(egui::FontId::monospace(13.0), p.text),
-            Style::Link => TextFormat { underline: egui::Stroke::new(1.0, p.accent), ..TextFormat::simple(body.clone(), p.accent) },
+            Style::Code => TextFormat::simple(egui::FontId::monospace(12.5), p.text),
+            Style::Link => TextFormat { underline: egui::Stroke::new(1.0, p.link), ..TextFormat::simple(body.clone(), p.link) },
         };
-        let fmt = TextFormat { line_height: Some(body.size * 1.5), valign: egui::Align::Center, ..fmt };
+        let fmt = TextFormat { line_height: Some(21.0), valign: egui::Align::Center, ..fmt };
         let n = run.chars().count();
         if style == Style::Code {
             code_spans.push((chars_so_far, chars_so_far + n));
@@ -371,29 +431,49 @@ fn heading(line: &str) -> Option<Block> {
 
 /// Agent text as laid out blocks: 8px between blocks, 3px between list items, lists with a
 /// hanging indent so wrapped lines stay under their text.
+fn cached_blocks(text: &str) -> std::rc::Rc<Vec<Block>> {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<u64, std::rc::Rc<Vec<Block>>>> = Default::default();
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let key = h.finish();
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(b) = c.get(&key) {
+            return b.clone();
+        }
+        if c.len() > 512 {
+            c.clear();
+        }
+        let b = std::rc::Rc::new(blocks(text));
+        c.insert(key, b.clone());
+        b
+    })
+}
+
 fn markdown(ui: &mut egui::Ui, text: &str) {
     let p = theme::pal(ui);
     let mut prev: Option<bool> = None; // whether the block before was a list item
-    for block in blocks(text) {
+    let parsed = cached_blocks(text);
+    // the gaps below are the whole spacing: none is added on top of them
+    let saved_gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+    for block in parsed.iter() {
         let item = matches!(block, Block::Bullet(..) | Block::Numbered(..));
         if let Some(was_item) = prev {
-            ui.add_space(if was_item && item { 0.0 } else if matches!(block, Block::Heading(..)) { 12.0 } else { 8.0 });
+            // a list item next to its neighbour 4, a list under its lead-in line 8, other blocks 12
+            ui.add_space(if was_item && item { 4.0 } else if item { 8.0 } else if matches!(block, Block::Heading(..)) { 16.0 } else { 12.0 });
         }
         prev = Some(item);
         match block {
-            Block::Heading(level, t) => {
-                let size = match level {
-                    1 => 22.0,
-                    2 => 19.0,
-                    3 => 17.0,
-                    _ => 15.5,
-                };
-                ui.label(RichText::new(t).strong().size(size));
-                ui.add_space(2.0);
+            Block::Heading(_, t) => {
+                // body size, bold: the level only decides how much room it gets above
+                inline_label_ex(ui, t, &p, true);
             }
             Block::Code(c) => code_block(ui, &c, &p),
-            Block::Bullet(level, t) => list_item(ui, level, if level == 0 { "•" } else { "–" }, &t, &p),
-            Block::Numbered(level, n, t) => list_item(ui, level, &format!("{n}."), &t, &p),
+            Block::Bullet(level, t) => list_item(ui, *level, if *level == 0 { "•" } else { "–" }, &t, &p),
+            Block::Numbered(level, n, t) => list_item(ui, *level, &format!("{n}."), &t, &p),
             Block::Quote(t) => {
                 let top = ui.cursor().top();
                 let r = ui.horizontal_top(|ui| {
@@ -409,10 +489,11 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
                 ui.painter().rect_filled(rect, 0.0, p.line);
                 ui.add_space(2.0);
             }
-            Block::Table(rows, header) => table(ui, &rows, header, &p),
+            Block::Table(rows, header) => table(ui, rows, *header, &p),
             Block::Para(t) => inline_label(ui, &t, &p),
         }
     }
+    ui.spacing_mut().item_spacing.y = saved_gap;
 }
 
 /// A pipe table, as Claude Code draws it: no frame, columns spread over the width in proportion
@@ -966,7 +1047,7 @@ impl App {
 
     fn save_soon(&mut self, force: bool) {
         if self.dirty && (force || self.last_save.elapsed() > Duration::from_secs(1)) {
-            if let Err(e) = store::save(&self.path, &self.state) {
+            if let Err(e) = if force { store::save(&self.path, &self.state) } else { store::save_async(&self.path, &self.state) } {
                 eprintln!("cannot save {}: {e}", self.path.display());
             }
             self.dirty = false;
@@ -1507,6 +1588,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
         crate::mac::place_window_buttons(frame, 44.0);
+        #[cfg(target_os = "macos")]
+        if crate::mac::ZOOM_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            crate::mac::toggle_zoom(frame);
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = frame;
         self.chat_rect = None;
@@ -1541,6 +1626,8 @@ impl eframe::App for App {
         }
         self.sidebar(ui, &mut actions);
         self.topbar(ui, &mut actions);
+        #[cfg(windows)]
+        window_caption(ui, &theme::pal(ui));
         if self.state.scm_mode {
             self.scm_panel(ui);
         } else if self.state.code_mode {
@@ -1622,7 +1709,32 @@ impl App {
         ui.spacing_mut().item_spacing.x = 4.0;
         // room for the window buttons that sit on the strip on macOS
         if cfg!(target_os = "macos") {
-            ui.add_space(72.0 - margin);
+            // macOS hides the real buttons in full screen until the pointer hits the top edge:
+            // draw our own, so they stay in reach
+            if ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                ui.add_space(12.0 - margin);
+                let ctx = ui.ctx().clone();
+                for (color, tip, cmd) in [
+                    (egui::Color32::from_rgb(0xFF, 0x5F, 0x57), tr("Close"), Some(egui::ViewportCommand::Close)),
+                    (egui::Color32::from_rgb(0xFE, 0xBC, 0x2E), "", None),
+                    (egui::Color32::from_rgb(0x28, 0xC8, 0x40), tr("Exit full screen"), Some(egui::ViewportCommand::Fullscreen(false))),
+                ] {
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(12.0, 30.0), egui::Sense::click());
+                    let c = egui::pos2(rect.center().x, rect.center().y);
+                    let on = cmd.is_some();
+                    ui.painter().circle_filled(c, 6.0, if on { color } else { p.weak.gamma_multiply(0.35) });
+                    if on {
+                        let r = r.on_hover_text(tip);
+                        if r.clicked() {
+                            ctx.send_viewport_cmd(cmd.unwrap());
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.add_space(8.0);
+            } else {
+                ui.add_space(72.0 - margin);
+            }
         }
         if icons::button(ui, Icon::Sidebar, tr("Toggle sidebar (Cmd+B)"), false, p).clicked() {
             self.sidebar_open = !self.sidebar_open;
@@ -1675,6 +1787,10 @@ impl App {
                 }
                 // on the right: the side panel and export; the title takes what is left
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Windows: the caption buttons sit at the top right of the window
+                    if cfg!(windows) && !(self.pane_open && !self.state.code_mode && !self.state.scm_mode && self.state.selected.is_some()) {
+                        ui.add_space(CAPTION_W);
+                    }
                     if self.state.code_mode {
                         // code mode: the conversation and the open files are tabs in this strip
                         if let Some(t) = selected.as_ref().filter(|_| chat).and_then(|id| self.state.thread(id)) {
@@ -1752,7 +1868,7 @@ impl App {
                 ui.painter().rect(rect, 9.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
                 let color = if enabled { p.text } else { p.weak };
                 icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(16.0, 16.0)), color);
-                ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr("New thread"), egui::FontId::proportional(14.5), color);
+                ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr("New thread"), egui::FontId::proportional(15.0), color);
                 if enabled && resp.clicked() {
                     actions.push(Action::NewThread);
                 }
@@ -1837,7 +1953,7 @@ impl App {
                         let is_open = open.is_open();
                         let icon = if is_open { Icon::FolderOpen } else { Icon::Folder };
                         icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(row.left() + 18.0, row.center().y), egui::vec2(18.0, 18.0)), p.weak);
-                        ui.painter().text(egui::pos2(row.left() + 40.0, row.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(14.5), p.text);
+                        ui.painter().text(egui::pos2(row.left() + 40.0, row.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(15.0), p.text);
                         // hovering the row reveals a + that starts a thread in this project
                         if conn.is_some() && ui.rect_contains_pointer(row) {
                             let b = egui::Rect::from_center_size(egui::pos2(row.right() - 14.0, row.center().y), egui::vec2(22.0, 22.0));
@@ -1915,7 +2031,7 @@ impl App {
         let project = self.code_project();
         let scm = self.state.scm_mode;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(if scm { tr("Source control") } else { tr("Explorer") }).small().strong().color(p.weak));
+            ui.label(RichText::new(if scm { tr("Source control") } else { tr("Explorer") }).small().bold().color(p.weak));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::button(ui, Icon::Refresh, tr("Refresh"), false, p).clicked() {
                     self.code.refresh();
@@ -2004,7 +2120,7 @@ impl App {
                 let ctx = ui.ctx().clone();
                 self.scm.poll(&ctx);
                 let scm = &self.scm;
-                ui.allocate_ui(egui::vec2(ui.available_width(), (ui.available_height() - 44.0).max(60.0)), |ui| self.code.explorer(ui, &roots, scm, p));
+                ui.allocate_ui(egui::vec2(ui.available_width(), ui.available_height().max(60.0)), |ui| self.code.explorer(ui, &roots, scm, p));
             }
             None => {
                 ui.label(RichText::new(tr("Add a project to browse its files.")).color(p.weak));
@@ -2075,6 +2191,9 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // window controls keep the right edge; the tabs take what is left
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if cfg!(windows) {
+                        ui.add_space(CAPTION_W - 12.0);
+                    }
                     if icons::button(ui, Icon::PaneRight, tr("Hide the side panel"), false, &p).clicked() {
                         actions.push(Action::TogglePane);
                     }
@@ -2325,8 +2444,8 @@ impl App {
                     let (a, r) = d.files.iter().fold((0, 0), |(a, r), f| (a + f.additions, r + f.deletions));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(trf(if d.files.len() == 1 { "{} file changed" } else { "{} files changed" }, &[&d.files.len().to_string()])).color(p.weak));
-                        ui.label(RichText::new(format!("+{a}")).color(p.ok).strong());
-                        ui.label(RichText::new(format!("-{r}")).color(p.bad).strong());
+                        ui.label(RichText::new(format!("+{a}")).color(p.ok).bold());
+                        ui.label(RichText::new(format!("-{r}")).color(p.bad).bold());
                     });
                     ui.add_space(4.0);
                     if let Some(path) = &focus {
@@ -2361,7 +2480,7 @@ impl App {
                                             _ => ("M", p.accent),
                                         };
                                         egui::Frame::new().fill(color.gamma_multiply(0.2)).corner_radius(4).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| {
-                                            ui.label(RichText::new(badge).small().strong().color(color));
+                                            ui.label(RichText::new(badge).small().bold().color(color));
                                         });
                                         let (dir, name) = f.path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), f.path.clone()));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2541,7 +2660,7 @@ impl App {
         egui::Window::new(heading).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(20).inner_margin(Margin::same(24))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([520.0, 0.0]).show(ctx, |ui| {
             // title and close
             ui.horizontal(|ui| {
-                ui.label(RichText::new(heading).size(22.0).strong());
+                ui.label(RichText::new(heading).size(22.0).bold());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
                     icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(r.center(), egui::vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.weak });
@@ -2564,9 +2683,9 @@ impl App {
             ui.add_space(16.0);
             // "Source folders" on the left, where they live on the right
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("Source folders")).strong());
+                ui.label(RichText::new(tr("Source folders")).bold());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(tr("This computer")).color(p.weak).strong());
+                    ui.label(RichText::new(tr("This computer")).color(p.weak).bold());
                     let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 16.0), egui::Sense::hover());
                     let st = egui::Stroke::new(1.4, p.weak);
                     let screen = egui::Rect::from_min_max(egui::pos2(r.left() + 3.0, r.top() + 1.5), egui::pos2(r.right() - 3.0, r.bottom() - 4.5));
@@ -2646,7 +2765,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ok = !self.add_paths.is_empty();
                 let (fill, color) = if ok { (p.text, p.card) } else { (p.bubble, p.weak) };
-                let btn = ui.add(egui::Button::new(RichText::new(if editing.is_some() { tr("Save") } else { heading }).color(color).strong()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(14).min_size(egui::vec2(0.0, 42.0)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
+                let btn = ui.add(egui::Button::new(RichText::new(if editing.is_some() { tr("Save") } else { heading }).color(color).bold()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(14).min_size(egui::vec2(0.0, 42.0)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
                 if ok && btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     // one project, however many folders it has
                     let mut paths = std::mem::take(&mut self.add_paths).into_iter().map(|d| d.trim().trim_end_matches('/').to_string());
@@ -2667,7 +2786,7 @@ impl App {
                     self.dirty = true;
                     close = true;
                 }
-                if ui.add(egui::Button::new(RichText::new(tr("Cancel")).color(p.weak).strong()).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 42.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if ui.add(egui::Button::new(RichText::new(tr("Cancel")).color(p.weak).bold()).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 42.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     close = true;
                 }
             });
@@ -2884,11 +3003,13 @@ impl App {
                                 }
                                 let shown = if let (true, Some((_, _, buf, pics))) = (is_editing, editing.as_mut()) {
                                     let mut finish: Option<bool> = None; // Some(true): send, Some(false): cancel
+                                    let original = if let Item::User(s) = &t.items[n] { s.trim().to_string() } else { String::new() };
                                     let r = ui.push_id(("edit", n), |ui| {
                                         ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                                             ui.scope(|ui| {
                                                 ui.set_width((col * 0.82).max(200.0));
-                                                egui::Frame::new().fill(p.bubble).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                                                // the box: white, rounded, a blue outline while it is being edited
+                                                egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.5, p.accent)).corner_radius(20).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
                                                     if !pics.is_empty() {
                                                         let mut drop = None;
@@ -2913,18 +3034,57 @@ impl App {
                                                         }
                                                         ui.add_space(6.0);
                                                     }
-                                                    let edit = ui.add(egui::TextEdit::multiline(buf).desired_width(f32::INFINITY).desired_rows(1).frame(egui::Frame::NONE));
-                                                    edit.request_focus();
-                                                    ui.add_space(6.0);
-                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                        let empty = buf.trim().is_empty();
-                                                        if ui.add_enabled(!empty, egui::Button::new(RichText::new(tr("Send")).color(Color32::WHITE)).fill(p.accent)).clicked() {
-                                                            finish = Some(true);
-                                                        }
-                                                        if ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                                                            finish = Some(false);
-                                                        }
-                                                    });
+                                                    // a fixed id: the box keeps its focus and cursor as it grows a line
+                                                    let edit_id = egui::Id::NULL.with(("edit-message", &id, n));
+                                                    // Enter saves, Shift+Enter starts a new line
+                                                    let enter = ui.memory(|m| m.has_focus(edit_id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
+                                                    let edit = ui.add(egui::TextEdit::multiline(buf).id(edit_id).desired_width(f32::INFINITY).desired_rows(1).frame(egui::Frame::NONE));
+                                                    // focus it once, when editing starts; asking again every frame fights the text input
+                                                    let started = edit_id.with("focused");
+                                                    let pics_key = edit_id.with("pics");
+                                                    if !ui.data(|d| d.get_temp::<bool>(started).unwrap_or(false)) {
+                                                        edit.request_focus();
+                                                        ui.data_mut(|d| {
+                                                            d.insert_temp(started, true);
+                                                            d.insert_temp(pics_key, pics.len());
+                                                        });
+                                                    }
+                                                    let first_pics = ui.data(|d| d.get_temp::<usize>(pics_key)).unwrap_or(pics.len());
+                                                    let changed = buf.trim() != original || pics.len() != first_pics;
+                                                    let can_save = changed && !(buf.trim().is_empty() && pics.is_empty());
+                                                    // below the box, to the right: an info mark, Cancel and Save
+                                                    ui.data_mut(|d| d.insert_temp(edit_id.with("can"), can_save));
+                                                    if enter && can_save {
+                                                        finish = Some(true);
+                                                    }
+                                                });
+                                                let can_save = ui.data(|d| d.get_temp::<bool>(egui::Id::NULL.with(("edit-message", &id, n)).with("can"))).unwrap_or(false);
+                                                ui.add_space(8.0);
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let (save_fill, save_ink) = if can_save { (p.text, p.card) } else { (p.bubble, p.weak) };
+                                                    let save = ui.add(egui::Button::new(RichText::new(tr("Save")).size(15.0).color(save_ink)).fill(save_fill).stroke(egui::Stroke::NONE).corner_radius(10).min_size(egui::vec2(0.0, 32.0)).sense(if can_save { egui::Sense::click() } else { egui::Sense::hover() }));
+                                                    if can_save && save.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                                        finish = Some(true);
+                                                    }
+                                                    let cancel = ui.add(egui::Button::new(RichText::new(tr("Cancel")).size(15.0)).frame(false).min_size(egui::vec2(0.0, 32.0)));
+                                                    if cancel.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                                                        finish = Some(false);
+                                                    }
+                                                    // the info mark: what saving does, in a dark tooltip
+                                                    let (rect, info) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                                                    let c = rect.center();
+                                                    let ink = if info.hovered() { p.text } else { p.weak };
+                                                    ui.painter().circle_stroke(c, 8.5, egui::Stroke::new(1.5, ink));
+                                                    ui.painter().circle_filled(c - egui::vec2(0.0, 3.6), 1.1, ink);
+                                                    ui.painter().line_segment([c - egui::vec2(0.0, 1.0), c + egui::vec2(0.0, 4.2)], egui::Stroke::new(1.6, ink));
+                                                    if info.hovered() {
+                                                        egui::Area::new(egui::Id::NULL.with("edit-info-tip")).order(egui::Order::Tooltip).fixed_pos(egui::pos2(rect.right() - 300.0, rect.bottom() + 8.0)).interactable(false).show(ui.ctx(), |ui| {
+                                                            egui::Frame::new().fill(Color32::from_rgb(17, 17, 17)).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                                                                ui.set_max_width(272.0);
+                                                                ui.add(egui::Label::new(RichText::new(tr("Saving sends this as your latest message and restarts from here.")).size(15.0).color(Color32::WHITE)));
+                                                            });
+                                                        });
+                                                    }
                                                 });
                                             });
                                         });
@@ -2942,13 +3102,13 @@ impl App {
                                     self.chat_stats.laid_out += 1;
                                     ui.push_id(n, |ui| item_ui(ui, &id, &t.items[n], actions, &p, col, &self.undone))
                                 };
-                                let text = match &t.items[n] {
-                                    Item::User(s) => Some((s.clone(), s.clone())),
-                                    Item::Agent(s) => Some((plain_text(s), s.clone())),
-                                    _ => None,
-                                };
-                                if let Some((plain, markdown)) = text {
+                                {
                                     if press.is_some_and(|at| shown.response.rect.contains(at)) {
+                                        let (plain, markdown) = match &t.items[n] {
+                                            Item::User(s) => (s.clone(), s.clone()),
+                                            Item::Agent(s) => (plain_text(s), s.clone()),
+                                            _ => (String::new(), String::new()),
+                                        };
                                         let selection = ui.ctx().plugin_opt::<egui::text_selection::LabelSelectionState>().is_some_and(|s| s.lock().has_selection());
                                         if selection {
                                             // the selection is cleared by the next press: take it now
@@ -2970,11 +3130,7 @@ impl App {
                                         let layout = if user { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
                                         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
                                         bar.spacing_mut().item_spacing.x = 2.0;
-                                        let (copy_text, id2) = match &t.items[n] {
-                                            Item::User(s) => (s.clone(), id.clone()),
-                                            Item::Agent(s) => (plain_text(s), id.clone()),
-                                            _ => (String::new(), id.clone()),
-                                        };
+                                        let id2 = id.clone();
                                         // the user's row is laid out from the right: copy first, then edit, rewind, fork
                                         let mut buttons: Vec<(Icon, &str)> = vec![(Icon::Copy, tr("Copy message"))];
                                         if user {
@@ -2991,8 +3147,13 @@ impl App {
                                                 continue;
                                             }
                                             if icons::button(&mut bar, icon, tip, false, &p).clicked() {
+                                                let copy_text = match &t.items[n] {
+                                                    Item::User(s) => s.clone(),
+                                                    Item::Agent(s) => plain_text(s),
+                                                    _ => String::new(),
+                                                };
                                                 match icon {
-                                                    Icon::Copy => bar.ctx().copy_text(copy_text.clone()),
+                                                    Icon::Copy => bar.ctx().copy_text(copy_text),
                                                     Icon::Branch => actions.push(Action::Fork { thread: id2.clone(), index: n }),
                                                     Icon::Edit => {
                                                         let text = copy_text.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
@@ -3001,6 +3162,9 @@ impl App {
                                                             _ => Vec::new(),
                                                         };
                                                         editing = Some((id2.clone(), n, text.trim().to_string(), pics));
+                                                        // the box takes the focus once, when it opens
+                                                        let key = egui::Id::NULL.with(("edit-message", &id2, n)).with("focused");
+                                                        ui.data_mut(|d| d.remove::<bool>(key));
                                                     }
                                                     _ => actions.push(Action::Rewind { thread: id2.clone(), index: n }),
                                                 }
@@ -3448,7 +3612,7 @@ impl App {
                     ui.set_width(320.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for (name, desc) in &commands {
-                            let row = ui.add(egui::Button::new(RichText::new(format!("/{name}")).strong()).frame(false)).on_hover_text(desc);
+                            let row = ui.add(egui::Button::new(RichText::new(format!("/{name}")).bold()).frame(false)).on_hover_text(desc);
                             if !desc.is_empty() {
                                 ui.label(RichText::new(desc).small().color(p.weak));
                             }
@@ -3471,7 +3635,7 @@ impl App {
                             "v9-collab" => tr("Other agents").to_string(),
                             other => other.to_string(),
                         };
-                        ui.label(RichText::new(title).strong());
+                        ui.label(RichText::new(title).bold());
                         if !desc.is_empty() {
                             ui.label(RichText::new(tr(desc)).small().color(p.weak));
                         }
@@ -3662,7 +3826,7 @@ impl App {
                         Some(t) if t.session.is_some() => (p.weak, tr("not connected. Resumes on your next message")),
                         _ => (p.weak, tr("not connected")),
                     };
-                    let galley = ui.painter().layout_no_wrap(format!("{label}  \u{2304}"), egui::FontId::proportional(14.0), p.weak);
+                    let galley = ui.painter().layout_no_wrap(format!("{label}  \u{2304}"), egui::FontId::proportional(15.0), p.weak);
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 30.0, 24.0), egui::Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy_now { tr("Not available while the agent is working.").to_string() } else { format!("{}: {}", tr("Agent for this thread"), status) });
                     if resp.hovered() {
@@ -3705,7 +3869,7 @@ impl App {
                 // folder and branch: plain labels on the same centre line as the agent button
                 for (icon, label) in [(Icon::Folder, project), (Icon::Branch, branch)] {
                     if let Some(label) = label {
-                        let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(14.0), p.weak);
+                        let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(15.0), p.weak);
                         let (r, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + 24.0, 24.0), egui::Sense::hover());
                         icons::paint(ui.painter(), icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(8.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
                         ui.painter().galley(r.left_center() + egui::vec2(24.0, -galley.size().y / 2.0), galley, p.weak);
@@ -3840,7 +4004,7 @@ impl App {
             // header
             ui.allocate_ui_with_layout(egui::vec2(size.x, 54.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add_space(24.0);
-                ui.label(RichText::new(tr("Settings")).size(18.0).strong());
+                ui.label(RichText::new(tr("Settings")).size(18.0).bold());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(14.0);
                     if icons::button(ui, Icon::Close, tr("Done"), false, &p).clicked() {
@@ -3891,7 +4055,7 @@ impl App {
                             }
                             let ink = if selected { p.text } else { p.weak };
                             icons::paint(ui.painter(), page.icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(20.0, 0.0), egui::vec2(18.0, 18.0)), ink);
-                            ui.painter().text(r.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.5), ink);
+                            ui.painter().text(r.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(15.0), ink);
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.settings_page = i;
                             }
@@ -3909,7 +4073,7 @@ impl App {
                             ui.set_width(page_w - 60.0 - 8.0);
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let page = &SETTINGS_PAGES[self.settings_page.min(SETTINGS_PAGES.len() - 1)];
-                            ui.label(RichText::new(tr(page.title)).size(20.0).strong());
+                            ui.label(RichText::new(tr(page.title)).size(20.0).bold());
                             if !page.hint.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(tr(page.hint)).color(p.weak));
@@ -4030,7 +4194,7 @@ impl App {
         }
         ui.add_space(18.0);
         let editing = self.editing_connection.clone();
-        ui.label(RichText::new(tr(if editing.is_some() { "Edit connection" } else { "Add a connection" })).size(15.0).strong());
+        ui.label(RichText::new(tr(if editing.is_some() { "Edit connection" } else { "Add a connection" })).size(15.0).bold());
         ui.add_space(3.0);
         ui.label(RichText::new(tr("Each connection is a V9 proxy address plus its access token.")).small().color(p.weak));
         ui.add_space(12.0);
@@ -4224,7 +4388,7 @@ fn segmented(ui: &mut egui::Ui, p: &theme::Palette, current: &mut String, option
         // right_to_left lays out backwards: add the last option first so the order reads left to right
         for (value, label) in options.iter().rev() {
             let selected = current.as_str() == *value;
-            let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), if selected { p.text } else { p.weak });
+            let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(15.0), if selected { p.text } else { p.weak });
             let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 28.0, 28.0), egui::Sense::click());
             if selected {
                 ui.painter().rect(r, 8, p.bg, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
@@ -4313,7 +4477,7 @@ fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
             ui.painter().rect_filled(rect, 8.0, p.bubble.gamma_multiply(0.7));
         }
         icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(16.0, 16.0)), p.text);
-        ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr(label), egui::FontId::proportional(14.0), p.text);
+        ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr(label), egui::FontId::proportional(15.0), p.text);
         ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(12.0), p.weak);
         if resp.clicked() {
             actions.push(Action::OpenTab(pane));
@@ -4326,7 +4490,7 @@ fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
 /// text stays readable: muted fill, muted but clear text, no click.
 pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, p: &theme::Palette) -> bool {
     let (fill, color) = if enabled { (p.accent, Color32::WHITE) } else { (p.bubble, p.weak) };
-    let r = ui.add(egui::Button::new(RichText::new(text).color(color).strong()).fill(fill).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 32.0)).sense(if enabled { egui::Sense::click() } else { egui::Sense::hover() }));
+    let r = ui.add(egui::Button::new(RichText::new(text).color(color).bold()).fill(fill).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 32.0)).sense(if enabled { egui::Sense::click() } else { egui::Sense::hover() }));
     if enabled {
         r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     } else {
@@ -4446,12 +4610,67 @@ fn effort_menu(ui: &mut egui::Ui, thread: &str, e: &v9_core::acp::Choice, state:
 /// The chat / code switch: two icon buttons in a pill. Returns the new mode when one is clicked.
 /// Makes the empty parts of the top strip move the window (the macOS title bar is hidden); a
 /// double click zooms it. Call before the widgets, so they sit on top.
+/// Width the Windows caption buttons take at the top right.
+const CAPTION_W: f32 = 138.0;
+
+/// Windows: minimise, maximise / restore and close, painted over the top right corner of the
+/// window (there is no system title bar; the tabs run along the top instead).
+#[cfg(windows)]
+fn window_caption(ui: &mut egui::Ui, p: &theme::Palette) {
+    let ctx = ui.ctx().clone();
+    let screen = ctx.content_rect();
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    egui::Area::new(egui::Id::new("window-caption")).order(egui::Order::Foreground).fixed_pos(screen.right_top() - egui::vec2(CAPTION_W, 0.0)).show(&ctx, |ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        ui.horizontal(|ui| {
+            for n in 0..3 {
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(CAPTION_W / 3.0, 36.0), egui::Sense::click());
+                let close = n == 2;
+                if r.hovered() {
+                    let fill = if close { egui::Color32::from_rgb(0xE8, 0x11, 0x23) } else { p.bubble };
+                    ui.painter().rect_filled(rect, 0.0, fill);
+                }
+                let color = if close && r.hovered() { egui::Color32::WHITE } else { p.text };
+                let s = egui::Stroke::new(1.0, color);
+                let c = rect.center();
+                let pt = ui.painter();
+                match n {
+                    0 => pt.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)], s),
+                    1 if maximized => {
+                        pt.rect_stroke(egui::Rect::from_min_size(c + egui::vec2(-5.0, -2.0), egui::vec2(7.0, 7.0)), 0.0, s, egui::StrokeKind::Inside);
+                        pt.line_segment([c + egui::vec2(-2.0, -5.0), c + egui::vec2(5.0, -5.0)], s);
+                        pt.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(5.0, 2.0)], s);
+                    }
+                    1 => pt.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)), 0.0, s, egui::StrokeKind::Inside),
+                    _ => {
+                        pt.line_segment([c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)], s);
+                        pt.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(-5.0, 5.0)], s);
+                    }
+                }
+                if r.clicked() {
+                    ctx.send_viewport_cmd(match n {
+                        0 => egui::ViewportCommand::Minimized(true),
+                        1 => egui::ViewportCommand::Maximized(!maximized),
+                        _ => egui::ViewportCommand::Close,
+                    });
+                }
+            }
+        });
+    });
+}
+
 fn window_grab(ui: &mut egui::Ui) {
     let grab = ui.interact(ui.max_rect(), ui.make_persistent_id("window-grab"), egui::Sense::click_and_drag());
     if grab.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
     if grab.double_clicked() {
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac::ZOOM_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        #[allow(unreachable_code)]
         let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
@@ -4789,7 +5008,7 @@ fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, busy: bool, deletable
     let show_trash = deletable && resp.hovered();
     let over_trash = show_trash && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| trash.contains(pos));
     let reserve = if show_trash || busy { 36.0 } else { 20.0 };
-    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(egui::FontId::proportional(14.0), p.text));
+    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(egui::FontId::proportional(15.0), p.text));
     job.wrap = egui::text::TextWrapping { max_width: rect.width() - reserve, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
@@ -4882,11 +5101,11 @@ fn voice_controls(ui: &mut egui::Ui, v: &VoiceUi, p: &theme::Palette) -> Option<
     }
     let (r, more) = ui.allocate_exact_size(egui::vec2(18.0, 30.0), egui::Sense::click());
     let more = more.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Dictation settings"));
-    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "\u{2304}", egui::FontId::proportional(14.0), if more.hovered() { p.text } else { p.weak });
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "\u{2304}", egui::FontId::proportional(15.0), if more.hovered() { p.text } else { p.weak });
     if more.clicked() {
         act = Some(VoiceAct::Refresh);
     }
-    egui::Popup::menu(&more).align(egui::RectAlign::TOP_END).gap(8.0).frame(egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8))).show(|ui| {
+    egui::Popup::menu(&more).align(egui::RectAlign::TOP_END).gap(8.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8))).show(|ui| {
         ui.set_width(280.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(tr("Microphone")).small().color(p.weak));
@@ -4909,17 +5128,22 @@ fn voice_controls(ui: &mut egui::Ui, v: &VoiceUi, p: &theme::Palette) -> Option<
             "ja" => "日本語",
             _ => tr("Auto"),
         };
+        // the languages unfold right under the row: a submenu popup would close its parent when
+        // clicked, so nothing could be picked
+        let open_id = egui::Id::NULL.with("voice-lang-open");
+        let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
         let (row, _) = menu_value_row(ui, tr("Language"), current, p);
-        egui::Popup::menu(&row).align(egui::RectAlign::RIGHT_START).frame(egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8))).show(|ui| {
-            ui.set_width(200.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
+        if row.clicked() {
+            ui.data_mut(|d| d.insert_temp(open_id, !open));
+        }
+        if open {
             for (code, name) in [("", tr("Detect language")), ("zh", "中文"), ("en", "English"), ("ja", "日本語")] {
                 if menu_choice(ui, name, lang == code, p) {
+                    // the menu stays open: the check mark moves to the new choice
                     act = Some(VoiceAct::Lang(code));
-                    ui.close();
                 }
             }
-        });
+        }
         // hold to record: a switch
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4990,35 +5214,63 @@ fn plan_mark(ui: &mut egui::Ui, status: &str, p: &theme::Palette) {
     }
 }
 
-fn status_icon(ui: &mut egui::Ui, status: &str, p: &theme::Palette) {
-    if status == "in_progress" {
-        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
+    if t.text.is_empty() {
+        // nothing to unfold: the disc sits where an arrow would
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(FOLD_ICON, 18.0), egui::Sense::hover());
+            icons::status_disc(ui, rect.center(), &t.status, p, false, resp.hovered());
+            ui.add(egui::Label::new(RichText::new(&t.title).color(p.weak)).truncate());
+        });
         return;
     }
-    let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-    match status {
-        "completed" => icons::paint(ui.painter(), Icon::Check, r, p.ok),
-        "failed" => icons::paint(ui.painter(), Icon::Close, r, p.bad),
-        _ => {
-            ui.painter().circle_stroke(r.center(), 3.5, egui::Stroke::new(1.5, p.weak));
-        }
-    }
+    fold(ui, icons::status_header(RichText::new(&t.title).color(p.weak), &t.status, p).id_salt(&t.id), |ui| {
+        egui::Frame::new().fill(p.code).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(&t.text).monospace());
+        });
+    });
 }
 
-fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
-    ui.horizontal(|ui| {
-        status_icon(ui, &t.status, p);
-        let label = t.title.clone();
-        if t.text.is_empty() {
-            ui.add(egui::Label::new(RichText::new(label).color(p.weak)).truncate());
-        } else {
-            icons::header(RichText::new(label).color(p.weak)).id_salt(&t.id).show(ui, |ui| {
-                egui::Frame::new().fill(p.code).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(&t.text).monospace());
-                });
-            });
-        }
+/// An outlined pill button of a fixed size: hovering only tints it. egui's own button grows and
+/// shrinks its frame under the pointer, which made the rows around it jump.
+fn pill_button(ui: &mut egui::Ui, text: &str, p: &theme::Palette) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 32.0, 32.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if resp.is_pointer_button_down_on() { p.line } else if resp.hovered() { p.bubble } else { p.card };
+    ui.painter().rect(rect, 16.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text);
+    resp
+}
+
+/// A text-only button of a fixed size: hovering tints a soft pill behind it and changes nothing
+/// about its size, so the row it sits in never moves.
+fn quiet_button(ui: &mut egui::Ui, text: &str, ink: Color32, p: &theme::Palette) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, ink);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 20.0, 32.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 16.0, if resp.is_pointer_button_down_on() { p.line } else { p.bubble });
+    }
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+    resp
+}
+
+/// Width of the arrow / status slot of a folding row: the disc is centred in it, the text starts
+/// right after it, so there is about 7pt between the two.
+const FOLD_ICON: f32 = 30.0;
+
+/// A folding row of the conversation (tool call, group, thought), its arrow slot `FOLD_ICON` wide
+/// so the text of all of them starts at the same place.
+fn fold<R>(ui: &mut egui::Ui, header: egui::CollapsingHeader, body: impl FnOnce(&mut egui::Ui) -> R) {
+    ui.scope(|ui| {
+        // the arrow is centred at half the indent and the text starts at the indent
+        ui.spacing_mut().indent = FOLD_ICON;
+        header.show(ui, body);
     });
 }
 
@@ -5061,16 +5313,13 @@ fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], changes: Opt
         job.append(&format!("+{a}"), 10.0, egui::TextFormat::simple(font.clone(), p.ok));
         job.append(&format!("\u{2212}{d}"), 6.0, egui::TextFormat::simple(font, p.bad));
     }
-    ui.horizontal(|ui| {
-        // as in the reference: a finished group is just its grey summary; only running or failed ones get a mark
-        if running || failed > 0 {
-            status_icon(ui, if running { "in_progress" } else { "failed" }, p);
+    // as in the reference: a finished group is just its grey summary and an arrow; a running or
+    // failed one swaps the arrow for the status disc
+    let header = if running || failed > 0 { icons::status_header(job, if running { "in_progress" } else { "failed" }, p) } else { icons::header(job) };
+    fold(ui, header.id_salt(("group", &tools[0].id)).default_open(false), |ui| {
+        for t in tools {
+            tool_row(ui, t, p);
         }
-        icons::header(job).id_salt(("group", &tools[0].id)).default_open(false).show(ui, |ui| {
-            for t in tools {
-                tool_row(ui, t, p);
-            }
-        });
     });
 }
 
@@ -5173,7 +5422,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
         }
         Item::Agent(t) => markdown(ui, t),
         Item::Thought(t) => {
-            icons::header(RichText::new(tr("Thinking")).italics().color(p.weak)).show(ui, |ui| {
+            fold(ui, icons::header(RichText::new(tr("Thinking")).italics().color(p.weak)), |ui| {
                 ui.label(RichText::new(t).color(p.weak));
             });
         }
@@ -5182,7 +5431,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
             egui::Frame::new().fill(p.warn_fill).stroke(egui::Stroke::new(1.0, p.warn_line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(tr("Permission requested")).small().color(p.weak));
-                ui.label(RichText::new(title).strong());
+                ui.label(RichText::new(title).bold());
                 match answer {
                     Some(a) => {
                         ui.label(RichText::new(trf("Answered: {}", &[tr(a)])).color(p.weak));
@@ -5247,7 +5496,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if gone {
                                 ui.label(RichText::new(tr("Undone")).color(p.weak));
-                            } else if ui.add(egui::Button::new(RichText::new(tr("Undo")).color(p.weak)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            } else if quiet_button(ui, tr("Undo"), p.weak, p).clicked() {
                                 actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.clone(), label: tr("the start of this turn").into() });
                             }
                         });
@@ -5274,12 +5523,12 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                         ui.label(RichText::new(format!("+{adds}")).size(15.0).color(p.ok));
                         ui.label(RichText::new(format!("\u{2212}{dels}")).size(15.0).color(p.bad));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new(tr("View changes"))).fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            if pill_button(ui, tr("View changes"), p).clicked() {
                                 actions.push(Action::ShowChanges(checkpoint.clone()));
                             }
                             if gone {
                                 ui.label(RichText::new(tr("Undone")).color(p.weak));
-                            } else if ui.add(egui::Button::new(RichText::new(format!("{} \u{21b6}", tr("Undo")))).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            } else if quiet_button(ui, &format!("{} \u{21b6}", tr("Undo")), p.text, p).clicked() {
                                 actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.clone(), label: tr("the start of this turn").into() });
                             }
                         });
@@ -5337,6 +5586,25 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
     }
 }
 
+/// The font family of bold text.
+pub const BOLD_FONT: &str = "bold";
+
+/// `RichText::bold()`: the real bold face, at the size the text already has (egui's own
+/// `strong()` only changes the colour).
+pub trait BoldText {
+    fn bold(self) -> Self;
+}
+
+impl BoldText for RichText {
+    fn bold(self) -> Self {
+        self.family(FontFamily::Name(BOLD_FONT.into()))
+    }
+}
+
+fn bold_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name(BOLD_FONT.into()))
+}
+
 /// egui ships no CJK glyphs; borrow a system font, behind the Latin ones, when there is one.
 pub fn install_fonts(ctx: &egui::Context) {
     // (path, collection index, downward shift as a fraction of the font size): some CJK faces
@@ -5354,6 +5622,19 @@ pub fn install_fonts(ctx: &egui::Context) {
         d.tweak.y_offset_factor = *shift;
         Some(d)
     });
+    // the bold weight of the same faces, for **bold** text: egui has no synthetic bold
+    const BOLD_FACES: &[(&str, u32, f32)] = &[
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 1, 0.25),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0, 0.25),
+        ("C:\\Windows\\Fonts\\msyhbd.ttc", 0, 0.0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 2, 0.0),
+    ];
+    let cjk_bold = BOLD_FACES.iter().find_map(|(path, index, shift)| {
+        let mut d = FontData::from_owned(std::fs::read(path).ok()?);
+        d.index = *index;
+        d.tweak.y_offset_factor = *shift;
+        Some(d)
+    });
     let mut fonts = FontDefinitions::default();
     // the editor's face, as VS Code's default: Menlo on macOS, Consolas on Windows
     let mono = ["/System/Library/Fonts/Menlo.ttc", "C:\\Windows\\Fonts\\consola.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]
@@ -5363,12 +5644,36 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("editor-mono".into(), Arc::new(FontData::from_owned(data)));
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "editor-mono".into());
     }
+    // the system's own UI face for Latin text, as Claude's app uses: SF Pro on macOS, Segoe UI on Windows
+    let ui_face = ["/System/Library/Fonts/SFNS.ttf", "C:\\Windows\\Fonts\\segoeui.ttf"].iter().find_map(|p| std::fs::read(p).ok());
+    if let Some(data) = ui_face {
+        fonts.font_data.insert("ui-sans".into(), Arc::new(FontData::from_owned(data)));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui-sans".into());
+    }
+    let mut bold_family: Vec<String> = Vec::new();
+    // Latin bold: SF is a variable font (weight axis), Segoe UI has its own bold file
+    let ui_bold = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok().map(|d| {
+        let mut f = FontData::from_owned(d);
+        f.tweak.coords.push(b"wght", 700.0);
+        f
+    }).or_else(|| std::fs::read("C:\\Windows\\Fonts\\segoeuib.ttf").ok().map(FontData::from_owned));
+    if let Some(f) = ui_bold {
+        fonts.font_data.insert("ui-sans-bold".into(), Arc::new(f));
+        bold_family.push("ui-sans-bold".into());
+    }
+    if let Some(f) = cjk_bold {
+        fonts.font_data.insert("cjk-bold".into(), Arc::new(f));
+        bold_family.push("cjk-bold".into());
+    }
     if let Some(data) = cjk {
         fonts.font_data.insert("cjk".into(), Arc::new(data));
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts.families.entry(family).or_default().push("cjk".into());
         }
     }
+    let mut bold = bold_family;
+    bold.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(FontFamily::Name(BOLD_FONT.into()), bold);
     // file-type icons: VS Code's Seti icon font (MIT), addressed by private-use codepoints
     fonts.font_data.insert("seti".into(), Arc::new(FontData::from_static(include_bytes!("../assets/seti/seti.ttf"))));
     fonts.families.insert(FontFamily::Name(crate::code::SETI_FONT.into()), vec!["seti".into()]);
@@ -5647,6 +5952,26 @@ mod tests {
         assert_eq!(elapsed(47), "47s");
         assert_eq!(elapsed(167), "2m 47s");
         assert_eq!(elapsed(3700), "1h 1m");
+    }
+
+    #[test]
+    fn lead_in_labels_in_lists() {
+        let b = blocks("- 失败原因: `a.rs` 里出现\n- 时间点:上一轮全部通过\n- 范围: `parallel` 测试\n1. 工作线程数: `x` 改为");
+        assert_eq!(b[0], Block::Bullet(0, "**失败原因:** `a.rs` 里出现".into()));
+        assert_eq!(b[1], Block::Bullet(0, "**时间点:**上一轮全部通过".into()));
+        assert_eq!(b[2], Block::Bullet(0, "**范围:** `parallel` 测试".into()));
+        assert_eq!(b[3], Block::Numbered(0, "1".into(), "**工作线程数:** `x` 改为".into()));
+    }
+
+    #[test]
+    fn lead_in_labels_are_bold() {
+        assert_eq!(bold_label("原因：图标太矮"), Some("**原因：**图标太矮".into()));
+        assert_eq!(bold_label("Fix: use a margin"), Some("**Fix:**use a margin".replace("**use", "** use")));
+        assert_eq!(bold_label("改动在 ui.rs 的 `x`"), None);
+        assert_eq!(bold_label("时间 10:30 开始"), None);
+        assert_eq!(bold_label("see http://a.b"), None);
+        assert_eq!(bold_label("已经有 **粗体**：不动"), None);
+        assert_eq!(bold_label("没能做的："), None);
     }
 
     #[test]
