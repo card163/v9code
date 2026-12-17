@@ -4635,13 +4635,17 @@ fn window_caption(ui: &mut egui::Ui, p: &theme::Palette) {
                 let c = rect.center();
                 let pt = ui.painter();
                 match n {
-                    0 => pt.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)], s),
+                    0 => {
+                        pt.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)], s);
+                    }
                     1 if maximized => {
                         pt.rect_stroke(egui::Rect::from_min_size(c + egui::vec2(-5.0, -2.0), egui::vec2(7.0, 7.0)), 0.0, s, egui::StrokeKind::Inside);
                         pt.line_segment([c + egui::vec2(-2.0, -5.0), c + egui::vec2(5.0, -5.0)], s);
                         pt.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(5.0, 2.0)], s);
                     }
-                    1 => pt.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)), 0.0, s, egui::StrokeKind::Inside),
+                    1 => {
+                        pt.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)), 0.0, s, egui::StrokeKind::Inside);
+                    }
                     _ => {
                         pt.line_segment([c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)], s);
                         pt.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(-5.0, 5.0)], s);
