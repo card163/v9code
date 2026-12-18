@@ -67,7 +67,8 @@ pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
         // Alt+letter sends ESC first (readline word movement)
         k if m.alt && !m.ctrl => {
             let name = k.name();
-            if name.len() == 1 {
+            // on macOS Option+digit and Option+symbol compose characters (™ £ @ …): only letters are Meta
+            if name.len() == 1 && (!cfg!(target_os = "macos") || is_letter(k)) {
                 let l = name.as_bytes()[0];
                 let l = if m.shift { l.to_ascii_uppercase() } else { l.to_ascii_lowercase() };
                 vec![0x1b, l]
@@ -79,11 +80,22 @@ pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// A..Z.
+pub fn is_letter(key: Key) -> bool {
+    let n = key.name();
+    n.len() == 1 && n.as_bytes()[0].is_ascii_alphabetic()
+}
+
+/// The terminal's own look, the same in a light or a dark window: a slate background and soft colours.
+pub const BG: Color32 = Color32::from_rgb(45, 50, 62);
+pub const FG: Color32 = Color32::from_rgb(227, 231, 235);
+pub const SELECTION: Color32 = Color32::from_rgb(97, 175, 239);
+
 /// xterm's 256-colour palette.
 pub fn indexed(n: u8, dark: bool) -> Color32 {
     const BASE: [(u8, u8, u8); 16] = [
-        (0, 0, 0), (205, 49, 49), (13, 188, 121), (229, 229, 16), (36, 114, 200), (188, 63, 188), (17, 168, 205), (229, 229, 229),
-        (102, 102, 102), (241, 76, 76), (35, 209, 139), (245, 245, 67), (59, 142, 234), (214, 112, 214), (41, 184, 219), (255, 255, 255),
+        (66, 72, 86), (224, 108, 117), (122, 189, 128), (229, 192, 123), (97, 175, 239), (198, 120, 221), (86, 182, 194), (227, 231, 235),
+        (110, 118, 135), (240, 128, 137), (140, 205, 146), (240, 210, 140), (120, 190, 250), (215, 140, 235), (110, 200, 210), (245, 247, 250),
     ];
     // on a light background the dark palette's yellow and white vanish: use the VS Code light one
     const LIGHT: [(u8, u8, u8); 16] = [
@@ -143,10 +155,20 @@ mod tests {
 
     #[test]
     fn palette() {
-        assert_eq!(indexed(1, true), Color32::from_rgb(205, 49, 49));
+        assert_eq!(indexed(1, true), Color32::from_rgb(224, 108, 117));
+        assert_eq!(indexed(2, true), Color32::from_rgb(122, 189, 128));
         assert_eq!(indexed(16, true), Color32::from_rgb(0, 0, 0));
         assert_eq!(indexed(231, true), Color32::from_rgb(255, 255, 255));
         assert_eq!(indexed(232, true), Color32::from_rgb(8, 8, 8));
         assert_eq!(indexed(255, true), Color32::from_rgb(238, 238, 238));
+    }
+
+    #[test]
+    fn option_letters_are_meta_but_symbols_compose_on_macos() {
+        assert!(is_letter(Key::B) && !is_letter(Key::Num2) && !is_letter(Key::ArrowLeft));
+        if cfg!(target_os = "macos") {
+            assert_eq!(key_bytes(Key::B, Modifiers::ALT, false).unwrap(), b"\x1bb");
+            assert!(key_bytes(Key::Num2, Modifiers::ALT, false).is_none());
+        }
     }
 }

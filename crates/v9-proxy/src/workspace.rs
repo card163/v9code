@@ -40,6 +40,8 @@ pub struct Bridge {
     next: AtomicU64,
     /// The project folder on the client, against which relative paths are resolved.
     root: Mutex<String>,
+    /// What the client said about its computer: given to whichever agent is working here.
+    computer: Mutex<String>,
 }
 
 impl Bridge {
@@ -53,6 +55,7 @@ impl Bridge {
             pending: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             root: Mutex::new(String::new()),
+            computer: Mutex::new(String::new()),
         });
         let server = bridge.clone();
         let task = tokio::spawn(async move {
@@ -68,6 +71,10 @@ impl Bridge {
 
     pub fn set_root(&self, root: &str) {
         *self.root.lock().unwrap() = root.to_string();
+    }
+
+    pub fn set_computer(&self, computer: &str) {
+        *self.computer.lock().unwrap() = computer.to_string();
     }
 
     pub fn root(&self) -> String {
@@ -163,9 +170,11 @@ impl Bridge {
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-03-26"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
+                // an agent that never read the session's system prompt (another agent, switched to mid-thread) still learns this here
+                "instructions": instructions(&self.root(), &self.computer.lock().unwrap()),
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => Ok(json!({"tools": tools(&self.computer.lock().unwrap())})),
             "tools/call" => Ok(self.call(params["name"].as_str().unwrap_or(""), &params["arguments"]).await),
             other => Err(RpcError::method_not_found(other)),
         };
@@ -181,7 +190,7 @@ impl Bridge {
             "write_file" => self.write_file(args).await,
             "edit_file" => self.edit_file(args).await,
             "run_command" => self.run_command(args).await,
-            "browser" | "simulator" => return self.device(name, args).await,
+            "browser" | "simulator" | "terminal" | "app" | "http" => return self.device(name, args).await,
             other => Err(format!("unknown tool {other}")),
         };
         match outcome {
@@ -290,8 +299,8 @@ impl Drop for Guard {
     }
 }
 
-fn tools() -> Value {
-    json!([
+fn tools(computer: &str) -> Value {
+    let mut list = json!([
         {
             "name": "read_file",
             "description": "Read a text file from the user's project on their own computer. Relative paths are in the project folder. `line` (1-based) and `limit` select a range of lines.",
@@ -328,6 +337,30 @@ fn tools() -> Value {
                 "key": {"type": "string"}, "expression": {"type": "string"}}, "required": ["action"]},
         },
         {
+            "name": "http",
+            "description": "Makes an HTTP(S) request from the user's own computer (not from this machine), so it reaches what their network reaches: their servers, intranet pages, local dev servers, or any site; and the IP it shows is theirs. Use it to call APIs, check that a site or endpoint is up, fetch a page or JSON, or find the user's public IP. Returns the status line, headers and the body as text (cut at max_bytes; binary answers are not shown). A redirect to the same host is followed; one to another host is reported, not followed. `method` is GET (default), HEAD, POST, PUT, PATCH or DELETE; `headers` is an object; `body` is a string, or any JSON value that is sent as its JSON text (add a Content-Type header yourself). The user must have allowed network requests in Settings and is asked before the first request to a host and before any request that changes something; if they decline, do not retry the same request.",
+            "inputSchema": {"type": "object", "properties": {
+                "url": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}}, "body": {},
+                "timeout_secs": {"type": "integer"}, "max_bytes": {"type": "integer"}}, "required": ["url"]},
+        },
+        {
+            "name": "app",
+            "description": "Operate the V9 Code window on the user's own computer: see which thread, panes and files are open, switch side panes and threads, open a project file in the editor, or put text in the message box (it is never sent for you). Call it with op \"list\" first: the app tells you what it offers, and more operations may appear over time. The user must have allowed this in Settings.",
+            "inputSchema": {"type": "object", "properties": {
+                "op": {"type": "string", "description": "An operation name from op \"list\" (list, state, open_pane, close_pane, select_thread, open_file, prefill_prompt, ...)"},
+                "args": {"type": "object", "description": "The operation's arguments"}}, "required": ["op"]},
+        },
+        {
+            "name": "terminal",
+            "description": "Terminals on the user's own computer, for work that keeps running or needs back-and-forth (a dev server, a test watcher, ssh, vim, a REPL, a prompt that asks questions); use run_command for one-off commands. You work in terminals of your own, which run unseen: open as many as you have separate tasks and give each a name (`terminal`, default \"main\"; e.g. \"server\", \"tests\", \"ssh\"), up to 8, and close them when done. Do not use one terminal for two jobs. The user also has terminal tabs of their own in their panel: `list` shows them as \"panel 1\", \"panel 2\", ... and marks the one in front, which is what the user is looking at. When the user says they typed, logged in or ran something in their terminal, look at THEIR tab (read with no `terminal` reads the one in front; or name it, e.g. \"panel 1\"), not at your own. You may type into a panel tab too (the user is asked), but only the user closes it. Every action returns that terminal's screen text, and says whether it is yours or the user's. Actions: open{terminal?, cwd?}, send{terminal?, text, enter? (default true), cwd? (for a new terminal)}, key{terminal?, key: Enter, Tab, Escape, Backspace, Up, Down, Left, Right, Ctrl+C, Ctrl+D, ...}, read{terminal? (none: the one in front in the user's panel, else main)}, wait{terminal? (same default), until? (text to wait for), idle_ms?, timeout_secs?}, list, close{terminal?}, show{terminal?}. Use `show` only when the user has to take part (a password, a login, a question only they can answer): the terminal then appears in their terminal panel, where they see it and type into it; then use wait/read to continue. The user must have allowed terminals in Settings and is asked before anything is typed; if they decline, do not retry the same input.",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["open", "send", "key", "read", "wait", "list", "close", "show"]},
+                "terminal": {"type": "string", "description": "A name for this terminal (default main)"}, "cwd": {"type": "string"},
+                "text": {"type": "string"}, "enter": {"type": "boolean"}, "key": {"type": "string"},
+                "until": {"type": "string"}, "idle_ms": {"type": "integer"}, "timeout_secs": {"type": "integer"}, "wait_secs": {"type": "integer"}}, "required": ["action"]},
+        },
+        {
             "name": "simulator",
             "description": "The iOS Simulator on the user's Mac (macOS only), which the user watches in a side panel. Every action except `list` returns a screenshot. Actions: list, boot{device? (name or udid; default: the newest iPhone)}, shutdown, install{app_path}, launch{bundle_id}, terminate{bundle_id}, open_url{url}, appearance{mode: light|dark}, screenshot, tap{x,y}, swipe{x,y,x2,y2}, type{text}, button{name: HOME|LOCK|SIDE_BUTTON|SIRI}. Coordinates are pixels of the last screenshot (one pixel per point). Tap, swipe, type and button need `idb`. Build the app with run_command (xcodebuild), then install and launch it here.",
             "inputSchema": {"type": "object", "properties": {
@@ -336,18 +369,86 @@ fn tools() -> Value {
                 "x": {"type": "number"}, "y": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
                 "text": {"type": "string"}, "name": {"type": "string"}}, "required": ["action"]},
         },
-    ])
+    ]);
+    // the facts about this computer sit on the tools that act on it, where every agent reads them
+    if !computer.is_empty() {
+        for tool in list.as_array_mut().into_iter().flatten() {
+            if matches!(tool["name"].as_str(), Some("run_command" | "terminal")) {
+                let d = format!("{} {}", tool["description"].as_str().unwrap_or(""), computer.replace('\n', " ").trim());
+                tool["description"] = json!(d);
+            }
+        }
+    }
+    list
 }
 
 /// What the agent is told about where its work happens.
-pub fn instructions(root: &str) -> String {
+pub fn instructions(root: &str, computer: &str) -> String {
     format!(
         "The user's project is a folder on the user's own computer: {root}. You are running on a different machine, so \
          your own file and shell tools do not see it. Use the {SERVER_NAME} tools (read_file, write_file, edit_file, run_command) for \
          everything in the project: reading and changing files, listing and searching them, running tests and git. \
-         The `browser` and `simulator` tools drive a web browser and the iOS Simulator on that computer, which the user watches."
+         The `browser` and `simulator` tools drive a web browser and the iOS Simulator on that computer, which the user watches; the `terminal` tool runs shells there that you work in unseen. \
+         Anything about the user's computer (its IP address, files, installed tools, running processes, system state) is answered by running a command there with run_command or terminal, never by asking the user to run it and never from this machine.\n\n{computer}{}",
+        v9_core::acp::PLAN_RULE
     )
+}
+
+/// The client's own description of its computer, turned into guidance for the agent. Only short plain
+/// strings are taken, so what a client sends cannot grow into an arbitrary prompt.
+pub fn describe_computer(info: &Value) -> String {
+    let text = |k: &str| -> String { info[k].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect() };
+    let os = text("os");
+    if os.is_empty() {
+        return String::new();
+    }
+    let (arch, shell, home, folder) = (text("arch"), text("shell"), text("home"), text("folder"));
+    let unix = os != "Windows";
+    let mut out = format!("The user's computer: {os} ({arch}); its terminals start {shell}");
+    if !home.is_empty() {
+        out.push_str(&format!("; home folder {home}"));
+    }
+    if !folder.is_empty() && folder != "/" {
+        out.push_str(&format!("; this conversation works in {folder}"));
+    }
+    out.push_str(".\n");
+    if info["terminal"] == json!(true) {
+        out.push_str("How to work there: run one-off commands with run_command. For anything that runs longer, needs a shell session (cd, environment, ssh, a dev server) or must be watched, open a terminal with the `terminal` tool, named for the job (one terminal per task, e.g. \"build\", \"server\", \"ssh-prod\"); send commands, then read or wait for the result. Terminals are unseen by default: use action show only when the user must type something themselves (a password, a login code, a confirmation). Commands need the shell's syntax for this system");
+        out.push_str(if unix { " (POSIX shell)." } else { " (Windows: cmd or PowerShell syntax, not bash)." });
+        out.push_str(" Before typing into a terminal, read it to see where it is and what it is waiting for; if the user says they did something in their own terminal tab, read their tab (`list` shows it as \"panel N\").\n");
+    } else {
+        out.push_str("The user has not allowed the `terminal` tool, so use run_command for commands there.\n");
+    }
+    if info["http"] == json!(true) {
+        out.push_str("The `http` tool makes web requests from this computer: use it for APIs, endpoint checks and the user's public IP, instead of a shell `curl`.\n");
+    }
+    if info["app"] == json!(true) {
+        out.push_str("The `app` tool operates the V9 client's window (call op list first).\n");
+    }
+    out.push('\n');
+    out
 }
 
 /// Built-in tools that would touch the proxy's own disk or shell. Everything else stays on.
 pub const KEPT_BUILT_IN_TOOLS: [&str; 5] = ["Task", "TodoWrite", "WebFetch", "WebSearch", "ExitPlanMode"];
+
+/// Denied outright as well, in case `tools` is ignored or widened by a settings file on this machine.
+pub const BLOCKED_BUILT_IN_TOOLS: [&str; 11] =
+    ["Bash", "BashOutput", "KillShell", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"];
+
+/// Variables of the proxy process that an agent (and so a client) must never see.
+pub const SECRET_ENV: [&str; 3] = ["V9_TOKEN", "V9_AGENT", "V9_AGENTS_FILE"];
+
+/// Makes a session request safe to hand to an agent that runs on this machine on behalf of a remote client:
+/// - `mcpServers`: only HTTP/SSE servers stay. A stdio entry is a command line, so the client would pick what runs here.
+/// - `_meta`: dropped, since it carries the agent's own options (tools, permission mode, hooks, env, executable).
+///   The proxy then sets the options it wants: the built-in file and shell tools that touch this disk are off.
+pub fn lock_down(params: &mut serde_json::Map<String, Value>) {
+    if let Some(list) = params.get_mut("mcpServers").and_then(Value::as_array_mut) {
+        list.retain(|s| s.get("command").is_none() && matches!(s["type"].as_str(), Some("http" | "sse")));
+    }
+    params.insert("_meta".into(), json!({"claudeCode": {"options": {
+        "tools": KEPT_BUILT_IN_TOOLS,
+        "disallowedTools": BLOCKED_BUILT_IN_TOOLS,
+    }}}));
+}

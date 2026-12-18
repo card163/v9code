@@ -19,6 +19,12 @@ pub fn initialize_params_with(name: &str, version: &str, workspace: bool) -> Val
     })
 }
 
+/// What every agent is told about planning: the list is what the client shows as the task card.
+pub const PLAN_RULE: &str = "Plan before you act. For any request that edits files or takes more than a couple of commands, your FIRST tool call of the turn is TodoWrite \
+with the whole plan in order (short imperative steps, the first one in_progress, the rest pending), preceded by one short sentence saying what you are about to do. \
+Keep exactly one step in_progress; mark each step completed as soon as it is done and start the next one in the same TodoWrite call. \
+If the plan changes, send the new whole list. Skip the plan only for a plain question or a single quick action.";
+
 pub fn new_session_params(cwd: &str, mcp_servers: Vec<Value>) -> Value {
     json!({"cwd": cwd, "mcpServers": mcp_servers})
 }

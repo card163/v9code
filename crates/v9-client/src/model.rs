@@ -125,6 +125,15 @@ pub enum Item {
     Elapsed(u64),
 }
 
+/// A passing problem (the connection closed, the session was not restored): shown for a while above
+/// the message box with a count, instead of piling up as lines in the conversation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    pub text: String,
+    pub count: u32,
+    pub at: std::time::Instant,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Thread {
     pub id: String,
@@ -145,6 +154,9 @@ pub struct Thread {
     /// Not persisted: whether the connected agent takes images; unknown until it is connected.
     #[serde(skip)]
     pub takes_images: Option<bool>,
+    /// Not persisted: recent passing problems, newest last.
+    #[serde(skip)]
+    pub alerts: Vec<Alert>,
     #[serde(skip)]
     pub connecting: bool,
     #[serde(skip)]
@@ -162,8 +174,12 @@ pub struct Thread {
     pub diff: Option<Result<DiffState, String>>,
     #[serde(skip)]
     pub restore_note: Option<String>,
+    /// The shells in the terminal panel, one tab each.
     #[serde(skip)]
-    pub terminal: Option<Terminal>,
+    pub terminals: Vec<Terminal>,
+    /// The id of the terminal tab in front.
+    #[serde(skip)]
+    pub active_term: Option<String>,
     #[serde(skip)]
     pub terminal_error: Option<String>,
     /// Not persisted: the modes and models the agent offers for this session.
@@ -192,6 +208,20 @@ pub struct Thread {
 /// threads are equal whatever they have cached.
 #[derive(Default)]
 struct Saved(std::sync::Mutex<Option<std::sync::Arc<Box<serde_json::value::RawValue>>>>);
+
+impl Thread {
+    /// Records a passing problem; the same one again only raises its count and restarts its timer.
+    pub fn alert(&mut self, text: &str) {
+        let now = std::time::Instant::now();
+        match self.alerts.iter_mut().find(|a| a.text == text) {
+            Some(a) => {
+                a.count += 1;
+                a.at = now;
+            }
+            None => self.alerts.push(Alert { text: text.into(), count: 1, at: now }),
+        }
+    }
+}
 
 impl Saved {
     fn clear(&self) {
@@ -238,6 +268,17 @@ fn serialize_threads<S: serde::Serializer>(threads: &[Thread], s: S) -> Result<S
     seq.end()
 }
 
+fn yes() -> bool {
+    true
+}
+
+impl State {
+    /// A first run: the agent permissions in Settings start on.
+    pub fn fresh() -> State {
+        State { agent_terminal: true, agent_app: true, agent_http: true, ..Default::default() }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct State {
     pub connections: Vec<Connection>,
@@ -275,6 +316,15 @@ pub struct State {
     /// The editor greys in a prediction of the code that follows the caret, written by a connected agent.
     #[serde(default)]
     pub inline_suggest: bool,
+    /// Agents may read and type into the terminal panel (each typing asks first).
+    #[serde(default = "yes")]
+    pub agent_terminal: bool,
+    /// Agents may operate the window (switch panes and threads, open files, fill the message box).
+    #[serde(default = "yes")]
+    pub agent_app: bool,
+    /// Agents may make network requests from this computer (the first request to a host asks).
+    #[serde(default = "yes")]
+    pub agent_http: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -304,8 +354,16 @@ pub struct Terminal {
     pub id: String,
     /// Shared so the thread stays cloneable; only the UI thread locks it.
     pub parser: std::sync::Arc<std::sync::Mutex<vt100::Parser>>,
+    /// What the shell printed, most recent last, so a resize can lay it out again: a terminal grid
+    /// cuts the lines when it gets narrower and cannot bring them back when it gets wider.
+    pub history: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     pub exit: Option<i64>,
+    /// The agent's name for it, when it is one of the agent's terminals shown in the panel.
+    pub name: Option<String>,
 }
+
+/// How much output a terminal keeps to lay out again.
+const HISTORY_MAX: usize = 1 << 20;
 
 impl std::fmt::Debug for Terminal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -322,7 +380,33 @@ impl PartialEq for Terminal {
 impl Terminal {
     pub fn new(id: String, rows: u16, cols: u16) -> Terminal {
         let nz = |n: u16| std::num::NonZeroU16::new(n.max(1)).unwrap();
-        Terminal { id, parser: std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 5000))), exit: None }
+        Terminal { id, parser: std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 5000))), history: Default::default(), exit: None, name: None }
+    }
+
+    /// Shows output: the screen takes it, and it is kept for [`Terminal::reflow`].
+    pub fn feed(&self, data: &[u8]) {
+        self.parser.lock().unwrap().process(data);
+        let mut h = self.history.lock().unwrap();
+        h.extend_from_slice(data);
+        if h.len() > HISTORY_MAX * 2 {
+            // drop the oldest half, up to a line end so no line starts in the middle
+            let cut = h.len() - HISTORY_MAX;
+            let cut = h[cut..].iter().position(|&b| b == b'\n').map_or(cut, |i| cut + i + 1);
+            h.drain(..cut);
+        }
+    }
+
+    /// Resizes the screen by laying the kept output out again at the new size, so lines that were cut
+    /// when the panel got narrow come back when it gets wide. `parser` is this terminal's locked screen.
+    pub fn reflow(&self, parser: &mut vt100::Parser, rows: u16, cols: u16) {
+        let nz = |n: u16| std::num::NonZeroU16::new(n.max(1)).unwrap();
+        let mut fresh = vt100::Parser::new(nz(rows), nz(cols), 5000);
+        {
+            let h = self.history.lock().unwrap();
+            let from = h.len().saturating_sub(HISTORY_MAX);
+            fresh.process(&h[from..]);
+        }
+        *parser = fresh;
     }
 
     pub fn resize(&self, rows: u16, cols: u16) {
@@ -361,8 +445,13 @@ pub enum Event {
     CheckpointCreated { thread: String, checkpoint: CheckpointRow },
     Diff { thread: String, result: Result<DiffState, String> },
     Restored { thread: String, result: Result<String, String> },
-    TermOpened { thread: String, id: String, rows: u16, cols: u16 },
+    /// `name` is the agent's name for the shell when the agent put it in the panel.
+    TermOpened { thread: String, id: String, rows: u16, cols: u16, name: Option<String> },
     TermFailed { thread: String, error: String },
+    /// An agent is using the terminal: the window shows its panel.
+    TermReveal { thread: String },
+    /// An agent asks the window to do something (`appctl`); the window answers with `appctl::reply(id, ..)`.
+    AgentUi { thread: String, id: u64, op: String, args: serde_json::Value },
     TermOutput { thread: String, id: String, data: Vec<u8> },
     TermExit { thread: String, id: String, code: i64 },
 }
@@ -375,7 +464,7 @@ impl Event {
             Opened { thread, .. } | TakesImages { thread, .. } | Plugins { thread, .. } | OpenFailed { thread, .. } | Update { thread, .. } | Permission { thread, .. }
             | Done { thread, .. } | Assist { thread, .. } | Completion { thread, .. } | TurnChanges { thread, .. } | Closed { thread } | Choices { thread, .. }
             | ChoiceSet { thread, .. } | ChoiceFailed { thread, .. } | Checkpoints { thread, .. } | CheckpointCreated { thread, .. } | Diff { thread, .. }
-            | Restored { thread, .. } | TermOpened { thread, .. } | TermFailed { thread, .. } | TermOutput { thread, .. } | TermExit { thread, .. } => thread,
+            | Restored { thread, .. } | TermOpened { thread, .. } | TermFailed { thread, .. } | TermReveal { thread } | AgentUi { thread, .. } | TermOutput { thread, .. } | TermExit { thread, .. } => thread,
         }
     }
 }
@@ -557,13 +646,10 @@ impl State {
                     t.live = true;
                     t.connecting = false;
                     t.session = Some(session);
-                    // only worth saying when there is history to forget, and only once
+                    // only worth saying when there is history to forget
                     let has_history = t.items.iter().any(|i| !matches!(i, Item::Notice(_)));
-                    let text = "The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.";
-                    // a restart that loses the session again must not stack a second copy
-                    let repeated = matches!(t.items.last(), Some(Item::Notice(n)) if n == text);
-                    if restored == Some(false) && has_history && !repeated {
-                        t.items.push(Item::Notice(text.into()));
+                    if restored == Some(false) && has_history {
+                        t.alert("The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.");
                     }
                 }
             }
@@ -572,13 +658,13 @@ impl State {
                     t.live = false;
                     t.connecting = false;
                     t.busy = false;
-                    t.items.push(Item::Notice(error));
+                    t.alert(&error);
                 }
             }
             Event::Closed { thread } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     if t.live || t.connecting {
-                        t.items.push(Item::Notice("The connection closed.".into()));
+                        t.alert("The connection closed.");
                     }
                     t.live = false;
                     t.connecting = false;
@@ -601,7 +687,7 @@ impl State {
                                 t.items.push(Item::Agent(summary));
                             }
                         }
-                        Err(e) => t.items.push(Item::Notice(e)),
+                        Err(e) => t.alert(&e),
                     }
                 }
             }
@@ -657,7 +743,7 @@ impl State {
             }
             Event::ChoiceFailed { thread, error } => {
                 if let Some(t) = self.thread_mut(&thread) {
-                    t.items.push(Item::Notice(error));
+                    t.alert(&error);
                 }
             }
             Event::Checkpoints { thread, list } => {
@@ -672,24 +758,33 @@ impl State {
                     }
                 }
             }
-            Event::TermOpened { thread, id, rows, cols } => {
+            Event::TermOpened { thread, id, rows, cols, name } => {
                 if let Some(t) = self.thread_mut(&thread) {
-                    t.terminal = Some(Terminal::new(id, rows, cols));
+                    match t.terminals.iter_mut().find(|x| x.id == id) {
+                        Some(x) => x.name = name.or(x.name.take()),
+                        None => {
+                            let mut term = Terminal::new(id.clone(), rows, cols);
+                            term.name = name;
+                            t.terminals.push(term);
+                        }
+                    }
+                    t.active_term = Some(id);
                     t.terminal_error = None;
                 }
             }
+            Event::TermReveal { .. } | Event::AgentUi { .. } => {}
             Event::TermFailed { thread, error } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     t.terminal_error = Some(error);
                 }
             }
             Event::TermOutput { thread, id, data } => {
-                if let Some(term) = self.thread_mut(&thread).and_then(|t| t.terminal.as_mut()).filter(|t| t.id == id) {
-                    term.parser.lock().unwrap().process(&data);
+                if let Some(term) = self.thread_mut(&thread).and_then(|t| t.terminals.iter_mut().find(|t| t.id == id)) {
+                    term.feed(&data);
                 }
             }
             Event::TermExit { thread, id, code } => {
-                if let Some(term) = self.thread_mut(&thread).and_then(|t| t.terminal.as_mut()).filter(|t| t.id == id) {
+                if let Some(term) = self.thread_mut(&thread).and_then(|t| t.terminals.iter_mut().find(|t| t.id == id)) {
                     term.exit = Some(code);
                 }
             }
@@ -758,7 +853,9 @@ fn apply_update(items: &mut Vec<Item>, update: Update) {
         }
         Update::Plan(rows) => {
             let rows: Vec<PlanRow> = rows.into_iter().map(|r| PlanRow { content: r.content, status: r.status }).collect();
-            match items.iter_mut().rev().find(|i| matches!(i, Item::Plan(_))) {
+            // a plan belongs to one turn: update the one after the last user message, never an earlier turn's
+            let turn = items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |n| n + 1);
+            match items[turn..].iter_mut().rev().find(|i| matches!(i, Item::Plan(_))) {
                 Some(slot) => *slot = Item::Plan(rows),
                 None => items.push(Item::Plan(rows)),
             }
@@ -859,7 +956,8 @@ mod tests {
         assert_eq!(s.thread(&id).unwrap().choices.mode.as_ref().unwrap().current, "ask");
         assert!(s.thread(&id).unwrap().items.is_empty(), "a mode switch is not a message");
         s.apply(Event::ChoiceFailed { thread: id.clone(), error: "nope".into() });
-        assert_eq!(s.thread(&id).unwrap().items, vec![Item::Notice("nope".into())]);
+        assert!(s.thread(&id).unwrap().items.is_empty());
+        assert_eq!(s.thread(&id).unwrap().alerts[0].text, "nope");
     }
 
     #[test]
@@ -901,16 +999,32 @@ mod tests {
     }
 
     #[test]
+    fn a_new_turn_gets_its_own_plan() {
+        let (mut s, id) = state();
+        let plan = |status: &str| Update::Plan(vec![PlanEntry { content: "x".into(), status: status.into() }]);
+        s.apply(Event::Update { thread: id.clone(), update: plan("completed") });
+        s.thread_mut(&id).unwrap().items.push(Item::User("next".into()));
+        s.apply(Event::Update { thread: id.clone(), update: plan("pending") });
+        let n = s.thread(&id).unwrap().items.iter().filter(|i| matches!(i, Item::Plan(_))).count();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
     fn failures_and_closes_leave_a_notice() {
         let (mut s, id) = state();
         s.thread_mut(&id).unwrap().connecting = true;
         s.apply(Event::OpenFailed { thread: id.clone(), error: "401".into() });
-        assert_eq!(s.thread(&id).unwrap().items, vec![Item::Notice("401".into())]);
+        assert_eq!(s.thread(&id).unwrap().alerts[0].text, "401");
         s.apply(Event::Closed { thread: id.clone() });
-        assert_eq!(s.thread(&id).unwrap().items.len(), 1, "a thread that was never live reports nothing");
+        assert_eq!(s.thread(&id).unwrap().alerts.len(), 1, "a thread that was never live reports nothing");
         s.apply(Event::Opened { thread: id.clone(), session: "s".into(), restored: None });
         s.apply(Event::Closed { thread: id.clone() });
-        assert_eq!(s.thread(&id).unwrap().items.len(), 2);
+        let t = s.thread(&id).unwrap();
+        assert!(t.items.is_empty(), "a closed connection is an alert, not a line in the conversation");
+        assert_eq!((t.alerts[1].text.as_str(), t.alerts[1].count), ("The connection closed.", 1));
+        s.apply(Event::Opened { thread: id.clone(), session: "s".into(), restored: None });
+        s.apply(Event::Closed { thread: id.clone() });
+        assert_eq!(s.thread(&id).unwrap().alerts[1].count, 2, "the same problem again is counted");
     }
 
     #[test]
@@ -942,13 +1056,20 @@ mod tests {
     #[test]
     fn terminal_output_is_emulated_and_stale_ids_are_ignored() {
         let (mut s, id) = state();
-        s.apply(Event::TermOpened { thread: id.clone(), id: "t1".into(), rows: 4, cols: 20 });
+        s.apply(Event::TermOpened { thread: id.clone(), id: "t1".into(), rows: 4, cols: 20, name: None });
         s.apply(Event::TermOutput { thread: id.clone(), id: "t1".into(), data: b"hello\r\n\x1b[31mred\x1b[0m".to_vec() });
         s.apply(Event::TermOutput { thread: id.clone(), id: "old".into(), data: b"ignored".to_vec() });
-        let term = s.thread(&id).unwrap().terminal.as_ref().unwrap();
+        let term = &s.thread(&id).unwrap().terminals[0];
         assert_eq!(term.parser.lock().unwrap().screen().contents(), "hello\nred");
         s.apply(Event::TermExit { thread: id.clone(), id: "t1".into(), code: 2 });
-        assert_eq!(s.thread(&id).unwrap().terminal.as_ref().unwrap().exit, Some(2));
+        assert_eq!(s.thread(&id).unwrap().terminals[0].exit, Some(2));
+        // a second shell is a second tab, and the newest is in front
+        s.apply(Event::TermOpened { thread: id.clone(), id: "t2".into(), rows: 4, cols: 20, name: None });
+        s.apply(Event::TermOutput { thread: id.clone(), id: "t2".into(), data: b"two".to_vec() });
+        let t = s.thread(&id).unwrap();
+        assert_eq!((t.terminals.len(), t.active_term.as_deref()), (2, Some("t2")));
+        assert_eq!(t.terminals[0].parser.lock().unwrap().screen().contents(), "hello\nred");
+        assert_eq!(t.terminals[1].parser.lock().unwrap().screen().contents(), "two");
         s.apply(Event::TermFailed { thread: id.clone(), error: "no".into() });
         assert_eq!(s.thread(&id).unwrap().terminal_error.as_deref(), Some("no"));
     }
@@ -997,5 +1118,19 @@ mod tests {
         let back: State = serde_json::from_str(&json).unwrap();
         assert_eq!(back.threads.len(), 2);
         assert_eq!(back.thread(&b).unwrap().items, s.thread(&b).unwrap().items);
+    }
+
+    #[test]
+    fn a_resized_terminal_gets_its_cut_lines_back() {
+        let t = Terminal::new("t1".into(), 5, 80);
+        t.feed(format!("{}\r\nend\r\n", "x".repeat(60)).as_bytes());
+        let mut p = t.parser.lock().unwrap();
+        t.reflow(&mut p, 5, 20);
+        // the long line wraps over three rows of 20, and is still one line
+        assert_eq!(p.screen().size().1.get(), 20);
+        assert!(p.screen().row_wrapped(0) && p.screen().row_wrapped(1) && !p.screen().row_wrapped(2));
+        assert_eq!(p.screen().contents(), format!("{}\nend", "x".repeat(60)));
+        t.reflow(&mut p, 5, 80);
+        assert_eq!(p.screen().contents(), format!("{}\nend", "x".repeat(60)));
     }
 }

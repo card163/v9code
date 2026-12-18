@@ -205,10 +205,11 @@ async fn proxies_chain_and_delegation_depth_grows() {
 
 #[tokio::test]
 async fn a_client_without_a_workspace_gets_no_workspace_tools() {
-    // `open` advertises no file or terminal access, so the agent keeps its own tools
+    // `open` advertises no file or terminal access; the agent must still not get this machine's shell or disk
     let p = start(&["--agent", &mock_agent()]).await;
     let mut chat = open(ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap();
-    assert_eq!(chat.say("meta?", None).await, "null");
+    let meta: Value = serde_json::from_str(&chat.say("meta?", None).await).unwrap();
+    assert!(meta["claudeCode"]["options"]["disallowedTools"].as_array().unwrap().contains(&json!("Bash")));
     let servers: Value = serde_json::from_str(&chat.say("mcp?", None).await).unwrap();
     assert!(servers.as_array().unwrap().iter().all(|s| s["name"] != "v9-workspace"));
 }

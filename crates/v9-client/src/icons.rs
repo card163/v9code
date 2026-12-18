@@ -69,6 +69,14 @@ pub enum Icon {
     Mic,
     /// Vertical bars of different heights: voice input.
     Wave,
+    /// Two chain links: connections to servers.
+    Link,
+    /// A painter's palette: appearance.
+    Palette,
+    /// A four-point sparkle: agents.
+    Sparkle,
+    /// A speech bubble holding a character: language.
+    Translate,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -93,6 +101,54 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             p.rect_stroke(Rect::from_center_size(at(0.0, -2.5), vec2(6.0, 10.0)), 3.0, s, egui::StrokeKind::Middle);
             line(p, &[at(-6.0, 0.5), at(-6.0, 1.5), at(-3.5, 5.5), at(0.0, 6.5), at(3.5, 5.5), at(6.0, 1.5), at(6.0, 0.5)], s);
             line(p, &[at(0.0, 6.5), at(0.0, 9.0)], s);
+        }
+        Icon::Link => {
+            // two rounded capsules, tilted 45 degrees, overlapping in the middle
+            let rot = |x: f32, y: f32| at((x - y) * 0.7071, (x + y) * 0.7071);
+            for off in [-3.2f32, 3.2] {
+                let mut pts = Vec::new();
+                for k in 0..=8 {
+                    let a = std::f32::consts::PI * (-0.5 + k as f32 / 8.0);
+                    pts.push(rot(off + 4.0 + 2.6 * a.cos(), 2.6 * a.sin()));
+                }
+                for k in 0..=8 {
+                    let a = std::f32::consts::PI * (0.5 + k as f32 / 8.0);
+                    pts.push(rot(off - 4.0 + 2.6 * a.cos(), 2.6 * a.sin()));
+                }
+                pts.push(pts[0]);
+                line(p, &pts, s);
+            }
+        }
+        Icon::Palette => {
+            // a round palette outline with a thumb hole and three paint dots
+            p.circle_stroke(at(0.0, 0.0), 7.2, s);
+            p.circle_stroke(at(3.4, 3.6), 1.8, s);
+            for (x, y) in [(-3.6, -1.0), (-1.2, -4.0), (2.6, -3.4)] {
+                p.circle_filled(at(x, y), 1.1, color);
+            }
+        }
+        Icon::Sparkle => {
+            let mut pts = Vec::new();
+            for k in 0..4 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                let (ca, sa) = (a.cos(), a.sin());
+                pts.push(at(ca * 7.5, sa * 7.5));
+                let b = a + std::f32::consts::FRAC_PI_4;
+                pts.push(at(b.cos() * 2.2, b.sin() * 2.2));
+            }
+            pts.push(pts[0]);
+            line(p, &pts, s);
+            p.circle_filled(at(5.5, -5.5), 1.0, color);
+        }
+        Icon::Translate => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
+            // an "A" on the right, a cross-stroke character on the left
+            line(p, &[at(1.0, 3.5), at(4.0, -3.5), at(7.0 - 0.5, 3.5)], s);
+            line(p, &[at(2.2, 1.0), at(5.8, 1.0)], s);
+            line(p, &[at(-6.0, -2.5), at(-1.0, -2.5)], s);
+            line(p, &[at(-3.5, -4.5), at(-3.5, -2.5)], s);
+            line(p, &[at(-5.5, 3.0), at(-1.5, -1.0)], s);
+            line(p, &[at(-5.5, -1.0), at(-1.5, 3.0)], s);
         }
         Icon::Wave => {
             for (x, h) in [(-7.0, 1.5), (-3.5, 4.5), (0.0, 7.5), (3.5, 3.5), (7.0, 1.5)] {

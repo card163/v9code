@@ -572,6 +572,12 @@ pub struct CodeView {
     pub inline_on: bool,
     pub completion_req: Option<CompletionReq>,
     gh: GhostState,
+    /// Selected text the user sent to the chat from the editor's menu (file name, language, code); the window takes it.
+    pub to_chat: Option<(String, String, String)>,
+    /// The selection when the editor's right-click menu opened (character offsets).
+    menu_sel: (usize, usize),
+    /// The selection of the last frame without a right-press.
+    last_sel: (usize, usize),
 }
 
 /// The agent's prediction of what follows the caret, shown greyed in until it is taken (Tab),
@@ -591,6 +597,15 @@ pub struct CompletionReq {
     pub lang: String,
     pub prefix: String,
     pub suffix: String,
+}
+
+#[derive(Clone, Copy)]
+enum MenuAct {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    ToChat,
 }
 
 /// How long the user must stop typing before the agent is asked, in seconds.
@@ -1392,6 +1407,12 @@ impl CodeView {
         let now = ui.input(|i| i.time);
         let others = &others;
         let mut new_cursor = None;
+        let menu_sel_ref = &mut self.menu_sel;
+        let last_sel_ref = &mut self.last_sel;
+        let mut restore: Option<(usize, usize)> = None;
+        let sel_restore = &mut restore;
+        let mut menu_act: Option<MenuAct> = None;
+        let act_ref = &mut menu_act;
         let mut area = egui::ScrollArea::both().id_salt(("code_text", file.path.clone())).auto_shrink([false, false]);
         if let Some(y) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(y);
@@ -1422,6 +1443,45 @@ impl CodeView {
                     .show(ui);
                 let offset = out.galley_pos.to_vec2();
                 let total = file.text.chars().count();
+                // a right-click would move the caret and drop the selection: put back the one from before it
+                let rpress = out.response.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+                if rpress {
+                    let (a, b) = *last_sel_ref;
+                    *menu_sel_ref = (a.min(total), b.min(total));
+                    *sel_restore = Some(*menu_sel_ref);
+                    ui.ctx().request_repaint();
+                } else if let Some(r) = out.cursor_range {
+                    let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+                    *last_sel_ref = (a, b);
+                    if out.response.long_touched() {
+                        *menu_sel_ref = (a.min(total), b.min(total));
+                    }
+                }
+                let msel = *menu_sel_ref;
+                out.response.context_menu(|ui| {
+                    let has = msel.1 > msel.0;
+                    if ui.add_enabled(has, egui::Button::new(tr("Cut"))).clicked() {
+                        *act_ref = Some(MenuAct::Cut);
+                        ui.close();
+                    }
+                    if ui.add_enabled(has, egui::Button::new(tr("Copy"))).clicked() {
+                        *act_ref = Some(MenuAct::Copy);
+                        ui.close();
+                    }
+                    if ui.button(tr("Paste")).clicked() {
+                        *act_ref = Some(MenuAct::Paste);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(tr("Select all")).clicked() {
+                        *act_ref = Some(MenuAct::SelectAll);
+                        ui.close();
+                    }
+                    if ui.add_enabled(has, egui::Button::new(tr("Insert selection into chat"))).clicked() {
+                        *act_ref = Some(MenuAct::ToChat);
+                        ui.close();
+                    }
+                });
                 // completion: open on typing, refilter as the word changes, close when the caret leaves it
                 let caret_now = out.cursor_range.filter(|r| r.is_empty()).map(|r| r.primary.index.0);
                 match caret_now {
@@ -1594,6 +1654,39 @@ impl CodeView {
                 }
             });
         });
+        if let Some(r) = restore {
+            if r.1 > r.0 {
+                self.select = Some(r);
+            }
+        }
+        if let Some(act) = menu_act {
+            let (lo, hi) = self.menu_sel;
+            let byte = |t: &str, n: usize| t.char_indices().nth(n).map_or(t.len(), |(b, _)| b);
+            let (bl, bh) = (byte(&file.text, lo), byte(&file.text, hi));
+            let chosen = file.text[bl..bh].to_string();
+            match act {
+                MenuAct::Copy if !chosen.is_empty() => ctx.copy_text(chosen),
+                MenuAct::Cut if !chosen.is_empty() => {
+                    ctx.copy_text(chosen);
+                    file.text.replace_range(bl..bh, "");
+                    self.select = Some((lo, lo));
+                }
+                MenuAct::Paste => {
+                    if let Some(t) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()).filter(|t| !t.is_empty()) {
+                        let t = t.replace("\r\n", "\n");
+                        file.text.replace_range(bl..bh, &t);
+                        let at = lo + t.chars().count();
+                        self.select = Some((at, at));
+                    }
+                }
+                MenuAct::SelectAll => self.select = Some((0, file.text.chars().count())),
+                MenuAct::ToChat if !chosen.is_empty() => self.to_chat = Some((file.name(), file.lang.label().to_string(), chosen)),
+                _ => {}
+            }
+            if !matches!(act, MenuAct::Copy | MenuAct::ToChat) {
+                self.extras.clear();
+            }
+        }
         self.sugg = sugg;
         self.gh = gh;
         if req_out.is_some() {

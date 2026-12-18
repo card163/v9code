@@ -77,6 +77,8 @@ pub struct Spawn<'a> {
     pub args: &'a [String],
     pub cwd: Option<&'a str>,
     pub env: &'a HashMap<String, String>,
+    /// Variables of this process the child must not inherit (the proxy's own secrets).
+    pub env_remove: &'a [&'a str],
 }
 
 /// Starts an agent as a child process speaking ACP on stdio. The child is killed when
@@ -89,6 +91,9 @@ pub fn spawn_stdio(spec: Spawn<'_>) -> Result<(Lines, Child), String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    for name in spec.env_remove {
+        cmd.env_remove(name);
+    }
     if let Some(dir) = spec.cwd {
         cmd.current_dir(dir);
     }

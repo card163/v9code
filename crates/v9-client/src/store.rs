@@ -10,7 +10,7 @@ pub fn default_path() -> PathBuf {
 }
 
 pub fn load(path: &Path) -> State {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(State::fresh)
 }
 
 /// Writes are serialised, so a slow one never overtakes a newer one.
@@ -65,7 +65,7 @@ mod tests {
     fn round_trips_and_hides_runtime_flags() {
         let dir = std::env::temp_dir().join(format!("v9-store-{}", crate::model::new_id()));
         let path = dir.join("state.json");
-        assert_eq!(load(&path), State::default());
+        assert_eq!(load(&path), State::fresh());
         let mut s = State::default();
         s.connections.push(Connection { id: "c".into(), name: "n".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
         let id = s.new_thread("c", None);
@@ -89,7 +89,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("v9-store-{}", crate::model::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("state.json"), "{nope").unwrap();
-        assert_eq!(load(&dir.join("state.json")), State::default());
+        assert_eq!(load(&dir.join("state.json")), State::fresh());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -617,7 +617,11 @@ enum Action {
     TogglePaneMax,
     TermInput { thread: String, id: String, data: Vec<u8> },
     TermResize { thread: String, id: String, cols: u16, rows: u16 },
-    TermRestart(String),
+    TermRestart(String, String),
+    /// Another shell, in a tab of its own.
+    NewTerminal(String),
+    SelectTerm(String, String),
+    CloseTerm(String, String),
     RefreshDiff,
     Compare(Compare),
     /// Opens the Changes panel on what one turn changed.
@@ -728,6 +732,8 @@ struct Draft {
     text: String,
     /// Images pasted into the box, sent with the next message.
     images: Vec<Pasted>,
+    /// Project files put in the box (chips above the text); their paths lead the next message.
+    files: Vec<PathBuf>,
     search: String,
     new_connection: Option<String>,
     new_project: Option<String>,
@@ -822,6 +828,8 @@ pub struct App {
     gave_up: HashMap<String, Instant>,
     /// The error line above the box as it was last seen, and since when (it goes away by itself).
     notice_seen: Option<(String, Instant)>,
+    /// Put the cursor in the message box on the next frame.
+    focus_box: bool,
     /// Messages typed while a thread is busy; each is sent when the turn ends.
     queue: HashMap<String, Vec<Queued>>,
     demo: Option<Demo>,
@@ -856,6 +864,9 @@ impl App {
             Arc::new(move || ctx.request_repaint())
         };
         let state = store::load(&path);
+        crate::local::set_agent_terminal(state.agent_terminal);
+        crate::local::set_agent_app(state.agent_app);
+        crate::local::set_agent_http(state.agent_http);
         let voice_lang = state.voice_lang.clone();
         i18n::apply(&state.language);
         if !state.theme.is_empty() {
@@ -924,6 +935,7 @@ impl App {
             reconnect: HashMap::new(),
             gave_up: HashMap::new(),
             notice_seen: None,
+            focus_box: false,
             queue: HashMap::new(),
             demo: Demo::from_env(),
             pane_open: false,
@@ -944,7 +956,18 @@ impl App {
         }
     }
 
+    /// Tells the backend which terminal the user is looking at, so an agent reading "the terminal"
+    /// reads that one.
+    fn sync_panel_front(&self) {
+        let Some(id) = self.state.selected.as_deref() else { return };
+        let front = self.state.thread(id).filter(|_| self.pane_open && self.terminal_open && self.active == Pane::Terminal).and_then(|t| {
+            t.active_term.clone().filter(|a| t.terminals.iter().any(|x| x.id == *a)).or_else(|| t.terminals.last().map(|x| x.id.clone()))
+        });
+        crate::local::set_panel_front(id, front);
+    }
+
     fn drain(&mut self) {
+        self.sync_panel_front();
         self.backend.set_focus(self.state.selected.as_deref());
         while let Ok(out) = self.backend.out.try_recv() {
             self.dirty = true;
@@ -963,6 +986,14 @@ impl App {
                     };
                     self.want_diff |= refresh && self.changes_open;
                     match &e {
+                        Event::AgentUi { thread, id, op, args } => {
+                            let result = self.run_agent_op(thread, op, args);
+                            crate::appctl::reply(*id, result);
+                        }
+                        // an agent uses the terminal: open the panel so the user sees it
+                        Event::TermReveal { thread } if self.state.selected.as_deref() == Some(thread.as_str()) => {
+                            self.show_tab(Pane::Terminal);
+                        }
                         // a live connection that ends by itself is brought back
                         Event::Closed { thread } if self.state.thread(thread).is_some_and(|t| t.live || t.connecting) => {
                             self.reconnect.insert(thread.clone(), (1, Instant::now() + backoff(1)));
@@ -970,8 +1001,10 @@ impl App {
                         Event::OpenFailed { thread, .. } => {
                             if let Some(&(n, _)) = self.reconnect.get(thread) {
                                 if n >= RECONNECT_TRIES {
-                                    self.reconnect.remove(thread);
+                                    // say so, but keep trying slowly: a proxy that restarts or a laptop
+                                    // that wakes without network comes back after more than a minute
                                     self.gave_up.insert(thread.clone(), Instant::now());
+                                    self.reconnect.insert(thread.clone(), (n, Instant::now() + backoff(n + 1)));
                                 } else {
                                     self.reconnect.insert(thread.clone(), (n + 1, Instant::now() + backoff(n + 1)));
                                 }
@@ -1111,6 +1144,7 @@ impl App {
             Action::Select(id) => self.state.selected = Some(id),
             Action::DeleteThread(id) => {
                 self.backend.send(Cmd::Close { thread: id.clone() });
+                crate::local::drop_shells(&id);
                 self.state.delete_thread(&id);
             }
             Action::Stop(thread) => self.backend.send(Cmd::Cancel { thread }),
@@ -1187,11 +1221,43 @@ impl App {
             Action::TogglePaneMax => self.pane_max = !self.pane_max,
             Action::OpenTab(pane) => self.show_tab(pane),
             Action::CloseTab(pane) => self.close_tab(pane),
-            Action::TermRestart(thread) => {
-                if let Some(old) = self.state.thread_mut(&thread).and_then(|t| t.terminal.take()) {
-                    self.backend.send(Cmd::TermClose { thread: thread.clone(), id: old.id });
+            Action::TermRestart(thread, id) => {
+                if let Some(t) = self.state.thread_mut(&thread) {
+                    t.terminals.retain(|x| x.id != id);
                 }
-                self.start_terminal(&thread);
+                self.backend.send(Cmd::TermClose { thread: thread.clone(), id });
+                self.new_terminal(&thread);
+            }
+            Action::NewTerminal(thread) => {
+                self.pane_open = true;
+                self.terminal_open = true;
+                self.active = Pane::Terminal;
+                self.new_terminal(&thread);
+            }
+            Action::SelectTerm(thread, id) => {
+                if let Some(t) = self.state.thread_mut(&thread) {
+                    t.active_term = Some(id);
+                }
+                self.show_tab(Pane::Terminal);
+            }
+            Action::CloseTerm(thread, id) => {
+                if let Some(t) = self.state.thread_mut(&thread) {
+                    t.terminals.retain(|x| x.id != id);
+                    if t.active_term.as_deref() == Some(id.as_str()) {
+                        t.active_term = t.terminals.last().map(|x| x.id.clone());
+                    }
+                    if t.terminals.is_empty() {
+                        // closing the last shell closes the tab, and a shell is not started again by itself
+                        t.terminal_error = Some(String::new());
+                    }
+                }
+                self.backend.send(Cmd::TermClose { thread: thread.clone(), id });
+                if self.state.thread(&thread).is_some_and(|t| t.terminals.is_empty()) {
+                    self.close_tab(Pane::Terminal);
+                    if !self.any_open() {
+                        self.pane_open = false;
+                    }
+                }
             }
             Action::TermInput { thread, id, data } => self.backend.send(Cmd::TermInput { thread, id, data }),
             Action::TermResize { thread, id, cols, rows } => self.backend.send(Cmd::TermResize { thread, id, cols, rows }),
@@ -1293,12 +1359,12 @@ impl App {
                 d.sent += 1;
             }
             let live = self.state.thread(&id).is_some_and(|t| t.live);
-            if live && !d.typed && self.state.thread(&id).is_some_and(|t| t.terminal.is_none() && t.terminal_error.is_none()) {
+            if live && !d.typed && self.state.thread(&id).is_some_and(|t| t.terminals.is_empty() && t.terminal_error.is_none()) {
                 self.start_terminal(&id);
             }
             if live && d.frame > 3 && d.sent == d.prompts.len() {
                 self.want_diff = self.want_diff || d.frame % 10 == 0;
-                if let Some(term) = self.state.thread(&id).and_then(|t| t.terminal.as_ref()).filter(|t| !d.typed && !t.parser.lock().unwrap().screen().contents().trim().is_empty()) {
+                if let Some(term) = self.state.thread(&id).and_then(|t| t.terminals.first()).filter(|t| !d.typed && !t.parser.lock().unwrap().screen().contents().trim().is_empty()) {
                     let data = b"echo \"V9 terminal works\"; ls --color=auto 2>/dev/null || ls -G; printf '\\033[31mred\\033[0m \\033[1;32mbold green\\033[0m\\n'\n".to_vec();
                     self.backend.send(Cmd::TermInput { thread: id.clone(), id: term.id.clone(), data });
                     d.typed = true;
@@ -1327,6 +1393,90 @@ impl App {
     }
 
     /// Opens a shell for the thread unless it has a running one.
+    /// Carries out one operation of `appctl` for an agent. Everything here only moves around the
+    /// window; nothing is sent, changed or deleted.
+    fn run_agent_op(&mut self, thread: &str, op: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let pane = |args: &serde_json::Value| match args["pane"].as_str().unwrap_or("") {
+            "changes" => Ok(Pane::Changes),
+            "terminal" => Ok(Pane::Terminal),
+            "browser" => Ok(Pane::Browser),
+            "simulator" => Ok(Pane::Simulator),
+            other => Err(format!("unknown pane {other:?}: use changes, terminal, browser or simulator")),
+        };
+        let panes = |s: &Self| {
+            json!({"changes": s.changes_open, "terminal": s.terminal_open, "browser": s.browser_open, "simulator": s.sim_open, "side_panel_visible": s.pane_open,
+                   "front": match s.active { Pane::Changes => "changes", Pane::Terminal => "terminal", Pane::Browser => "browser", Pane::Simulator => "simulator" }})
+        };
+        match op {
+            "state" => {
+                let sel = self.state.selected.clone();
+                let t = sel.as_deref().and_then(|id| self.state.thread(id));
+                let project = t.and_then(|t| t.project.as_deref()).and_then(|p| self.state.project(p));
+                Ok(json!({
+                    "thread": sel, "title": t.map(|t| t.title.clone()), "busy": t.is_some_and(|t| t.busy),
+                    "project": project.map(|p| json!({"id": p.id, "name": p.name, "path": p.path})),
+                    "panes": panes(self),
+                    "view": if self.state.scm_mode { "source control" } else if self.state.code_mode { "code" } else { "chat" },
+                    "message_box": self.draft.text,
+                    "threads": self.state.threads.iter().take(40).map(|t| json!({"id": t.id, "title": t.title, "project": t.project})).collect::<Vec<_>>(),
+                }))
+            }
+            "open_pane" => {
+                self.show_tab(pane(args)?);
+                Ok(panes(self))
+            }
+            "close_pane" => {
+                self.close_tab(pane(args)?);
+                if !self.any_open() {
+                    self.pane_open = false;
+                }
+                Ok(panes(self))
+            }
+            "select_thread" => {
+                let id = args["id"].as_str().ok_or("\"id\" is required")?.to_string();
+                if self.state.thread(&id).is_none() {
+                    return Err(format!("no thread {id}: see op \"state\" for the ids"));
+                }
+                if let Some(pr) = self.state.thread(&id).and_then(|t| t.project.clone()).filter(|p| self.state.project(p).is_some()) {
+                    self.code.project = Some(pr);
+                }
+                self.code.file_front = false;
+                self.apply(Action::Select(id.clone()));
+                Ok(json!({"thread": id}))
+            }
+            "open_file" => {
+                let path = args["path"].as_str().ok_or("\"path\" is required")?;
+                let project = self.state.thread(thread).and_then(|t| t.project.clone()).or_else(|| self.code.project.clone());
+                let root = project.and_then(|p| self.state.project(&p).map(|p| std::path::PathBuf::from(&p.path))).ok_or("this thread has no project folder")?;
+                let full = if std::path::Path::new(path).is_absolute() { path.to_string() } else { root.join(path).to_string_lossy().into_owned() };
+                let real = crate::local::resolve_in(&root, &full)?;
+                if !real.is_file() {
+                    return Err(format!("{path} is not a file"));
+                }
+                self.state.code_mode = true;
+                self.state.scm_mode = false;
+                self.code.open(&real);
+                self.dirty = true;
+                Ok(json!({"opened": real.to_string_lossy()}))
+            }
+            "prefill_prompt" => {
+                let text = args["text"].as_str().ok_or("\"text\" is required")?;
+                if args["append"].as_bool().unwrap_or(false) && !self.draft.text.is_empty() {
+                    if !self.draft.text.ends_with('\n') {
+                        self.draft.text.push('\n');
+                    }
+                    self.draft.text.push_str(text);
+                } else {
+                    self.draft.text = text.to_string();
+                }
+                // it is only put in the box: the user decides whether to send it
+                Ok(json!({"message_box": self.draft.text}))
+            }
+            other => Err(format!("unknown operation {other:?}")),
+        }
+    }
+
     /// Opens a tab (if it is not open), brings it to the front and shows the pane.
     fn show_tab(&mut self, pane: Pane) {
         self.pane_open = true;
@@ -1390,8 +1540,16 @@ impl App {
 
     fn start_terminal(&mut self, thread: &str) {
         let Some(t) = self.state.thread_mut(thread) else { return };
-        if t.live && t.terminal.as_ref().is_none_or(|x| x.exit.is_some()) {
-            t.terminal = None;
+        if t.live && t.terminals.is_empty() {
+            t.terminal_error = None;
+            self.backend.send(Cmd::TermOpen { thread: thread.to_string(), cols: 80, rows: 24 });
+        }
+    }
+
+    /// Starts one more shell for the thread; it shows as a new tab when it is up.
+    fn new_terminal(&mut self, thread: &str) {
+        let Some(t) = self.state.thread_mut(thread) else { return };
+        if t.live {
             t.terminal_error = None;
             self.backend.send(Cmd::TermOpen { thread: thread.to_string(), cols: 80, rows: 24 });
         }
@@ -1441,7 +1599,7 @@ impl App {
                 self.reconnect.remove(&id);
                 continue;
             };
-            let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| "/".into());
+            let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| crate::local::chat_dir());
             if let Some(t) = self.state.thread_mut(&id) {
                 t.connecting = true;
             }
@@ -1485,7 +1643,7 @@ impl App {
         let (connection, project, resume) = (t.connection.clone(), t.project.clone(), t.session.clone());
         let Some(link) = self.state.connection(&connection).map(Connection::link) else { return };
         self.started.insert(id.clone());
-        let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| "/".into());
+        let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| crate::local::chat_dir());
         if let Some(t) = self.state.thread_mut(&id) {
             t.connecting = true;
         }
@@ -1518,7 +1676,15 @@ impl App {
         if (text.is_empty() && self.draft.images.is_empty()) || t.busy {
             return;
         }
+        let no_text = text.is_empty();
         let (live, connecting, connection, project, resume) = (t.live, t.connecting, t.connection.clone(), t.project.clone(), t.session.clone());
+        // the files in the box lead the message
+        let text = if self.draft.files.is_empty() {
+            text
+        } else {
+            let paths: Vec<String> = std::mem::take(&mut self.draft.files).iter().map(|f| f.display().to_string()).collect();
+            if text.is_empty() { paths.join(" ") } else { format!("{}\n{text}", paths.join(" ")) }
+        };
         // still (re)connecting: hold the message until the agent is there
         if connecting && !live {
             let images = std::mem::take(&mut self.draft.images);
@@ -1529,7 +1695,7 @@ impl App {
         // pictures the agent would refuse stay behind
         if t.takes_images == Some(false) {
             self.draft.images.clear();
-            if text.is_empty() {
+            if no_text {
                 return;
             }
         }
@@ -1553,7 +1719,7 @@ impl App {
                 self.state.apply(Event::OpenFailed { thread: thread.into(), error: "This thread's connection was removed.".into() });
                 return;
             };
-            let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| "/".into());
+            let cwd = project.and_then(|p| self.state.project(&p).map(|p| p.path.clone())).unwrap_or_else(|| crate::local::chat_dir());
             if let Some(t) = self.state.thread_mut(thread) {
                 t.connecting = true;
             }
@@ -2017,11 +2183,11 @@ impl App {
         let refs = std::mem::take(&mut self.code.chat_refs);
         if !refs.is_empty() {
             for f in refs {
-                if !self.draft.text.is_empty() && !self.draft.text.ends_with(char::is_whitespace) {
-                    self.draft.text.push(' ');
+                if !self.draft.files.contains(&f) {
+                    self.draft.files.push(f);
                 }
-                self.draft.text.push_str(&format!("{} ", f.display()));
             }
+            self.focus_box = true;
             self.code.file_front = false;
         }
     }
@@ -2176,6 +2342,13 @@ impl App {
         if let (Some(thread), Some(r)) = (thread, self.code.completion_req.take()) {
             self.backend.send(Cmd::Complete { thread, id: r.id, name: r.name, lang: r.lang, prefix: r.prefix, suffix: r.suffix });
         }
+        if let Some((name, lang, text)) = self.code.to_chat.take() {
+            let lang = if lang.eq_ignore_ascii_case("plain text") || lang.eq_ignore_ascii_case("text") { String::new() } else { lang.to_lowercase() };
+            if !self.draft.text.is_empty() && !self.draft.text.ends_with('\n') {
+                self.draft.text.push('\n');
+            }
+            self.draft.text.push_str(&format!("{name}:\n```{lang}\n{}\n```\n", text.trim_end_matches('\n')));
+        }
         self.code.dialogs(ui.ctx(), &p);
     }
 
@@ -2207,6 +2380,37 @@ impl App {
                             if !open {
                                 continue;
                             }
+                            if pane == Pane::Terminal {
+                                // one tab per shell
+                                let (thread, shells): (String, Vec<(String, bool, Option<String>)>) = match self.state.thread(&id) {
+                                    Some(t) => (id.clone(), t.terminals.iter().map(|x| (x.id.clone(), t.active_term.as_deref().or(t.terminals.last().map(|l| l.id.as_str())) == Some(x.id.as_str()), x.name.clone())).collect()),
+                                    None => (id.clone(), vec![]),
+                                };
+                                if shells.is_empty() {
+                                    match tab(ui, icon, tr(label), self.active == pane, &p) {
+                                        TabClick::Select => actions.push(Action::OpenTab(pane)),
+                                        TabClick::Close => actions.push(Action::CloseTab(pane)),
+                                        TabClick::None => {}
+                                    }
+                                }
+                                // the user's own tabs are numbered; an agent's terminal carries the agent's name for it
+                                let mut mine = 0;
+                                for (tid, front, agent_name) in shells.iter() {
+                                    let name = match agent_name {
+                                        Some(a) => format!("{a} · {}", tr("Agent")),
+                                        None => {
+                                            mine += 1;
+                                            if mine == 1 { tr(label).to_string() } else { format!("{} {mine}", tr(label)) }
+                                        }
+                                    };
+                                    match tab(ui, icon, &name, self.active == pane && *front, &p) {
+                                        TabClick::Select => actions.push(Action::SelectTerm(thread.clone(), tid.clone())),
+                                        TabClick::Close => actions.push(Action::CloseTerm(thread.clone(), tid.clone())),
+                                        TabClick::None => {}
+                                    }
+                                }
+                                continue;
+                            }
                             match tab(ui, icon, tr(label), self.active == pane, &p) {
                                 TabClick::Select => actions.push(Action::OpenTab(pane)),
                                 TabClick::Close => actions.push(Action::CloseTab(pane)),
@@ -2216,7 +2420,7 @@ impl App {
                         let plus = icons::button(ui, Icon::Plus, tr("Open a panel"), false, &p);
                         egui::Popup::menu(&plus).show(|ui| {
                             ui.set_min_width(250.0);
-                            launcher(ui, actions, &p);
+                            launcher(ui, actions, &p, self.terminal_open.then_some(id.as_str()));
                         });
                     });
                 });
@@ -2225,7 +2429,7 @@ impl App {
             if !self.any_open() {
                 ui.add_space((ui.available_height() / 3.0 - 60.0).max(10.0));
                 ui.vertical_centered(|ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(260.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| launcher(ui, actions, &p));
+                    ui.allocate_ui_with_layout(egui::vec2(260.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| launcher(ui, actions, &p, self.terminal_open.then_some(id.as_str())));
                 });
                 return;
             }
@@ -2344,14 +2548,15 @@ impl App {
         let id = id.to_string();
         let Some(t) = self.state.thread(&id) else { return };
         // a thread that connected after the panel was opened gets its shell now
-        if t.live && t.terminal.is_none() && t.terminal_error.is_none() {
+        if t.live && t.terminals.is_empty() && t.terminal_error.is_none() {
             let thread = id.clone();
             self.start_terminal(&thread);
         }
         let Some(t) = self.state.thread(&id) else { return };
         let p = theme::pal(ui);
         {
-            let Some(term) = &t.terminal else {
+            let active = t.active_term.as_deref().and_then(|a| t.terminals.iter().find(|x| x.id == a)).or_else(|| t.terminals.last());
+            let Some(term) = active else {
                 ui.add_space(8.0);
                 let msg = match (&t.terminal_error, t.live) {
                     (Some(e), _) => trf("Cannot open a terminal: {}", &[e]),
@@ -2361,11 +2566,13 @@ impl App {
                 ui.label(RichText::new(msg).weak());
                 return;
             };
-            for o in terminal::show(ui, term, p.bg, p.text, p.accent, ui.visuals().dark_mode) {
+            // the terminal keeps its own slate look, whatever the window's theme
+            let _ = &p;
+            for o in terminal::show(ui, term, crate::termview::BG, crate::termview::FG, crate::termview::SELECTION, true) {
                 actions.push(match o {
                     terminal::Out::Input(data) => Action::TermInput { thread: id.clone(), id: term.id.clone(), data },
                     terminal::Out::Resize { cols, rows } => Action::TermResize { thread: id.clone(), id: term.id.clone(), cols, rows },
-                    terminal::Out::Restart => Action::TermRestart(id.clone()),
+                    terminal::Out::Restart => Action::TermRestart(id.clone(), term.id.clone()),
                 });
             }
         }
@@ -3376,16 +3583,22 @@ impl App {
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         // the agent's guess at the next message shows in the empty box; Tab takes it
         let suggestion = if busy || !self.draft.text.is_empty() { None } else { self.state.thread(id).and_then(|t| t.suggestion.clone()) };
-        if focused && suggestion.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+        // Tab never leaves the box (`lock_focus` below) and never types a tab: it only takes the suggestion
+        let tab = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+        if tab && suggestion.is_some() {
             self.draft.text = suggestion.clone().unwrap_or_default();
             if let Some(t) = self.state.thread_mut(id) {
                 t.suggestion = None;
             }
-            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), box_id) {
-                let end = egui::text::CCursor::new(self.draft.text.chars().count());
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-                st.store(ui.ctx(), box_id);
-            }
+            // egui moves focus on Tab before we see the key: take it back, with the cursor after the text
+            let mut st = egui::TextEdit::load_state(ui.ctx(), box_id).unwrap_or_default();
+            let end = egui::text::CCursor::new(self.draft.text.chars().count());
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            st.store(ui.ctx(), box_id);
+            ui.memory_mut(|m| m.request_focus(box_id));
+        }
+        if std::mem::take(&mut self.focus_box) {
+            ui.memory_mut(|m| m.request_focus(box_id));
         }
         let stroke = egui::Stroke::new(1.0, if focused { p.weak.gamma_multiply(0.45) } else { p.line });
         let mut go = enter;
@@ -3491,6 +3704,36 @@ impl App {
                 self.gave_up.remove(id);
             }
         }
+        // passing problems of this thread: counted, and gone after a while
+        {
+            const ALERT_TTL: Duration = Duration::from_secs(10);
+            const FADE: Duration = Duration::from_millis(800);
+            let mut shown: Vec<(String, u32, f32)> = Vec::new();
+            let mut next: Option<Duration> = None;
+            if let Some(t) = self.state.thread_mut(id) {
+                t.alerts.retain(|a| a.at.elapsed() < ALERT_TTL);
+                for a in &t.alerts {
+                    let left = ALERT_TTL.saturating_sub(a.at.elapsed());
+                    // the last moments fade out; while one is fading the screen keeps redrawing
+                    let opacity = (left.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
+                    shown.push((a.text.clone(), a.count, opacity));
+                    let wake = if left <= FADE { Duration::from_millis(16) } else { left - FADE };
+                    next = Some(next.map_or(wake, |n| n.min(wake)));
+                }
+            }
+            for (text, count, opacity) in shown {
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_opacity(opacity);
+                    ui.add_space(16.0);
+                    let label = if count > 1 { format!("{}  ×{count}", tr(&text)) } else { tr(&text).to_string() };
+                    ui.label(RichText::new(label).size(13.0).color(p.bad));
+                });
+                ui.add_space(4.0);
+            }
+            if let Some(n) = next {
+                ui.ctx().request_repaint_after(n);
+            }
+        }
         let problem = self.voice_error.as_ref().map(|e| trf("Voice input failed: {}", &[tr(e)])).or_else(|| self.paste_error.as_ref().map(|e| trf("Could not use the pasted image: {}", &[tr(e)])));
         if let Some(text) = problem {
             let perm = self.voice_error.as_deref().is_some_and(crate::voice::is_permission_problem);
@@ -3518,7 +3761,14 @@ impl App {
             }
             ui.add_space(6.0);
         }
-        let boxed = egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(if self.composer_multi || !self.draft.images.is_empty() { Margin { left: 14, right: 12, top: 14, bottom: 8 } } else { Margin { left: 8, right: 8, top: 6, bottom: 6 } }).show(ui, |ui| {
+        // the file open in the editor, offered as a dashed chip above the text (as VS Code does)
+        let open_file: Option<std::path::PathBuf> = if self.state.code_mode && !self.state.scm_mode {
+            self.code.tabs.get(self.code.active).map(|t| t.path.clone()).filter(|f| !self.draft.files.contains(f))
+        } else {
+            None
+        };
+        let has_chips = open_file.is_some() || !self.draft.files.is_empty();
+        let boxed = egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(22).inner_margin(if self.composer_multi || !self.draft.images.is_empty() || has_chips { Margin { left: 14, right: 12, top: 14, bottom: 8 } } else { Margin { left: 8, right: 8, top: 6, bottom: 6 } }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // pictures still being prepared are picked up here; a failed one leaves a note
             let mut failed = Vec::new();
@@ -3532,6 +3782,62 @@ impl App {
             for (n, e) in failed.into_iter().rev() {
                 self.draft.images.remove(n);
                 self.paste_error = Some(e);
+            }
+            if has_chips {
+                let mut remove: Option<usize> = None;
+                let mut add: Option<std::path::PathBuf> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    let files = self.draft.files.clone();
+                    let offered = open_file.iter().map(|f| (f, false)).chain(files.iter().map(|f| (f, true)));
+                    for (n, (f, attached)) in offered.enumerate() {
+                        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let galley = ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(13.5), p.text);
+                        let size = egui::vec2(8.0 + 14.0 + 6.0 + 16.0 + 6.0 + galley.size().x + 10.0, 26.0);
+                        let (rect, chip) = ui.allocate_exact_size(size, egui::Sense::click());
+                        let tip = if attached { tr("Remove file") } else { tr("Add file to chat") };
+                        let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\n{tip}", f.display()));
+                        if chip.hovered() {
+                            ui.painter().rect_filled(rect, 6, p.bubble);
+                        }
+                        let r = rect.shrink(0.5);
+                        if attached {
+                            ui.painter().rect_stroke(r, 6, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+                        } else {
+                            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                            ui.painter().add(egui::Shape::dashed_line(&pts, egui::Stroke::new(1.0, p.line), 3.0, 3.0));
+                        }
+                        let lead = egui::Rect::from_center_size(egui::pos2(rect.left() + 15.0, rect.center().y), egui::vec2(14.0, 14.0));
+                        if attached {
+                            let c = lead.center();
+                            let st = egui::Stroke::new(1.4, p.weak);
+                            for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
+                                ui.painter().line_segment([c - d * 4.0, c + d * 4.0], st);
+                            }
+                        } else {
+                            icons::paint(ui.painter(), Icon::Plus, lead, p.weak);
+                        }
+                        crate::code::paint_file_icon(ui.painter(), &name, egui::pos2(rect.left() + 36.0, rect.center().y), p);
+                        ui.painter().galley(egui::pos2(rect.left() + 50.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+                        if chip.clicked() {
+                            if attached {
+                                remove = Some(n - usize::from(open_file.is_some()));
+                            } else {
+                                add = Some(f.clone());
+                            }
+                        }
+                    }
+                });
+                if let Some(n) = remove {
+                    if n < self.draft.files.len() {
+                        self.draft.files.remove(n);
+                    }
+                }
+                if let Some(f) = add {
+                    self.draft.files.push(f);
+                    self.focus_box = true;
+                }
+                ui.add_space(6.0);
             }
             if !self.draft.images.is_empty() {
                 let mut remove = None;
@@ -3665,7 +3971,7 @@ impl App {
                 ui.allocate_ui_with_layout(egui::vec2(width, 200.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     // no minimum height: a scroll area would keep 64px even for one line
                     egui::ScrollArea::vertical().id_salt(("composer-scroll", id)).max_height(200.0).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| {
-                        let mut edit = egui::TextEdit::multiline(text).id(box_id).frame(egui::Frame::NONE).margin(margin).desired_rows(1).desired_width(f32::INFINITY).hint_text(hint.clone());
+                        let mut edit = egui::TextEdit::multiline(text).id(box_id).frame(egui::Frame::NONE).margin(margin).desired_rows(1).desired_width(f32::INFINITY).lock_focus(true).hint_text(hint.clone());
                         if let Some(h) = fixed_h {
                             edit = edit.min_size(egui::vec2(width, h)).align(egui::Align2::LEFT_CENTER);
                         }
@@ -4092,6 +4398,37 @@ impl App {
                                         self.dirty = true;
                                     }
                                 }
+                                "Agents" => {
+                                    let mut on = if self.state.agent_app { "on" } else { "off" }.to_string();
+                                    setting_row(ui, &p, tr("Let agents operate the app"), tr("The agent can look at the window (the thread, panes, project and open files), switch panes and threads, open project files in the editor and fill the message box. It cannot send messages, change settings or delete anything. On by default."), |ui| {
+                                        segmented(ui, &p, &mut on, &[("off", tr("Off")), ("on", tr("On"))]);
+                                    });
+                                    if (on == "on") != self.state.agent_app {
+                                        self.state.agent_app = on == "on";
+                                        crate::local::set_agent_app(self.state.agent_app);
+                                        self.dirty = true;
+                                    }
+                                    let mut web = if self.state.agent_http { "on" } else { "off" }.to_string();
+                                    setting_row(ui, &p, tr("Let agents make network requests"), tr("The agent can send web requests from this computer (to your servers, your intranet, any site) and read the answers. The first request to each host asks; anything that changes data always asks. On by default."), |ui| {
+                                        segmented(ui, &p, &mut web, &[("off", tr("Off")), ("on", tr("On"))]);
+                                    });
+                                    if (web == "on") != self.state.agent_http {
+                                        self.state.agent_http = web == "on";
+                                        crate::local::set_agent_http(self.state.agent_http);
+                                        self.dirty = true;
+                                    }
+                                }
+                                "Terminal" => {
+                                    let mut on = if self.state.agent_terminal { "on" } else { "off" }.to_string();
+                                    setting_row(ui, &p, tr("Let agents use the terminal"), tr("The agent can read the terminal panel and type into it, press keys and wait for output, to drive ssh, vim, a REPL or a dev server with you. Every typing asks you first, and you can step in at any time. On by default."), |ui| {
+                                        segmented(ui, &p, &mut on, &[("off", tr("Off")), ("on", tr("On"))]);
+                                    });
+                                    if (on == "on") != self.state.agent_terminal {
+                                        self.state.agent_terminal = on == "on";
+                                        crate::local::set_agent_terminal(self.state.agent_terminal);
+                                        self.dirty = true;
+                                    }
+                                }
                                 "Editor" => {
                                     let mut on = if self.state.inline_suggest { "on" } else { "off" }.to_string();
                                     setting_row(ui, &p, tr("Predict code with the agent"), tr("Greys in the code the agent expects after the caret while you type; Tab takes it, Esc dismisses it. Needs a connected agent, and sends the code around the caret to it."), |ui| {
@@ -4337,11 +4674,13 @@ struct SettingsPage {
     group: u8,
 }
 
-const SETTINGS_PAGES: [SettingsPage; 4] = [
-    SettingsPage { title: "Connections", hint: "", icon: Icon::Terminal, group: 1 },
-    SettingsPage { title: "Appearance", hint: "", icon: Icon::Sidebar, group: 2 },
-    SettingsPage { title: "Editor", hint: "", icon: Icon::Diff, group: 2 },
-    SettingsPage { title: "Language", hint: "", icon: Icon::Gear, group: 2 },
+const SETTINGS_PAGES: [SettingsPage; 6] = [
+    SettingsPage { title: "Connections", hint: "", icon: Icon::Link, group: 1 },
+    SettingsPage { title: "Appearance", hint: "", icon: Icon::Palette, group: 2 },
+    SettingsPage { title: "Editor", hint: "", icon: Icon::Code, group: 2 },
+    SettingsPage { title: "Terminal", hint: "", icon: Icon::Terminal, group: 2 },
+    SettingsPage { title: "Agents", hint: "", icon: Icon::Sparkle, group: 2 },
+    SettingsPage { title: "Language", hint: "", icon: Icon::Translate, group: 2 },
 ];
 
 /// One setting: title and description on the left, its control on the right, a hairline below.
@@ -4461,7 +4800,7 @@ fn tab(ui: &mut egui::Ui, icon: Icon, label: &str, active: bool, p: &theme::Pale
 }
 
 /// The list of panels that can be opened, each with its shortcut.
-fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
+fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, new_shell: Option<&str>) {
     for (pane, icon, label, keys) in [
         (Pane::Changes, Icon::Diff, "Changes", "Cmd+Shift+D"),
         (Pane::Browser, Icon::Globe, "Browser", "Cmd+Shift+B"),
@@ -4480,7 +4819,11 @@ fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
         ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr(label), egui::FontId::proportional(15.0), p.text);
         ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(12.0), p.weak);
         if resp.clicked() {
-            actions.push(Action::OpenTab(pane));
+            // another shell when the panel already has one: that is what "+" is for
+            match (pane, new_shell) {
+                (Pane::Terminal, Some(thread)) => actions.push(Action::NewTerminal(thread.to_string())),
+                _ => actions.push(Action::OpenTab(pane)),
+            }
             ui.close();
         }
     }
@@ -5405,6 +5748,12 @@ fn lightbox(ctx: &egui::Context, id: egui::Id, tex: &egui::TextureHandle) -> boo
 fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32, undone: &std::collections::HashSet<String>) {
     match item {
         Item::User(t) => {
+            // the pictures are shown above the bubble: the "[Image #n]" marks stay in the text but are not drawn
+            let shown = t.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
+            let t = &shown;
+            if t.trim().is_empty() {
+                return;
+            }
             // the bubble hugs its text and sits at the right edge; the text is a label, so it can be selected
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 ui.scope(|ui| {

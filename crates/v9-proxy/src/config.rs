@@ -31,6 +31,8 @@ pub struct Config {
     pub collab: bool,
     /// Offer agents the client's project folder through the v9-workspace tools.
     pub workspace: bool,
+    /// Let client sessions use the agents' own file and shell tools, which run on the proxy's machine.
+    pub host_tools: bool,
     pub collab_approve: bool,
     pub collab_timeout_secs: u64,
     pub max_depth: u32,
@@ -100,6 +102,8 @@ OPTIONS (each also readable from an env var):
                             always accepted)                              [V9_ALLOW]
     --no-collab             do not offer agents the v9 collaboration tools [V9_NO_COLLAB]
     --no-workspace          do not let agents reach the client's project folder [V9_NO_WORKSPACE]
+    --host-tools            UNSAFE: let clients use the agents' own shell and file tools, which
+                            run on THIS machine (default: locked down)  [V9_HOST_TOOLS]
     --collab-approve        let delegated agents run tools without asking  [V9_COLLAB_APPROVE]
     --collab-timeout <SEC>  give up on a delegated prompt after this long (default 600)
     --max-depth <N>         how many agents may delegate in a row (default 2)
@@ -130,6 +134,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
             }
             "--no-workspace" => {
                 flags.push("no_workspace");
+                continue;
+            }
+            "--host-tools" => {
+                flags.push("host_tools");
                 continue;
             }
             "--collab-approve" => {
@@ -209,6 +217,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         allow,
         collab: !flag("no_collab", "V9_NO_COLLAB"),
         workspace: !flag("no_workspace", "V9_NO_WORKSPACE"),
+        host_tools: flag("host_tools", "V9_HOST_TOOLS"),
         collab_approve: flag("collab_approve", "V9_COLLAB_APPROVE"),
         collab_timeout_secs: num("collab_timeout", "V9_COLLAB_TIMEOUT", 600)?,
         max_depth: num("max_depth", "V9_MAX_DEPTH", 2)? as u32,

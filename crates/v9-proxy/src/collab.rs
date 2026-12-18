@@ -204,12 +204,20 @@ impl Collab {
         let run = async {
             let rpc = |e: RpcError| e.to_string();
             client.request("initialize", acp::initialize_params("v9-collab", env!("CARGO_PKG_VERSION"))).await.map_err(rpc)?;
-            let dir = cwd.map(String::from).unwrap_or_else(|| self.cfg.agent_cwd());
+            let sealed = matches!(target.kind, Kind::Local { .. }) && !self.cfg.host_tools;
+            let dir = cwd.filter(|_| !sealed).map(String::from).unwrap_or_else(|| self.cfg.agent_cwd());
             let mut servers = Vec::new();
             if self.cfg.collab && depth < self.cfg.max_depth {
                 servers.push(self.mcp_entry(depth + 1));
             }
-            let session = client.request("session/new", acp::new_session_params(&dir, servers)).await.map_err(rpc)?;
+            let mut new = acp::new_session_params(&dir, servers);
+            // a delegated agent that runs here gets no shell or file tools of this machine either
+            if sealed {
+                if let Some(p) = new.as_object_mut() {
+                    crate::workspace::lock_down(p);
+                }
+            }
+            let session = client.request("session/new", new).await.map_err(rpc)?;
             let session_id = session["sessionId"].as_str().ok_or("the agent returned no session id")?.to_string();
             client.request("session/prompt", acp::prompt_params(&session_id, prompt)).await.map_err(rpc)?;
             Ok::<_, String>(())

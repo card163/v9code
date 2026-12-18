@@ -1,5 +1,8 @@
 //! V9 Code desktop client: state and logic live here so they can be tested without a window.
 
+pub mod agenthttp;
+pub mod agentterm;
+pub mod appctl;
 pub mod attach;
 pub mod check;
 pub mod code;

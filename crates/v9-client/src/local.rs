@@ -21,6 +21,37 @@ use v9_core::rpc::RpcError;
 use crate::model::Event;
 use crate::runtime::Emit;
 
+/// Where a chat (a thread with no project) works: a folder of its own, so the agent still gets the
+/// computer's tools (commands, terminals, app control) instead of none.
+pub fn chat_dir() -> String {
+    let dir = dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(".v9").join("chat");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.to_string_lossy().into_owned()
+}
+
+/// What an agent should know about this computer before it works on it: the system, the shell its
+/// terminals start, the folders, and what the user has allowed it to use.
+pub fn computer_info(cwd: &str) -> Value {
+    let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+    let shell = if cfg!(windows) { std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()) } else { std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()) };
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    json!({
+        "os": os,
+        "arch": std::env::consts::ARCH,
+        "shell": shell,
+        "home": home,
+        "folder": cwd,
+        "terminal": agent_terminal(),
+        "app": agent_app(),
+        "http": agent_http(),
+    })
+}
+
 /// The project folder when there is one: an existing directory that is not the filesystem root.
 pub fn workspace(cwd: &str) -> Option<PathBuf> {
     let p = Path::new(cwd);
@@ -307,9 +338,81 @@ struct Term {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// What the screen shows, kept here as well so an agent can read it without the window.
+    screen: Arc<Mutex<vt100::Parser>>,
+    /// Whether its output goes to the window's terminal panel. An agent's own terminals run unseen until it shows one.
+    visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Shells the user types into, as PTYs on this computer. They die with the thread's connection.
+/// Whether agents may read and type into the terminal panel (Settings; off by default).
+static AGENT_TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_agent_terminal(on: bool) {
+    AGENT_TERMINAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The shell in front in each thread's terminal panel (`None`: the panel is not showing a terminal),
+/// kept by the window so an agent knows which terminal the user is looking at.
+static PANEL_FRONT: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+
+pub fn set_panel_front(thread: &str, id: Option<String>) {
+    let mut m = PANEL_FRONT.lock().unwrap();
+    let m = m.get_or_insert_with(HashMap::new);
+    if m.get(thread) != Some(&id) {
+        m.insert(thread.to_string(), id);
+    }
+}
+
+pub fn panel_front(thread: &str) -> Option<String> {
+    PANEL_FRONT.lock().unwrap().as_ref()?.get(thread)?.clone()
+}
+
+/// Whether agents may operate the app's window (Settings; off by default).
+static AGENT_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_agent_app(on: bool) {
+    AGENT_APP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn agent_app() -> bool {
+    AGENT_APP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether agents may make network requests from this computer (Settings; off by default).
+static AGENT_HTTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_agent_http(on: bool) {
+    AGENT_HTTP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn agent_http() -> bool {
+    AGENT_HTTP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn agent_terminal() -> bool {
+    AGENT_TERMINAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn grid(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n.max(1)).unwrap()
+}
+
+/// Each thread's shells. They belong to the thread, not to the agent session working in it, so
+/// switching agents or reconnecting does not close a terminal the user has logged in to.
+static THREAD_SHELLS: Mutex<Option<HashMap<String, Arc<Shells>>>> = Mutex::new(None);
+
+pub fn shells_for(thread: &str) -> Arc<Shells> {
+    THREAD_SHELLS.lock().unwrap().get_or_insert_with(HashMap::new).entry(thread.to_string()).or_default().clone()
+}
+
+/// The thread is gone: its shells close with it.
+pub fn drop_shells(thread: &str) {
+    if let Some(m) = THREAD_SHELLS.lock().unwrap().as_mut() {
+        m.remove(thread);
+    }
+}
+
+/// Shells the user types into, as PTYs on this computer. They die with their thread.
 #[derive(Default)]
 pub struct Shells {
     terms: Arc<Mutex<HashMap<String, Term>>>,
@@ -323,6 +426,15 @@ impl Shells {
 
     /// Starts the user's shell in `cwd` and reports its output and exit as events of `thread`.
     pub(crate) fn open(&self, thread: &str, cwd: &Path, cols: u16, rows: u16, emit: Emit) -> Result<String, String> {
+        self.open_with(thread, cwd, cols, rows, emit, true)
+    }
+
+    /// A shell for an agent: it works unseen, and shows in the panel only when asked to.
+    pub(crate) fn open_hidden(&self, thread: &str, cwd: &Path, cols: u16, rows: u16, emit: Emit) -> Result<String, String> {
+        self.open_with(thread, cwd, cols, rows, emit, false)
+    }
+
+    fn open_with(&self, thread: &str, cwd: &Path, cols: u16, rows: u16, emit: Emit, visible: bool) -> Result<String, String> {
         let pair = native_pty_system().openpty(Self::size(cols, rows)).map_err(|e| format!("cannot open a terminal: {e}"))?;
         let cwd = start_dir(cwd);
         let mut last = String::from("no shell found");
@@ -350,8 +462,12 @@ impl Shells {
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
         let id = format!("t{}", self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
         let killer = child.clone_killer();
-        self.terms.lock().unwrap().insert(id.clone(), Term { master: pair.master, writer, killer });
+        let shown = Arc::new(std::sync::atomic::AtomicBool::new(visible));
+        let size = Self::size(cols, rows);
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(grid(size.rows), grid(size.cols), 1000)));
+        self.terms.lock().unwrap().insert(id.clone(), Term { master: pair.master, writer, killer, screen: screen.clone(), visible: shown.clone() });
         let (tid, thread, terms) = (id.clone(), thread.to_string(), self.terms.clone());
+        let shown_in_reader = shown.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             // Windows ConPTY asks "where is the cursor?" (ESC[6n) on start and withholds the shell's
@@ -370,11 +486,19 @@ impl Shells {
                         let _ = t.writer.write_all(b"\x1b[1;1R").and_then(|_| t.writer.flush());
                     }
                 }
-                emit.event(Event::TermOutput { thread: thread.clone(), id: tid.clone(), data: buf[..n].to_vec() });
+                // the screen stays locked until the output is sent, so showing the shell never doubles a chunk
+                let mut guard = screen.lock().unwrap();
+                guard.process(&buf[..n]);
+                if shown_in_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                    emit.event(Event::TermOutput { thread: thread.clone(), id: tid.clone(), data: buf[..n].to_vec() });
+                }
+                drop(guard);
             }
             let code = child.wait().map(|s| s.exit_code() as i64).unwrap_or(1);
             terms.lock().unwrap().remove(&tid);
-            emit.event(Event::TermExit { thread, id: tid, code });
+            if shown_in_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                emit.event(Event::TermExit { thread, id: tid, code });
+            }
         });
         Ok(id)
     }
@@ -387,8 +511,56 @@ impl Shells {
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) {
         if let Some(t) = self.terms.lock().unwrap().get(id) {
-            let _ = t.master.resize(Self::size(cols, rows));
+            let size = Self::size(cols, rows);
+            let _ = t.master.resize(size);
+            t.screen.lock().unwrap().set_size(grid(size.rows), grid(size.cols));
         }
+    }
+
+    /// Closes the shells nobody sees: the ones an earlier agent session started for itself. A new
+    /// session does not know them, and the user cannot reach them.
+    pub fn close_hidden(&self) {
+        let hidden: Vec<String> = self.terms.lock().unwrap().iter().filter(|(_, t)| !t.visible.load(std::sync::atomic::Ordering::Relaxed)).map(|(k, _)| k.clone()).collect();
+        for id in hidden {
+            self.close(&id);
+        }
+    }
+
+    /// Whether the shell's output goes to the panel.
+    pub fn is_visible(&self, id: &str) -> bool {
+        self.terms.lock().unwrap().get(id).is_some_and(|t| t.visible.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The running shells, oldest first.
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.terms.lock().unwrap().keys().cloned().collect();
+        ids.sort_by_key(|k| k[1..].parse::<u64>().unwrap_or(0));
+        ids
+    }
+
+    /// Whether the shell is still running.
+    pub fn alive(&self, id: &str) -> bool {
+        self.terms.lock().unwrap().contains_key(id)
+    }
+
+    /// Starts or stops sending the shell's output to the panel. Returns what the screen shows now, as
+    /// bytes that draw it again, with its size, so a panel that has never seen the shell can catch up.
+    pub fn set_visible(&self, id: &str, on: bool) -> Option<(Vec<u8>, u16, u16, bool)> {
+        let terms = self.terms.lock().unwrap();
+        let t = terms.get(id)?;
+        let screen = t.screen.lock().unwrap();
+        let (rows, cols) = screen.screen().size();
+        let snapshot = screen.screen().state_formatted().into_bytes();
+        let was = t.visible.swap(on, std::sync::atomic::Ordering::Relaxed);
+        Some((snapshot, rows.get(), cols.get(), was))
+    }
+
+    /// The text on the screen with trailing blank lines cut, and the cursor's (row, column).
+    pub fn read(&self, id: &str) -> Option<(String, (u16, u16))> {
+        let terms = self.terms.lock().unwrap();
+        let screen = terms.get(id)?.screen.lock().unwrap();
+        let text = screen.screen().contents();
+        Some((text.trim_end().to_string(), screen.screen().cursor_position()))
     }
 
     pub fn close(&self, id: &str) {
@@ -409,6 +581,7 @@ impl Drop for Shells {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn dir(name: &str) -> PathBuf {

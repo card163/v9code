@@ -62,6 +62,29 @@ agents whose built-in tools cannot be switched off (Codex keeps its own shell on
 If a client's path does not exist on the proxy's machine, the proxy starts the agent in its own `--cwd`
 instead; the agent still edits the client's files through the methods above.
 
+### The terminal panel as an agent tool
+
+With **Settings > Terminal > Let agents use the terminal** on (off by default), the proxy's `terminal` tool lets the agent
+read the panel's screen, type into it, press keys (`Enter`, `Ctrl+C`, arrows …) and wait for output or for a text to appear,
+so it can drive `ssh`, `vim`, a REPL or a dev server together with you. The shell is the one you see and can type in at any
+time. Every `send` / `key` shows a question first (*Allow*, *Allow for this thread*, *Deny*). For one-off commands the agent
+keeps using `run_command`.
+
+### Lock-down (the client cannot reach the proxy's machine)
+
+A client is not trusted with the proxy's machine. For agents that run on the proxy, every session is sealed
+unless the operator passes `--host-tools`:
+
+- The agent's own file and shell tools are off (`Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` … are both left out of `tools` and put in
+  `disallowedTools`), whether or not the client has a project folder. Only the client's computer is reachable, through `v9-workspace`.
+- The client's `_meta` is dropped (it carries the agent's options: tools, permission mode, hooks, env).
+- Client-supplied stdio `mcpServers` are dropped (they are command lines); only HTTP/SSE servers stay.
+- The agent starts in the proxy's `--cwd`, never in a directory the client names. Delegated agents get the same treatment.
+- The proxy's `V9_TOKEN`, `V9_AGENT` and `V9_AGENTS_FILE` are removed from the agent's environment.
+
+Not covered: agents whose built-in shell cannot be switched off over ACP (Codex). Run those in a container or as an
+unprivileged user, or do not offer them to untrusted clients.
+
 ### Resuming threads
 
 A thread remembers its ACP session id (in `~/.v9/state.json`). After a restart, the next message reconnects and
@@ -144,3 +167,12 @@ The client speaks English and Chinese. With no choice saved it follows the syste
 Push a tag like `v0.0.5` and the `Release` workflow builds the client and the proxy for macOS (Apple silicon and Intel), Linux and Windows and publishes them as a GitHub release. Run it by hand from the Actions tab (with the tag) to add platforms to an existing release.
 
 macOS builds are signed with a Developer ID certificate and notarized when these repository secrets are set (the same ones the V8 project uses): `APPLE_CERTIFICATE` (base64 of the `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`. Without them the macOS build is left unsigned.
+
+## Network requests as an agent tool
+
+The `http` tool makes an HTTP(S) request from the **client's** computer, never from the proxy machine, so
+an agent can reach the user's servers, intranet and local dev servers, or find the user's own public IP.
+It is off until the user turns on *Settings > Agents > Let agents make network requests*. The first request to
+each host asks, and a request that changes something (anything but GET and HEAD) always asks; addresses on the
+user's own machine or network are marked in the question. Same-host redirects are followed, a redirect to another
+host is reported instead, bodies are cut at 1 MB, and only http and https addresses are accepted.

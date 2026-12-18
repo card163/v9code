@@ -155,11 +155,11 @@ fn a_remote_proxy_opens_a_session_switches_choices_and_runs_a_shell() {
     }
 
     backend.send(Cmd::TermOpen { thread: thread.clone(), cols: 80, rows: 24 });
-    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.is_some());
-    let id = state.thread(&thread).unwrap().terminal.as_ref().unwrap().id.clone();
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminals.len() == 1);
+    let id = state.thread(&thread).unwrap().terminals.first().unwrap().id.clone();
     backend.send(Cmd::TermInput { thread: thread.clone(), id, data: b"echo remote-$(hostname)-ok\n".to_vec() });
-    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.as_ref().unwrap().parser.lock().unwrap().screen().contents().contains("-ok\n"));
-    let screen = state.thread(&thread).unwrap().terminal.as_ref().unwrap().parser.lock().unwrap().screen().contents();
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminals.first().unwrap().parser.lock().unwrap().screen().contents().contains("-ok\n"));
+    let screen = state.thread(&thread).unwrap().terminals.first().unwrap().parser.lock().unwrap().screen().contents();
     println!("shell: {}", screen.lines().filter(|l| l.contains("remote-")).last().unwrap_or(""));
 
     backend.send(Cmd::Checkpoints { thread: thread.clone() });

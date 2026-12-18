@@ -21,11 +21,13 @@ pub enum Out {
 }
 
 type Cell = (u16, u16); // (row, col) in the visible grid
+/// A place in the text, counted from the oldest line kept: it stays put while the view scrolls.
+type Abs = (i64, u16);
 
 #[derive(Clone, Default)]
 struct View {
-    anchor: Option<Cell>,
-    head: Cell,
+    anchor: Option<Abs>,
+    head: Abs,
     /// Fractional rows of wheel movement not yet applied.
     wheel: f32,
     /// Cell and button of a mouse button held for a full-screen program.
@@ -35,13 +37,27 @@ struct View {
 }
 
 impl View {
-    fn selection(&self) -> Option<(Cell, Cell)> {
+    fn selection(&self) -> Option<(Abs, Abs)> {
         let a = self.anchor?;
         Some(if a <= self.head { (a, self.head) } else { (self.head, a) })
     }
 }
 
-const PAD: Vec2 = Vec2::new(2.0, 4.0);
+const PAD: Vec2 = Vec2::new(10.0, 8.0);
+
+/// One row's cells `from..=to` as text, trimmed on the right, and whether the program wrapped it.
+fn row_text(screen: &vt100::Screen, row: u16, from: u16, to: u16) -> (String, bool) {
+    let (_, cols) = screen.size();
+    let mut line = String::new();
+    for col in from..=to.min(cols.get() - 1) {
+        match screen.cell(row, col) {
+            Some(c) if c.is_wide_continuation() => {}
+            Some(c) if c.has_contents() => line.push_str(c.contents()),
+            _ => line.push(' '),
+        }
+    }
+    (line.trim_end().to_string(), screen.row_wrapped(row))
+}
 
 /// Text of the selected cells: rows are trimmed on the right and joined by newlines, except
 /// where the program wrapped a long line.
@@ -51,19 +67,35 @@ pub fn selection_text(screen: &vt100::Screen, (a, b): (Cell, Cell)) -> String {
     for row in a.0..=b.0 {
         let from = if row == a.0 { a.1 } else { 0 };
         let to = if row == b.0 { b.1 } else { cols.get() - 1 };
-        let mut line = String::new();
-        for col in from..=to.min(cols.get() - 1) {
-            match screen.cell(row, col) {
-                Some(c) if c.is_wide_continuation() => {}
-                Some(c) if c.has_contents() => line.push_str(c.contents()),
-                _ => line.push(' '),
-            }
-        }
-        out.push_str(line.trim_end());
-        if row != b.0 && !screen.row_wrapped(row) {
+        let (line, wrapped) = row_text(screen, row, from, to);
+        out.push_str(&line);
+        if row != b.0 && !wrapped {
             out.push('\n');
         }
     }
+    out
+}
+
+/// The same for a selection that may reach into the scrollback: each line is brought on screen in
+/// turn, and the view is put back where it was.
+pub fn history_text(parser: &mut vt100::Parser, (a, b): (Abs, Abs)) -> String {
+    let saved = parser.screen().scrollback();
+    let len = parser.screen().scrollback_len() as i64;
+    let cols = parser.screen().size().1.get();
+    let mut out = String::new();
+    for line in a.0.max(0)..=b.0 {
+        parser.screen_mut().set_scrollback((len - line).max(0) as usize);
+        let base = len - parser.screen().scrollback() as i64;
+        let row = (line - base).clamp(0, u16::MAX as i64) as u16;
+        let from = if line == a.0 { a.1 } else { 0 };
+        let to = if line == b.0 { b.1 } else { cols - 1 };
+        let (text, wrapped) = row_text(parser.screen(), row, from, to);
+        out.push_str(&text);
+        if line != b.0 && !wrapped {
+            out.push('\n');
+        }
+    }
+    parser.screen_mut().set_scrollback(saved);
     out
 }
 
@@ -131,7 +163,11 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
     let avail = ui.available_size();
     let cols = (((avail.x - PAD.x * 2.0) / cell.x).floor().max(10.0)) as u16;
     let rows = (((avail.y - PAD.y * 2.0) / cell.y).floor().max(3.0)) as u16;
-    let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+    // an id of its own: an automatic one counts the widgets drawn before this one, so anything that
+    // appears above it (a banner, a scrollbar) would change the id and drop the keyboard focus
+    let widget_id = ui.scope_id().with(("v9-terminal-widget", &term.id));
+    let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+    let resp = ui.interact(rect, widget_id, Sense::click_and_drag());
     let state_id = ui.scope_id().with(("v9-terminal", &term.id));
     let mut view: View = ui.data_mut(|d| d.get_temp(state_id)).unwrap_or_default();
     if !view.seen {
@@ -143,12 +179,12 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
     }
     let focused = resp.has_focus();
     ui.painter().rect_filled(rect, 0.0, bg);
-    let selection = accent.gamma_multiply(0.32);
+    let selection = accent.gamma_multiply(0.35);
 
     let mut parser = term.parser.lock().unwrap();
     let (cur_rows, cur_cols) = parser.screen().size();
     if (cur_rows.get(), cur_cols.get()) != (rows, cols) && term.exit.is_none() {
-        parser.set_size(std::num::NonZeroU16::new(rows).unwrap(), std::num::NonZeroU16::new(cols).unwrap());
+        term.reflow(&mut parser, rows, cols);
         out.push(Out::Resize { cols, rows });
         view.anchor = None;
     }
@@ -157,6 +193,8 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         let v = p - origin;
         (((v.y / cell.y).floor().max(0.0) as u16).min(rows - 1), ((v.x / cell.x).floor().max(0.0) as u16).min(cols - 1))
     };
+    // line numbers of the visible rows, counted from the oldest line kept
+    let base = |parser: &vt100::Parser| parser.screen().scrollback_len() as i64 - parser.screen().scrollback() as i64;
     let mode = parser.screen().mouse_protocol_mode();
     let enc = parser.screen().mouse_protocol_encoding();
     let bracketed = parser.screen().bracketed_paste();
@@ -195,7 +233,6 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
             let cur = parser.screen().scrollback();
             let next = if up { cur + n } else { cur.saturating_sub(n) };
             parser.screen_mut().set_scrollback(next);
-            view.anchor = None;
         }
     }
 
@@ -232,39 +269,81 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         }
     } else {
         view.held = None;
+        let abs = |parser: &vt100::Parser, c: Cell| -> Abs { (base(parser) + c.0 as i64, c.1) };
         if resp.drag_started_by(PointerButton::Primary) {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-                view.anchor = Some(cell_at(p));
-                view.head = cell_at(p);
+                view.anchor = Some(abs(&parser, cell_at(p)));
+                view.head = abs(&parser, cell_at(p));
             }
         } else if resp.dragged_by(PointerButton::Primary) {
             if let Some(p) = pointer {
-                view.head = cell_at(p);
+                // dragging past the top or bottom edge scrolls the history, faster the further out
+                let (over_top, over_bottom) = (rect.top() - p.y, p.y - rect.bottom());
+                if over_top > 0.0 || over_bottom > 0.0 {
+                    let n = (((over_top.max(over_bottom)) / cell.y).ceil() as usize).clamp(1, 6);
+                    let cur = parser.screen().scrollback();
+                    parser.screen_mut().set_scrollback(if over_top > 0.0 { cur + n } else { cur.saturating_sub(n) });
+                    ui.ctx().request_repaint();
+                }
+                view.head = abs(&parser, cell_at(p));
             }
         } else if resp.triple_clicked() {
             if let Some(p) = pointer {
-                let r = cell_at(p).0;
+                let r = abs(&parser, cell_at(p)).0;
                 view.anchor = Some((r, 0));
                 view.head = (r, cols - 1);
             }
         } else if resp.double_clicked() {
             if let Some(p) = pointer {
                 let (a, b) = word_at(parser.screen(), cell_at(p));
-                view.anchor = Some(a);
-                view.head = b;
+                view.anchor = Some(abs(&parser, a));
+                view.head = abs(&parser, b);
             }
         } else if resp.clicked() {
             view.anchor = None;
         }
-        // right click: copy the selection, or paste when nothing is selected
-        if resp.secondary_clicked() && term.exit.is_none() {
-            if let Some(sel) = view.selection() {
-                ui.ctx().copy_text(selection_text(parser.screen(), sel));
-                view.anchor = None;
-            } else if let Some(t) = clipboard_text() {
-                out.push(Out::Input(paste_bytes(&t, bracketed)));
+        // the right-click menu
+        let mut menu = None;
+        resp.context_menu(|ui| {
+            let has_sel = view.anchor.is_some();
+            if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::tr("Copy"))).clicked() {
+                menu = Some("copy");
+            }
+            if ui.add_enabled(term.exit.is_none(), egui::Button::new(crate::i18n::tr("Paste"))).clicked() {
+                menu = Some("paste");
+            }
+            ui.separator();
+            if ui.button(crate::i18n::tr("Select all")).clicked() {
+                menu = Some("all");
+            }
+            if ui.add_enabled(term.exit.is_none(), egui::Button::new(crate::i18n::tr("Clear"))).clicked() {
+                menu = Some("clear");
+            }
+            if menu.is_some() {
+                ui.close();
+            }
+        });
+        match menu {
+            Some("copy") => {
+                if let Some(sel) = view.selection() {
+                    ui.ctx().copy_text(history_text(&mut parser, sel));
+                }
+            }
+            Some("paste") => {
+                if let Some(t) = clipboard_text() {
+                    out.push(Out::Input(paste_bytes(&t, bracketed)));
+                    typed = true;
+                }
+            }
+            Some("all") => {
+                view.anchor = Some((0, 0));
+                view.head = (parser.screen().scrollback_len() as i64 + rows as i64 - 1, cols - 1);
+            }
+            Some("clear") => {
+                out.push(Out::Input(vec![0x0c]));
                 typed = true;
             }
+            _ => {}
         }
     }
 
@@ -274,8 +353,13 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         let events = ui.input_mut(|i| std::mem::take(&mut i.events));
         let mut keep = Vec::new();
         let mut copy_now = false;
+        // Option+letter is Meta (ESC letter) for the shell: the character macOS composes (Option+B is a
+        // "∫") must not be typed as well
+        let meta_letter = cfg!(target_os = "macos")
+            && events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if modifiers.alt && !modifiers.ctrl && !modifiers.mac_cmd && termview::is_letter(*key)));
         for e in events {
             match &e {
+                Event::Text(_) if meta_letter => {}
                 Event::Text(s) => {
                     out.push(Out::Input(s.clone().into_bytes()));
                     typed = true;
@@ -290,12 +374,34 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
                     out.push(Out::Input(paste_bytes(s, bracketed)));
                     typed = true;
                 }
-                Event::Copy | Event::Cut => {}
+                // egui-winit turns Cmd+C / Ctrl+C / Ctrl+X into these and sends no key event for them
+                Event::Copy => {
+                    if view.anchor.is_some() {
+                        copy_now = true;
+                    } else if !cfg!(target_os = "macos") {
+                        // nothing selected: Ctrl+C is the interrupt
+                        out.push(Out::Input(vec![0x03]));
+                        typed = true;
+                    }
+                }
+                Event::Cut => {
+                    if !cfg!(target_os = "macos") {
+                        out.push(Out::Input(vec![0x18]));
+                        typed = true;
+                    }
+                }
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     let has_sel = view.anchor.is_some();
                     let is_mac = cfg!(target_os = "macos");
                     if *key == Key::C && modifiers.command && (is_mac || modifiers.shift || has_sel) {
                         copy_now = true;
+                    } else if is_mac && modifiers.mac_cmd && *key == Key::A {
+                        view.anchor = Some((0, 0));
+                        view.head = (parser.screen().scrollback_len() as i64 + rows as i64 - 1, cols - 1);
+                    } else if is_mac && modifiers.mac_cmd && *key == Key::K {
+                        // clear: the shell redraws its prompt at the top
+                        out.push(Out::Input(vec![0x0c]));
+                        typed = true;
                     } else if (*key == Key::V && modifiers.command) || (*key == Key::Insert && modifiers.shift) {
                         // the Paste event that comes with it does the work; ^V would paste twice
                     } else if modifiers.ctrl && modifiers.alt && !is_mac {
@@ -317,7 +423,7 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         ui.input_mut(|i| i.events = keep);
         if copy_now {
             if let Some(sel) = view.selection() {
-                ui.ctx().copy_text(selection_text(parser.screen(), sel));
+                ui.ctx().copy_text(history_text(&mut parser, sel));
             }
         }
         // where the IME candidate window goes
@@ -337,6 +443,7 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
     let screen = parser.screen();
     let painter = ui.painter_at(rect);
     let scrolled = screen.scrollback();
+    let first_line = screen.scrollback_len() as i64 - scrolled as i64;
     let sel = view.selection();
     let cursor = (scrolled == 0 && !screen.hide_cursor() && term.exit.is_none()).then(|| screen.cursor_position());
     let block = !matches!(
@@ -348,20 +455,29 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         vt100::Color::Idx(n) => termview::indexed(n, dark),
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
     };
+    // glyphs and fills sit on whole physical pixels: fractional offsets blur the text and leave seams
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
     for row in 0..rows.min(screen.size().0.get()) {
-        let y = origin.y + row as f32 * cell.y;
+        let y = snap(origin.y + row as f32 * cell.y);
+        let row_h = snap(origin.y + (row + 1) as f32 * cell.y) - y;
         // background runs and the text runs of this row
         let mut bg_run: Option<(u16, u16, Color32)> = None;
-        let mut text_run: Option<(u16, String, Color32, bool)> = None;
+        let mut text_run: Option<(u16, String, Color32, bool, bool)> = None;
         let flush_bg = |run: &mut Option<(u16, u16, Color32)>| {
             if let Some((a, b, c)) = run.take() {
-                painter.rect_filled(Rect::from_min_size(Pos2::new(origin.x + a as f32 * cell.x, y), Vec2::new((b - a) as f32 * cell.x, cell.y)), 0.0, c);
+                let (x0, x1) = (snap(origin.x + a as f32 * cell.x), snap(origin.x + b as f32 * cell.x));
+                painter.rect_filled(Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, row_h)), 0.0, c);
             }
         };
-        let flush_text = |run: &mut Option<(u16, String, Color32, bool)>| {
-            if let Some((a, s, c, underline)) = run.take() {
-                let pos = Pos2::new(origin.x + a as f32 * cell.x, y);
+        let flush_text = |run: &mut Option<(u16, String, Color32, bool, bool)>| {
+            if let Some((a, s, c, underline, bold)) = run.take() {
+                let pos = Pos2::new(snap(origin.x + a as f32 * cell.x), y);
                 painter.text(pos, egui::Align2::LEFT_TOP, &s, font.clone(), c);
+                if bold {
+                    // the font has one weight: a second pass a hair to the right thickens it
+                    painter.text(pos + egui::vec2(0.6, 0.0), egui::Align2::LEFT_TOP, &s, font.clone(), c);
+                }
                 if underline {
                     let w = s.chars().count() as f32 * cell.x;
                     painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(w, cell.y - 1.0)], (1.0, c));
@@ -410,17 +526,20 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
             let simple = !c.is_wide() && ch.len() == 1 && !is_cursor;
             if simple {
                 match &mut text_run {
-                    Some((start, s, color, ul)) if *color == f && *ul == c.underline() && *start as usize + s.chars().count() == col as usize => s.push_str(ch),
+                    Some((start, s, color, ul, bd)) if *color == f && *ul == c.underline() && *bd == c.bold() && *start as usize + s.chars().count() == col as usize => s.push_str(ch),
                     _ => {
                         flush_text(&mut text_run);
-                        text_run = Some((col, ch.to_string(), f, c.underline()));
+                        text_run = Some((col, ch.to_string(), f, c.underline(), c.bold()));
                     }
                 }
             } else {
                 flush_text(&mut text_run);
                 if ch != " " {
-                    let pos = Pos2::new(origin.x + col as f32 * cell.x, y);
+                    let pos = Pos2::new(snap(origin.x + col as f32 * cell.x), y);
                     painter.text(pos, egui::Align2::LEFT_TOP, ch, font.clone(), f);
+                    if c.bold() {
+                        painter.text(pos + egui::vec2(0.6, 0.0), egui::Align2::LEFT_TOP, ch, font.clone(), f);
+                    }
                     if c.underline() {
                         painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(cell.x * width as f32, cell.y - 1.0)], (1.0, f));
                     }
@@ -432,9 +551,10 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         flush_text(&mut text_run);
         // selection over the row
         if let Some((a, b)) = sel {
-            if row >= a.0 && row <= b.0 {
-                let from = if row == a.0 { a.1 } else { 0 };
-                let to = if row == b.0 { b.1 } else { cols - 1 };
+            let line = first_line + row as i64;
+            if line >= a.0 && line <= b.0 {
+                let from = if line == a.0 { a.1 } else { 0 };
+                let to = if line == b.0 { b.1 } else { cols - 1 };
                 painter.rect_filled(
                     Rect::from_min_size(Pos2::new(origin.x + from as f32 * cell.x, y), Vec2::new((to + 1 - from.min(to + 1)) as f32 * cell.x, cell.y)),
                     0.0,
@@ -474,7 +594,7 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         let note = Rect::from_min_size(rect.right_top() + egui::vec2(-230.0, 6.0), Vec2::new(224.0, 26.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(note), |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("exited ({code})")).weak());
+                ui.label(egui::RichText::new(format!("exited ({code})")).color(fg.gamma_multiply(0.6)));
                 if ui.small_button(crate::i18n::tr("Restart")).clicked() {
                     out.push(Out::Restart);
                 }
@@ -532,5 +652,17 @@ mod tests {
     fn paste_wraps_only_when_asked() {
         assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
         assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
+    }
+
+    #[test]
+    fn a_selection_reaches_into_the_scrollback() {
+        let mut p = vt100::Parser::new(std::num::NonZeroU16::new(3).unwrap(), std::num::NonZeroU16::new(10).unwrap(), 100);
+        p.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        // line 0 is the oldest kept line; the view is at the bottom
+        let len = p.screen().scrollback_len() as i64;
+        assert!(len >= 3);
+        assert_eq!(history_text(&mut p, ((0, 0), (2, 4))), "one\ntwo\nthree");
+        assert_eq!(history_text(&mut p, ((1, 1), (len + 2, 2))), "wo\nthree\nfour\nfive\nsix");
+        assert_eq!(p.screen().scrollback(), 0, "the view is put back");
     }
 }

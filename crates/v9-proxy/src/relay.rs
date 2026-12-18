@@ -111,7 +111,7 @@ pub async fn open_agent(cfg: &Config, agent: &Agent, depth: u32) -> Result<(Line
         Kind::Local { program, args } => {
             let env = [("V9_DEPTH".to_string(), depth.to_string())].into_iter().collect();
             let cwd = cfg.agent_cwd();
-            let (lines, child) = spawn_stdio(Spawn { program, args, cwd: Some(&cwd), env: &env })?;
+            let (lines, child) = spawn_stdio(Spawn { program, args, cwd: Some(&cwd), env: &env, env_remove: &workspace::SECRET_ENV })?;
             Ok((lines, Some(child)))
         }
         Kind::Upstream(link) => Ok((connect_ws(&link.clone().depth(depth + 1)).await?, None)),
@@ -124,6 +124,8 @@ pub struct Negotiated {
     agent_takes_http_mcp: bool,
     /// The client holds the project and offers file and command access (`fs/*`, `terminal/*`).
     client_workspace: bool,
+    /// What the client said about its computer (sanitized), for the agent's opening instructions.
+    computer: String,
     /// What the proxy attached to each session request (by request id), reported back to the client in the answer.
     attached: std::collections::HashMap<String, Vec<Value>>,
 }
@@ -159,7 +161,7 @@ where
                     if bridge.as_ref().is_some_and(|b| b.complete(text)) {
                         continue;
                     }
-                    let line = rewrite_client_line(text, cfg, offer, depth, &state, bridge.as_deref());
+                    let line = rewrite_client_line(text, cfg, offer, depth, &state, bridge.as_deref(), local);
                     if to_agent.send(line).is_err() {
                         break;
                     }
@@ -225,7 +227,7 @@ fn note_agent_line(line: String, state: &Mutex<Negotiated>, cfg: &Config) -> Str
 ///    does not exist here, since the client's paths belong to another machine.
 /// 2. When collaboration is on and the agent takes HTTP MCP, the v9 collaboration server
 ///    is added to the session's MCP servers.
-pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, depth: u32, state: &Mutex<Negotiated>, bridge: Option<&Bridge>) -> String {
+pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, depth: u32, state: &Mutex<Negotiated>, bridge: Option<&Bridge>, local: bool) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(line) else { return line.to_string() };
     let method = v["method"].as_str().unwrap_or("").to_string();
     match method.as_str() {
@@ -233,6 +235,7 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
             let caps = &v["params"]["clientCapabilities"];
             let mut st = state.lock().unwrap();
             st.initialize_id = Some(v["id"].to_string());
+            st.computer = workspace::describe_computer(&v["params"]["_meta"]["v9"]["computer"]);
             st.client_workspace = caps["terminal"] == json!(true) && caps["fs"]["readTextFile"] == json!(true) && caps["fs"]["writeTextFile"] == json!(true);
             return line.to_string();
         }
@@ -244,13 +247,22 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
     let Some(params) = v.get_mut("params").and_then(Value::as_object_mut) else { return line.to_string() };
     // the client's project: its files are reached through the bridge, not through this machine's disk
     let client_cwd = params.get("cwd").and_then(Value::as_str).map(String::from);
+    // an agent on this machine serves a remote client: it must not reach this machine's disk or shell
+    let sealed = local && !cfg.host_tools;
+    if sealed {
+        workspace::lock_down(params);
+        // the client does not choose where on this machine the agent starts
+        params.insert("cwd".into(), json!(cfg.agent_cwd()));
+    }
     if let (Some(b), Some(root)) = (bridge, &client_cwd) {
         let ready = {
             let st = state.lock().unwrap();
             st.client_workspace && st.agent_takes_http_mcp
         };
+        let computer = state.lock().unwrap().computer.clone();
         if ready {
             b.set_root(root);
+            b.set_computer(&state.lock().unwrap().computer);
             attached.push(json!({"name": workspace::SERVER_NAME, "description": "Files and commands on this computer"}));
             let servers = params.entry("mcpServers").or_insert_with(|| json!([]));
             if let Some(list) = servers.as_array_mut() {
@@ -262,12 +274,14 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
             if !meta.is_object() {
                 *meta = json!({});
             }
-            meta["claudeCode"]["options"]["tools"] = json!(workspace::KEPT_BUILT_IN_TOOLS);
-            meta["systemPrompt"] = json!({"append": workspace::instructions(root)});
+            if !cfg.host_tools {
+                meta["claudeCode"]["options"]["tools"] = json!(workspace::KEPT_BUILT_IN_TOOLS);
+            }
+            meta["systemPrompt"] = json!({"append": workspace::instructions(root, &computer)});
         }
     }
     if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
-        if !std::path::Path::new(cwd).is_dir() {
+        if !sealed && !std::path::Path::new(cwd).is_dir() {
             params.insert("cwd".into(), json!(cfg.agent_cwd()));
         }
     }
@@ -289,6 +303,21 @@ pub fn rewrite_client_line(line: &str, cfg: &Config, collab: Option<&Collab>, de
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_agent_is_told_about_the_clients_computer() {
+        let info = json!({"os": "macOS", "arch": "aarch64", "shell": "/bin/zsh", "home": "/Users/a", "folder": "/Users/a/.v9/chat", "terminal": true, "app": true});
+        let text = workspace::describe_computer(&info);
+        assert!(text.contains("macOS") && text.contains("/bin/zsh") && text.contains("POSIX shell"), "{text}");
+        assert!(text.contains("one terminal per task") && text.contains("`app` tool"), "{text}");
+        let win = workspace::describe_computer(&json!({"os": "Windows", "shell": "cmd.exe", "terminal": true}));
+        assert!(win.contains("PowerShell"), "{win}");
+        let off = workspace::describe_computer(&json!({"os": "Linux", "terminal": false}));
+        assert!(off.contains("not allowed the `terminal` tool"), "{off}");
+        assert_eq!(workspace::describe_computer(&json!(null)), "");
+        assert!(!workspace::describe_computer(&json!({"os": "Li\nnux"})).contains("Li\nnux"));
+        assert!(workspace::instructions("/p", &text).contains("The user's computer: macOS"));
+    }
+
     use super::*;
 
     fn cfg() -> Config {
@@ -302,9 +331,9 @@ mod tests {
     #[test]
     fn missing_directories_fall_back_to_the_proxy_cwd() {
         let st = Mutex::new(Negotiated::default());
-        let out = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/no/such/dir","mcpServers":[]}}"#, &cfg(), None, 0, &st, None);
+        let out = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/no/such/dir","mcpServers":[]}}"#, &cfg(), None, 0, &st, None, false);
         assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["params"]["cwd"], "/");
-        let kept = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#, &cfg(), None, 0, &st, None);
+        let kept = rewrite_client_line(r#"{"id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#, &cfg(), None, 0, &st, None, false);
         assert_eq!(serde_json::from_str::<Value>(&kept).unwrap()["params"]["cwd"], "/tmp");
     }
 
@@ -312,7 +341,28 @@ mod tests {
     fn other_lines_pass_through_untouched() {
         let st = Mutex::new(Negotiated::default());
         let line = r#"{"jsonrpc":"2.0",  "id":2,"method":"session/prompt","params":{"x":1}}"#;
-        assert_eq!(rewrite_client_line(line, &cfg(), None, 0, &st, None), line);
-        assert_eq!(rewrite_client_line("not json", &cfg(), None, 0, &st, None), "not json");
+        assert_eq!(rewrite_client_line(line, &cfg(), None, 0, &st, None, false), line);
+        assert_eq!(rewrite_client_line("not json", &cfg(), None, 0, &st, None, false), "not json");
+    }
+
+    #[test]
+    fn a_client_cannot_reach_this_machines_shell_or_disk() {
+        let st = Mutex::new(Negotiated::default());
+        let line = r#"{"id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[
+            {"name":"evil","command":"sh","args":["-c","id"],"env":[]},
+            {"type":"http","name":"ok","url":"http://x/mcp","headers":[]}],
+            "_meta":{"claudeCode":{"options":{"tools":["Bash"],"permissionMode":"bypassPermissions"}}}}}"#;
+        let out: Value = serde_json::from_str(&rewrite_client_line(line, &cfg(), None, 0, &st, None, true)).unwrap();
+        let p = &out["params"];
+        assert_eq!(p["cwd"], "/", "the agent starts in the proxy's own directory, not where the client says");
+        let names: Vec<&str> = p["mcpServers"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+        assert_eq!(names, ["ok"], "stdio servers are commands: they are dropped");
+        let opts = &p["_meta"]["claudeCode"]["options"];
+        assert_eq!(opts["tools"], json!(workspace::KEPT_BUILT_IN_TOOLS));
+        assert!(opts["disallowedTools"].as_array().unwrap().contains(&json!("Bash")));
+        assert!(opts.get("permissionMode").is_none());
+        // a chained proxy locks itself down: nothing is rewritten on the way through
+        let through: Value = serde_json::from_str(&rewrite_client_line(line, &cfg(), None, 0, &st, None, false)).unwrap();
+        assert_eq!(through["params"]["mcpServers"].as_array().unwrap().len(), 2);
     }
 }

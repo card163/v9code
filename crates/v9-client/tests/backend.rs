@@ -104,7 +104,7 @@ fn a_bad_token_is_reported_on_the_thread() {
     state.thread_mut(&thread).unwrap().connecting = true;
     backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: None, images: vec![], resume: None });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().connecting);
-    let Some(Item::Notice(n)) = state.thread(&thread).unwrap().items.last() else { panic!() };
+    let n = &state.thread(&thread).unwrap().alerts.last().expect("an alert").text;
     assert!(n.contains("401"), "{n}");
 }
 
@@ -114,7 +114,7 @@ fn prompting_a_thread_that_is_not_open_says_so() {
     state.push_user(&thread, "hi");
     backend.send(Cmd::Prompt { thread: thread.clone(), text: "hi".into(), images: vec![] });
     pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
-    assert_eq!(state.thread(&thread).unwrap().items.last(), Some(&Item::Notice("Not connected.".into())));
+    assert_eq!(state.thread(&thread).unwrap().alerts.last().map(|a| a.text.as_str()), Some("Not connected."));
 }
 
 #[test]
@@ -191,14 +191,14 @@ fn a_terminal_runs_on_this_computer_and_renders_in_the_model() {
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live);
 
     backend.send(Cmd::TermOpen { thread: thread.clone(), cols: 80, rows: 24 });
-    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.is_some());
-    let id = state.thread(&thread).unwrap().terminal.as_ref().unwrap().id.clone();
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminals.len() == 1);
+    let id = state.thread(&thread).unwrap().terminals.first().unwrap().id.clone();
     backend.send(Cmd::TermInput { thread: thread.clone(), id: id.clone(), data: b"echo sum-$((40+2))\n".to_vec() });
-    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.as_ref().unwrap().parser.lock().unwrap().screen().contents().contains("sum-42\n"));
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminals.first().unwrap().parser.lock().unwrap().screen().contents().contains("sum-42\n"));
 
     backend.send(Cmd::TermResize { thread: thread.clone(), id: id.clone(), cols: 60, rows: 12 });
     backend.send(Cmd::TermInput { thread: thread.clone(), id, data: b"exit 4\n".to_vec() });
-    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminal.as_ref().unwrap().exit == Some(4));
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminals.first().unwrap().exit == Some(4));
 }
 
 /// Runs one thread to its first reply and returns its state, so a second run can resume it.
@@ -266,7 +266,8 @@ fn an_unknown_session_falls_back_to_a_new_one_with_a_notice() {
     let (mut state, thread, _) = first_run(addr);
     second_run(addr, &mut state, &thread, Some("gone-for-good".into()));
     let log = texts(&state, &thread);
-    assert!(log.iter().any(|l| l.starts_with("notice:The agent could not restore")), "{log:?}");
+    let alerts = &state.thread(&thread).unwrap().alerts;
+    assert!(alerts.iter().any(|a| a.text.starts_with("The agent could not restore")), "{log:?} {alerts:?}");
     assert_eq!(log.last().unwrap(), "agent:again");
     assert!(state.thread(&thread).unwrap().session.as_deref().unwrap().starts_with("mock:"), "the new session id replaces the old");
 }
