@@ -275,7 +275,7 @@ pub fn inline(text: &str) -> Vec<(Style, String)> {
 }
 
 /// `inline`, with the address of each link run (empty for the other runs).
-fn inline_ex(text: &str) -> Vec<(Style, String, String)> {
+pub(crate) fn inline_ex(text: &str) -> Vec<(Style, String, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<(Style, String, String)> = Vec::new();
     let mut plain = String::new();
@@ -380,15 +380,27 @@ fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette, all_bold: 
     // links: a pointing hand over them and an underline under the whole link, a click opens web
     // addresses and files (those of the agent's computer are brought over first)
     let mut hovered_link: Option<(usize, usize)> = None;
-    if !link_spans.is_empty() {
-        if let Some(at) = ui.input(|i| i.pointer.hover_pos()).filter(|at| resp.rect.contains(*at)) {
-            let index = galley.cursor_from_pos(at - pos).index.0;
-            if let Some((a, b, url)) = link_spans.iter().find(|(a, b, _)| index >= *a && index < *b) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                hovered_link = Some((*a, *b));
-                if ui.input(|i| i.pointer.primary_clicked()) && !url.is_empty() {
-                    open_link(ui.ctx(), url);
+    if !link_spans.is_empty() && resp.hovered() {
+        if let Some(at) = ui.input(|i| i.pointer.hover_pos()) {
+            // Hit the glyph itself, including the right half of a link's last letter.
+            let mut start = 0;
+            for row in &galley.rows {
+                let local = at - pos - row.pos.to_vec2();
+                if (0.0..row.size.y).contains(&local.y) {
+                    if let Some(offset) = row.glyphs.iter().position(|g| (g.pos.x..g.pos.x + g.advance_width).contains(&local.x)) {
+                        let index = start + offset;
+                        if let Some((a, b, url)) = link_spans.iter().find(|(a, b, url)| !url.is_empty() && (*a..*b).contains(&index)) {
+                            hovered_link = Some((*a, *b));
+                            if ui.input(|i| i.pointer.primary_clicked()) {
+                                if !document::follow(ui, url) {
+                                    open_link(ui.ctx(), url);
+                                }
+                            }
+                        }
+                    }
+                    break;
                 }
+                start += row.glyphs.len() + usize::from(row.ends_with_newline);
             }
         }
     }
@@ -446,6 +458,10 @@ fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette, all_bold: 
             egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, pos, galley, p.text, egui::Stroke::NONE);
         } else {
             ui.painter().galley(pos, galley, p.text);
+        }
+        // Selectable labels set the text cursor while painting.
+        if hovered_link.is_some() {
+            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
 }
@@ -768,6 +784,35 @@ struct Draft {
     project_search: String,
 }
 
+// ACP delivers these prompts as ordinary streamed agent text.
+fn choice_prompt(text: &str) -> Option<(&str, Vec<&str>)> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let title = lines.next()?.trim_matches('*').trim();
+    if !title.ends_with(['?', '？']) || title.len() > 500 {
+        return None;
+    }
+    let mut options = Vec::new();
+    for line in lines {
+        let body = ["- ", "* ", "• ", "+ "].iter().find_map(|prefix| line.strip_prefix(prefix))
+            .or_else(|| {
+                let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                if rest == line { return None; }
+                rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")).or_else(|| rest.strip_prefix('、'))
+            })?.trim().trim_matches('*').trim();
+        if body.is_empty() || body.len() > 600 || options.len() >= 10 || options.contains(&body) {
+            return None;
+        }
+        options.push(body);
+    }
+    (options.len() >= 2).then_some((title, options))
+}
+
+struct LiveQuestion {
+    title: String,
+    options: Vec<String>,
+    reply: tokio::sync::oneshot::Sender<String>,
+}
+
 pub struct App {
     /// A newer release on GitHub, once the background check finds one.
     update: crate::update::Shared,
@@ -874,6 +919,10 @@ pub struct App {
     focus_box: bool,
     /// Messages typed while a thread is busy; each is sent when the turn ends.
     queue: HashMap<String, Vec<Queued>>,
+    pending_notices: HashMap<String, (String, Instant)>,
+    notice_clicks: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+    questions: HashMap<String, (String, Instant)>,
+    live_questions: HashMap<String, std::collections::VecDeque<LiveQuestion>>,
     demo: Option<Demo>,
     /// The right-hand pane is shown (its tabs keep their state while it is hidden).
     pane_open: bool,
@@ -994,6 +1043,10 @@ impl App {
             notice_seen: None,
             focus_box: false,
             queue: HashMap::new(),
+            pending_notices: HashMap::new(),
+            notice_clicks: std::sync::mpsc::channel(),
+            questions: HashMap::new(),
+            live_questions: HashMap::new(),
             demo: Demo::from_env(),
             pane_open: false,
             pane_max: false,
@@ -1023,7 +1076,10 @@ impl App {
         crate::local::set_panel_front(id, front);
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, ctx: &egui::Context, background: bool) {
+        if !background {
+            self.pending_notices.clear();
+        }
         self.sync_panel_front();
         for (thread, path) in std::mem::take(&mut *FETCH_QUEUE.lock().unwrap()) {
             self.backend.send(Cmd::Fetch { thread, path });
@@ -1037,7 +1093,16 @@ impl App {
                 _ => true,
             };
             match out {
+                Out::Question { thread, question, options, reply } => {
+                    if self.state.thread(&thread).is_some_and(|t| t.busy) {
+                        self.questions.remove(&thread);
+                        self.live_questions.entry(thread).or_default().push_back(LiveQuestion { title: question, options, reply });
+                    }
+                }
                 Out::Event(e) => {
+                    if let Event::Done { thread, .. } | Event::Closed { thread } = &e {
+                        self.live_questions.remove(thread);
+                    }
                     let refresh = match &e {
                         Event::Done { thread, .. } | Event::CheckpointCreated { thread, .. } | Event::Restored { thread, .. } => {
                             self.state.selected.as_deref() == Some(thread.as_str())
@@ -1084,9 +1149,42 @@ impl App {
                     if let Event::Completion { id, text, .. } = &e {
                         self.code.completion_arrived(*id, text.clone());
                     }
+                    let incoming = match &e {
+                        Event::Update { thread, update: acp::Update::AgentText(_) } => Some(thread.clone()),
+                        Event::Closed { thread } | Event::Done { thread, result: Err(_) } => {
+                            self.questions.remove(thread);
+                            None
+                        }
+                        Event::Done { thread, result: Ok(reason) } if reason == "cancelled" => {
+                            self.questions.remove(thread);
+                            None
+                        }
+                        _ => None,
+                    };
+                    let suggestion = match &e {
+                        Event::Assist { notice: Some(key), next, .. } => self.pending_notices.remove(key)
+                            .map(|(id, _)| (id, next.clone())),
+                        _ => None,
+                    };
                     self.state.apply(e);
+                    if let Some((id, next)) = suggestion {
+                        self.notify_turn_finished(ctx, &id, next.as_deref());
+                    }
+                    if let Some(id) = incoming {
+                        if let Some(Item::Agent(text)) = self.state.thread(&id).and_then(|t| t.items.last()) {
+                            if text.len() <= 7000 && choice_prompt(text).is_some() {
+                                self.questions.insert(id, (text.clone(), Instant::now()));
+                            } else if self.questions.get(&id).is_some_and(|(old, _)| text.starts_with(old)) {
+                                self.questions.remove(&id);
+                            }
+                        }
+                    }
                     if let Some(id) = finished {
-                        self.assist(&id);
+                        let notice = background.then(new_id);
+                        if let Some(key) = &notice {
+                            self.pending_notices.insert(key.clone(), (id.clone(), Instant::now() + Duration::from_secs(8)));
+                        }
+                        self.assist(&id, notice);
                     }
                 }
                 Out::Agents { key, result } => {
@@ -1102,14 +1200,75 @@ impl App {
                 }
             }
         }
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        self.pending_notices.retain(|_, (id, deadline)| {
+            if *deadline <= now {
+                expired.push(id.clone());
+                return false;
+            }
+            ctx.request_repaint_after(*deadline - now);
+            true
+        });
+        for id in expired {
+            self.notify_turn_finished(ctx, &id, None);
+        }
+    }
+
+    fn open_notice(&mut self, ctx: &egui::Context, id: String) {
+        let Some(thread) = self.state.thread(&id) else { return };
+        if let Some(project) = thread.project.clone().filter(|p| self.state.project(p).is_some()) {
+            self.code.project = Some(project);
+        }
+        self.code.file_front = false;
+        self.state.code_mode = false;
+        self.state.scm_mode = false;
+        self.settings_open = false;
+        self.pane_max = false;
+        self.apply(Action::Select(id));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn notify_turn_finished(&self, ctx: &egui::Context, id: &str, next: Option<&str>) {
+        let Some(thread) = self.state.thread(id) else { return };
+        let title: String = thread.title.lines().next().unwrap_or_default().chars().take(80).collect();
+        let summary = if title.is_empty() { format!("V9 Code · {}", tr("Response ready")) } else { title };
+        let body = match next.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => trf("Next step: {}", &[&text.chars().take(120).collect::<String>()]),
+            None => tr("Response ready. Click to view.").to_owned(),
+        };
+        let (ctx, clicks, id) = (ctx.clone(), self.notice_clicks.0.clone(), id.to_owned());
+        // Desktop notification services can block while connecting.
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                static INIT: std::sync::Once = std::sync::Once::new();
+                INIT.call_once(|| {
+                    if std::env::current_exe().is_ok_and(|path| path.ends_with("Contents/MacOS/V9 Code")) {
+                        let _ = notify_rust::set_application("dev.v9code.client");
+                    }
+                });
+            }
+            let mut notification = notify_rust::Notification::new();
+            notification.summary(&summary).body(&body);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            notification.action("default", "Open");
+            match notification.show() {
+                Ok(handle) => handle.wait_for_action(move |action| {
+                    if action == "default" && clicks.send(id).is_ok() {
+                        ctx.request_repaint();
+                    }
+                }),
+                Err(err) => eprintln!("Desktop notification failed: {err}"),
+            }
+        });
     }
 
     /// After a turn: asks the agent for the next-message suggestion, and on the very first turn
     /// also for a title that fits what the thread is about. The title is made once, never again.
-    /// A thread that is not on screen is not asked for a suggestion (nobody sees it, and every
-    /// ask is a request to an agent that other threads are waiting on): it is owed until the
-    /// thread is opened.
-    fn assist(&mut self, id: &str) {
+    /// Hidden threads defer suggestions unless a background notification needs one.
+    fn assist(&mut self, id: &str, notice: Option<String>) {
         let Some(t) = self.state.thread(id).filter(|t| t.live) else { return };
         let users = t.items.iter().filter(|i| matches!(i, Item::User(_))).count();
         let user = t.items.iter().rev().find_map(|i| if let Item::User(u) = i { Some(u.clone()) } else { None }).unwrap_or_default();
@@ -1118,13 +1277,13 @@ impl App {
         if user.is_empty() || agent.is_empty() {
             return;
         }
-        let on_screen = self.state.selected.as_deref() == Some(id);
+        let on_screen = notice.is_some() || self.state.selected.as_deref() == Some(id);
         let want_title = users == 1;
         if let Some(t) = self.state.thread_mut(id) {
             t.assist_owed = !assist_now(on_screen, want_title);
         }
         if assist_now(on_screen, want_title) {
-            self.backend.send(Cmd::Assist { thread: id.to_string(), user, agent, want_title });
+            self.backend.send(Cmd::Assist { thread: id.to_string(), user, agent, want_title, notice });
         }
     }
 
@@ -1135,7 +1294,7 @@ impl App {
             if let Some(t) = self.state.thread_mut(&id) {
                 t.assist_owed = false;
             }
-            self.assist(&id);
+            self.assist(&id, None);
         }
     }
 
@@ -1204,11 +1363,16 @@ impl App {
             }
             Action::Select(id) => self.state.selected = Some(id),
             Action::DeleteThread(id) => {
+                self.live_questions.remove(&id);
+                self.questions.remove(&id);
                 self.backend.send(Cmd::Close { thread: id.clone() });
                 crate::local::drop_shells(&id);
                 self.state.delete_thread(&id);
             }
-            Action::Stop(thread) => self.backend.send(Cmd::Cancel { thread }),
+            Action::Stop(thread) => {
+                self.backend.send(Cmd::Cancel { thread: thread.clone() });
+                self.live_questions.remove(&thread);
+            }
             Action::Fork { thread, index } => {
                 if let Some(id) = self.state.fork_at(&thread, index) {
                     self.draft = Draft::default();
@@ -1701,9 +1865,11 @@ impl App {
                 continue;
             }
             let Some((text, images)) = self.queue.get_mut(&id).filter(|q| !q.is_empty()).map(|q| q.remove(0)) else { continue };
+            let files = std::mem::take(&mut self.draft.files);
             let saved = std::mem::replace(&mut self.draft.text, text);
             let saved_images = std::mem::replace(&mut self.draft.images, images);
             self.send(&id);
+            self.draft.files = files;
             self.draft.text = saved;
             self.draft.images = saved_images;
         }
@@ -1793,6 +1959,7 @@ impl App {
         // the thread shows "[Image #1]" where an image went, as Claude Code does
         let marks: Vec<String> = (1..=images.len()).map(|n| format!("[Image #{n}]")).collect();
         let shown = [marks.join(" "), shown_text].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        self.questions.remove(thread);
         self.state.push_user(thread, &shown);
         if live {
             self.backend.send(Cmd::Prompt { thread: thread.into(), text, images });
@@ -1863,7 +2030,10 @@ impl eframe::App for App {
         #[cfg(not(target_os = "macos"))]
         let _ = frame;
         self.chat_rect = None;
-        self.drain();
+        while let Ok(id) = self.notice_clicks.1.try_recv() {
+            self.open_notice(ctx, id);
+        }
+        self.drain(ctx, ui.input(|i| !i.focused || i.viewport().minimized == Some(true)));
         self.pay_assist();
         self.send_queued();
         self.autostart();
@@ -2346,10 +2516,16 @@ impl App {
                 let width = ui.available_width();
                 let (row, ring) = ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let settings_width = width - height - ui.spacing().item_spacing.x;
+                    let update = self.update.available.lock().unwrap().clone();
+                    let gap = ui.spacing().item_spacing.x;
+                    let extra = if update.is_some() { UPDATE_BUTTON_SIZE + gap } else { 0.0 };
+                    let settings_width = (width - height - gap - extra).max(0.0);
                     let row = ui.allocate_ui(egui::vec2(settings_width, height), |ui| {
                         icons::labelled_row(ui, Icon::Gear, tr("Settings"), &p).on_hover_text(tr("Settings (Cmd+,)"))
                     }).inner;
+                    if let Some(u) = update {
+                        update_button(ui, &u, &p);
+                    }
                     let (_, ring) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::click());
                     (row, ring.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Usage")))
                 }).inner;
@@ -3278,14 +3454,68 @@ impl App {
         });
     }
 
+    fn question_dialog(&mut self, ctx: &egui::Context, id: &str) {
+        let Some(thread) = self.state.thread(id) else { return };
+        let live = self.live_questions.get(id).and_then(|q| q.front());
+        let (title, options) = if let Some(q) = live {
+            (q.title.as_str(), q.options.iter().map(String::as_str).collect())
+        } else {
+            let Some((text, updated)) = self.questions.get(id) else { return };
+            if thread.busy && updated.elapsed() < Duration::from_millis(650) {
+                ctx.request_repaint_after(Duration::from_millis(650).saturating_sub(updated.elapsed()));
+                return;
+            }
+            let Some(prompt) = choice_prompt(text) else { return };
+            prompt
+        };
+        let mut answer = None;
+        let mut cancel = false;
+        let dialog = egui::Modal::new(ui_key(("question", id))).show(ctx, |ui| {
+            let p = theme::pal(ui);
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(120.0, 420.0));
+            ui.spacing_mut().item_spacing.y = 8.0;
+            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.65).show(ui, |ui| {
+                ui.label(RichText::new(title).strong().size(17.0).color(p.text));
+                if thread.busy && live.is_none() {
+                    ui.label(RichText::new(tr("Your choice will be sent after this turn.")).color(p.weak));
+                }
+                for option in options {
+                    let button = egui::Button::new(RichText::new(option).color(p.text)).wrap()
+                        .fill(p.bubble).corner_radius(9).min_size(egui::vec2(ui.available_width(), 40.0));
+                    if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        answer = Some(option.to_owned());
+                    }
+                }
+            });
+            cancel = ui.button(tr("Cancel")).clicked();
+        });
+        if !cancel && !dialog.should_close() && answer.is_none() {
+            return;
+        }
+        if let Some(q) = self.live_questions.get_mut(id).and_then(|q| q.pop_front()) {
+            if let Some(text) = answer {
+                let _ = q.reply.send(text);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        self.questions.remove(id);
+        if let Some(text) = answer {
+            self.queue.entry(id.to_owned()).or_default().insert(0, (text, Vec::new()));
+            ctx.request_repaint();
+        }
+    }
+
     fn main_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        const COLUMN: f32 = 760.0;
+        let gutter = (ui.available_width() * 0.02).clamp(8.0, 16.0).round() as i8;
         let p = theme::pal(ui);
         let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
         let Some(id) = selected else {
             if !self.state.connections.is_empty() {
-                let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 10));
+                let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(gutter, 10));
                 egui::Panel::bottom("composer").frame(frame).show_separator_line(false).show(ui, |ui| {
-                    let col = ui.available_width().min(760.0);
+                    let col = ui.available_width().min(COLUMN);
                     ui.vertical_centered(|ui| {
                         ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, "", actions, &p));
                     });
@@ -3307,11 +3537,13 @@ impl App {
             });
             return;
         };
-        const COLUMN: f32 = 760.0;
 
+        if !self.settings_open {
+            self.question_dialog(ui.ctx(), &id);
+        }
         // the box floats over the bottom of the conversation, which scrolls behind it
         let avail = ui.available_rect_before_wrap();
-        let col = (avail.width() - 32.0).min(COLUMN).max(200.0);
+        let col = (avail.width() - 2.0 * f32::from(gutter)).min(COLUMN).max(200.0);
         let fade_h = self.composer_h + 46.0;
         {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::NULL.with("composer_fade")));
@@ -3339,7 +3571,7 @@ impl App {
         self.composer_h = floating.response.rect.height() + 10.0;
 
         let stick = std::mem::take(&mut self.scroll_down);
-        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 8));
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(gutter, 8));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let Some(t) = self.state.thread(&id) else { return };
             let width = ui.available_width();
@@ -3396,7 +3628,7 @@ impl App {
                             }
                             if let Item::Elapsed(secs) = &t.items[n] {
                                 let end = t.items[n + 1..].iter().position(|i| matches!(i, Item::User(_))).map_or(t.items.len(), |i| n + 1 + i);
-                                let last = t.items[n + 1..end].iter().rposition(|i| matches!(i, Item::Tool(_) | Item::Thought(_) | Item::Permission { .. } | Item::Plan(_)));
+                                let last = t.items[n + 1..end].iter().rposition(|i| matches!(i, Item::Tool(_) | Item::Permission { .. } | Item::Plan(_)));
                                 let more_id = ui.make_persistent_id(("took", &id, n));
                                 let open = ui.data_mut(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
                                 let label = trf("Took {}", &[&format_elapsed(*secs)]);
@@ -3417,10 +3649,19 @@ impl App {
                                 n += 1;
                                 continue;
                             }
-                            // consecutive tool calls fold into one line
+                            if matches!(t.items[n], Item::Thought(_)) {
+                                if t.busy && n + 1 == t.items.len() {
+                                    thinking_row(ui, &p);
+                                    ui.add_space(6.0);
+                                }
+                                n += 1;
+                                continue;
+                            }
+                            // Transient thoughts do not split a run of tools.
                             if matches!(t.items[n], Item::Tool(_)) {
                                 let start = n;
-                                while n < t.items.len() && matches!(t.items[n], Item::Tool(_)) {
+                                while n < t.items.len() && (matches!(t.items[n], Item::Tool(_))
+                                    || (matches!(t.items[n], Item::Thought(_)) && n + 1 < t.items.len())) {
                                     n += 1;
                                 }
                                 let tools: Vec<&crate::model::ToolItem> = t.items[start..n].iter().filter_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).collect();
@@ -4244,7 +4485,16 @@ impl App {
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy { tr("Stop") } else { tr("Send (Enter)") });
                 let c = rect.center();
                 if busy {
-                    // while a turn runs: a plain dark square, no disc, as in Claude Code
+                    let phase = ui.input(|i| (i.time % 1.6) as f32) * std::f32::consts::TAU / 1.6;
+                    let ring = stroke.color;
+                    let painter = ui.painter();
+                    painter.circle_stroke(c, 13.0, egui::Stroke::new(1.5, ring.gamma_multiply(0.24)));
+                    let arc: Vec<_> = (0..=24)
+                        .map(|i| c + egui::Vec2::angled(phase + i as f32 * 0.1) * 13.0)
+                        .collect();
+                    painter.add(egui::Shape::line(arc.clone(), egui::Stroke::new(4.5, ring.gamma_multiply(0.14))));
+                    painter.add(egui::Shape::line(arc, egui::Stroke::new(1.8, ring)));
+                    ui.ctx().request_repaint_after(Duration::from_millis(32));
                     ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), 3.0, p.text);
                 } else {
                     let fill = if can { p.accent } else { p.bubble };
@@ -4407,18 +4657,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(RichText::new(tr("Agent")).small().color(p.weak));
                             for c in &others {
-                                let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
-                                let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if row.hovered() {
-                                    ui.painter().rect_filled(rect, 8.0, p.bubble);
-                                }
-                                let b = icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()]);
-                                icons::paint_brand(ui.painter(), b, rect.left_center() + egui::vec2(20.0, 0.0), 18.0, p.text);
-                                ui.painter().text(rect.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, &c.name, egui::TextStyle::Body.resolve(ui.style()), p.text);
-                                if c.id == cur.id {
-                                    icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.text);
-                                }
-                                if row.clicked() {
+                                if agent_menu_row(ui, &c.agent, &c.name, c.id == cur.id, p) {
                                     if c.id != cur.id {
                                         actions.push(Action::SwitchAgent { thread: id.to_string(), connection: c.id.clone() });
                                     }
@@ -4479,26 +4718,40 @@ impl App {
     fn workspace_picker(&mut self, ui: &mut egui::Ui, id: &str, p: &theme::Palette) {
         ui.spacing_mut().item_spacing.x = 4.0;
         let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
-        let chip = |ui: &mut egui::Ui, icon: Icon, label: &str, tip: &str| {
-            let galley = ui.painter().layout_no_wrap(format!("{label}  \u{2304}"), egui::FontId::proportional(13.0), p.weak);
-            let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34.0, 28.0), egui::Sense::click());
+        let chip = |ui: &mut egui::Ui, brand: Option<icons::Brand>, label: &str, tip: &str| {
+            let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), p.weak);
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 54.0, 28.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-            if resp.hovered() {
+            let active = resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), resp.id.with("popup"));
+            if active {
                 ui.painter().rect_filled(r, 8, p.card);
             }
-            icons::paint(ui.painter(), icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(16.0, 0.0), egui::vec2(15.0, 15.0)), p.weak);
-            ui.painter().galley(r.left_center() + egui::vec2(30.0, -galley.size().y / 2.0), galley, p.weak);
+            let ink = if active { p.text } else { p.weak };
+            let center = r.left_center() + egui::vec2(16.0, 0.0);
+            if let Some(brand) = brand {
+                icons::paint_brand(ui.painter(), brand, center, 16.0, ink);
+            } else {
+                icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(center, egui::Vec2::splat(15.0)), ink);
+            }
+            ui.painter().galley_with_override_text_color(r.left_center() + egui::vec2(30.0, -galley.size().y / 2.0), galley, ink);
+            let arrow = r.right_center() - egui::vec2(12.0, 0.0);
+            icons::paint(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(arrow, egui::Vec2::splat(12.0)), ink);
             resp
         };
         // which connection runs the thread
-        let conn = self.target_connection(id).and_then(|c| self.state.connection(&c).map(|c| c.name.clone())).unwrap_or_default();
-        let resp = chip(ui, Icon::Terminal, &conn, tr("Connection for this thread"));
+        let current = self.target_connection(id);
+        let (brand, label) = current.as_deref().and_then(|key| self.state.connection(key))
+            .map(|c| (icons::Brand::detect(&[&c.agent, &c.name]), c.name.as_str()))
+            .unwrap_or((icons::Brand::Other, tr("Agent")));
+        let resp = chip(ui, Some(brand), label, tr("Connection for this thread"));
         let mut pick_conn = None;
-        egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame.clone()).show(|ui| {
-            ui.set_width(220.0);
-            let current = self.target_connection(id);
+        let agent_frame = egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8));
+        egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).gap(8.0).frame(agent_frame).show(|ui| {
+            ui.set_width(280.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(tr("Agent")).small().color(p.weak));
             for c in &self.state.connections {
-                if ui.selectable_label(current.as_deref() == Some(c.id.as_str()), &c.name).clicked() {
+                if agent_menu_row(ui, &c.agent, &c.name, current.as_deref() == Some(c.id.as_str()), p) {
                     pick_conn = Some(c.id.clone());
                     ui.close();
                 }
@@ -4509,7 +4762,7 @@ impl App {
         }
         // which project folder it works in
         let name = self.target_project(id).and_then(|pid| self.state.project(&pid).map(|p| p.name.clone())).unwrap_or_else(|| tr("No project").to_string());
-        let resp = chip(ui, Icon::Folder, &name, tr("Project for this thread"));
+        let resp = chip(ui, None, &name, tr("Project for this thread"));
         if std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("menu") && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
         }
@@ -4524,7 +4777,10 @@ impl App {
     fn activity_line(&mut self, ui: &mut egui::Ui, id: &str, p: &theme::Palette) {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let secs = self.busy_since.get(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        let doing = self.state.thread(id).and_then(|t| t.items.iter().rev().find_map(|i| if let Item::Tool(tool) = i { Some(tool.title.clone()) } else { None }));
+        let doing = self.state.thread(id).and_then(|t| match t.items.last() {
+            Some(Item::Tool(tool)) if matches!(tool.status.as_str(), "pending" | "in_progress") => Some(tool.explanation()),
+            _ => None,
+        });
         let queued = self.queue.get(id).map_or(0, Vec::len);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
@@ -5649,15 +5905,18 @@ fn ring_gauge(painter: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, color: 
     }
 }
 
-/// A dark round button with a download arrow: a newer release is out. Hover for "Update", click
-/// to open its page.
+const UPDATE_BUTTON_SIZE: f32 = 28.0;
+
+
+
+/// Show the target version on hover and open its release page on click.
 fn update_button(ui: &mut egui::Ui, u: &crate::update::Update, p: &theme::Palette) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(UPDATE_BUTTON_SIZE), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if resp.hovered() { p.text.gamma_multiply(0.85) } else { p.text };
     ui.painter().circle_filled(rect.center(), 8.0, fill);
     icons::paint(ui.painter(), Icon::Download, egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)), p.bg);
-    resp.clone().on_hover_text(tr("Update"));
+    resp.clone().on_hover_text(format!("{} v{}", tr("Update"), u.version));
     if resp.clicked() {
         crate::code::open_external(std::path::Path::new(&u.url), false);
     }
@@ -5765,6 +6024,22 @@ fn menu_choice(ui: &mut egui::Ui, text: &str, selected: bool, p: &theme::Palette
         icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.text);
     }
     resp.clicked()
+}
+
+fn agent_menu_row(ui: &mut egui::Ui, agent: &str, name: &str, selected: bool, p: &theme::Palette) -> bool {
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+    let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if row.hovered() || row.has_focus() {
+        ui.painter().rect_filled(rect, 8.0, p.bubble);
+    }
+    let b = icons::Brand::detect(&[agent, name]);
+    icons::paint_brand(ui.painter(), b, rect.left_center() + egui::vec2(20.0, 0.0), 18.0, p.text);
+    ui.painter().with_clip_rect(rect.shrink2(egui::vec2(34.0, 0.0))).text(rect.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+    if selected {
+        icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.text);
+    }
+    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItemRadio, true, selected, name));
+    row.clicked()
 }
 
 fn menu_row(ui: &mut egui::Ui, icon: Icon, text: &str, p: &theme::Palette) -> bool {
@@ -6151,21 +6426,44 @@ fn plan_mark(ui: &mut egui::Ui, status: &str, p: &theme::Palette) {
     }
 }
 
+fn thinking_row(ui: &mut egui::Ui, p: &theme::Palette) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(FOLD_ICON, 20.0), egui::Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let phase = ui.input(|i| (i.time % 1.2) as f32) * std::f32::consts::TAU / 1.2;
+            for i in 0..3 {
+                let wave = 0.5 + 0.5 * (phase - i as f32 * 1.15).sin();
+                let pos = rect.center() + egui::vec2((i as f32 - 1.0) * 6.0, 1.5 - 3.0 * wave);
+                ui.painter().circle_filled(pos, 1.6 + 0.6 * wave, p.weak.lerp_to_gamma(p.accent, wave));
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(32));
+        }
+        ui.label(RichText::new(tr("Thinking")).color(p.weak));
+    });
+}
+
 fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
-    if t.text.is_empty() {
+    let label = t.explanation();
+    let show_title = label != t.title && !t.title.is_empty();
+    if t.text.is_empty() && !show_title {
         // nothing to unfold: the disc sits where an arrow would
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(FOLD_ICON, 18.0), egui::Sense::hover());
             icons::status_disc(ui, rect.center(), &t.status, p, false, resp.hovered());
-            ui.add(egui::Label::new(RichText::new(&t.title).color(p.weak)).truncate());
+            ui.add(egui::Label::new(RichText::new(&label).color(p.weak)).wrap());
         });
         return;
     }
-    fold(ui, icons::status_header(RichText::new(&t.title).color(p.weak), &t.status, p).id_salt(&t.id), |ui| {
+    fold(ui, icons::status_header(RichText::new(label).color(p.weak), &t.status, p).id_salt(&t.id), |ui| {
         egui::Frame::new().fill(p.code).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(&t.text).monospace());
+            if show_title {
+                ui.label(RichText::new(&t.title).monospace().color(p.weak));
+            }
+            if !t.text.is_empty() {
+                ui.label(RichText::new(&t.text).monospace());
+            }
         });
     });
 }
@@ -6214,37 +6512,14 @@ fn fold<R>(ui: &mut egui::Ui, header: egui::CollapsingHeader, body: impl FnOnce(
     });
 }
 
-/// Consecutive tool calls: one is a row, several fold under a summary such as
-/// "Edited ui.rs, ran 4 commands +48 \u{2212}7". `changes` are the files the turn changed.
+/// Group related work while keeping the original commands and output expandable.
 fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], changes: Option<&[crate::model::FileRow]>, p: &theme::Palette) {
     if let [one] = tools {
         return tool_row(ui, one, p);
     }
-    let running = tools.iter().any(|t| t.status == "in_progress");
+    let running = tools.iter().any(|t| matches!(t.status.as_str(), "pending" | "in_progress"));
     let failed = tools.iter().filter(|t| t.status == "failed").count();
-    let edits = tools.iter().filter(|t| matches!(t.kind.as_str(), "edit" | "delete" | "move")).count();
-    let others = tools.len() - edits;
-    let mut parts: Vec<String> = Vec::new();
-    if edits > 0 {
-        parts.push(match changes {
-            Some([one]) => trf("Edited {}", &[one.path.rsplit('/').next().unwrap_or(&one.path)]),
-            Some(files) if !files.is_empty() => trf("Edited {} files", &[&files.len().to_string()]),
-            _ => trf("Edited {} files", &[&edits.to_string()]),
-        });
-    }
-    if others > 0 {
-        parts.push(match (others, edits > 0) {
-            (1, true) => tr("ran a command").to_string(),
-            (1, false) => tr("Ran a command").to_string(),
-            (_, true) => trf("ran {} commands", &[&others.to_string()]),
-            (_, false) => trf("Ran {} commands", &[&others.to_string()]),
-        });
-    }
-    let sep = if i18n::current() == i18n::Lang::Zh { "\u{ff0c}" } else { ", " };
-    let mut title = parts.join(sep);
-    if failed > 0 {
-        title.push_str(&trf(", {} failed", &[&failed.to_string()]));
-    }
+    let title = crate::model::tool_summary(tools);
     let totals = changes.map(|fs| fs.iter().fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions)));
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
@@ -6736,12 +7011,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 artifact_ui(ui, thread, a, p, col);
             }
         }
-        Item::Thought(t) => {
-            fold(ui, icons::header(RichText::new(tr("Thinking")).italics().color(p.weak)), |ui| {
-                ui.label(RichText::new(t).color(p.weak));
-            });
-        }
-        Item::Tool(_) | Item::Elapsed(_) => {}
+        Item::Thought(_) | Item::Tool(_) | Item::Elapsed(_) => {}
         Item::Permission { req, title, options, answer } => {
             egui::Frame::new().fill(p.warn_fill).stroke(egui::Stroke::new(1.0, p.warn_line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -6918,7 +7188,7 @@ impl BoldText for RichText {
     }
 }
 
-fn bold_font(size: f32) -> egui::FontId {
+pub(crate) fn bold_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, FontFamily::Name(BOLD_FONT.into()))
 }
 
@@ -7026,6 +7296,28 @@ mod tests {
         )
     }
 
+    #[test]
+    fn notification_opens_its_own_chat() {
+        let (mut app, ctx, id) = chat_app(1, false);
+        let other = app.state.new_thread("c", None);
+        assert_eq!(app.state.selected.as_ref(), Some(&other));
+        app.state.code_mode = true;
+        app.code.file_front = true;
+        app.pane_max = true;
+        app.open_notice(&ctx, id.clone());
+        assert_eq!(app.state.selected.as_ref(), Some(&id));
+        assert!(!app.state.code_mode && !app.code.file_front && !app.pane_max);
+    }
+
+    #[test]
+    fn notification_for_missing_chat_preserves_selection() {
+        let (mut app, ctx, id) = chat_app(1, false);
+        app.state.scm_mode = true;
+        app.open_notice(&ctx, "deleted".into());
+        assert_eq!(app.state.selected.as_ref(), Some(&id));
+        assert!(app.state.scm_mode);
+    }
+
     /// An app with one thread of `turns` question/answer pairs, selected, and the window to draw it in.
     fn chat_app(turns: usize, estimate: bool) -> (App, egui::Context, String) {
         let ctx = egui::Context::default();
@@ -7053,7 +7345,7 @@ mod tests {
     }
 
     impl Window {
-        fn frame(&mut self, app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        fn frame(&mut self, app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
             self.time += 0.05;
             let input = egui::RawInput { events, time: Some(self.time), focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
@@ -7061,6 +7353,7 @@ mod tests {
                 app.main_panel(ui, &mut actions);
             });
             out.textures_delta.clear();
+            out
         }
 
         /// Frames until nothing is left to measure (at most `limit`); how many it took.
@@ -7230,6 +7523,90 @@ mod tests {
     }
 
     #[test]
+    fn thinking_is_visible_only_until_execution_or_completion() {
+        let (mut app, ctx, id) = chat_app(0, true);
+        let t = app.state.thread_mut(&id).unwrap();
+        t.busy = true;
+        t.items.extend([Item::User("check".into()), Item::Thought("private detail".into())]);
+        let mut window = Window { time: 0.0 };
+        let mut rendered = |app: &mut App| {
+            window.settle(app, &ctx, 5);
+            window.frame(app, &ctx, vec![]).shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n")
+        };
+        let first = rendered(&mut app);
+        assert!(first.contains(tr("Thinking")) && !first.contains("private detail"), "{first}");
+        let tool = |title: &str| Item::Tool(crate::model::ToolItem {
+            context: Default::default(), id: title.into(), title: title.into(), status: "completed".into(), kind: "execute".into(), text: String::new(),
+        });
+        app.state.thread_mut(&id).unwrap().items.extend([
+            tool("git grep main"), Item::Thought("more".into()), tool("cargo test --offline"),
+        ]);
+        let work = rendered(&mut app);
+        assert!(!work.contains(tr("Thinking")));
+        assert!(work.contains(tr("Search code")) && work.contains(tr("Run tests")), "{work}");
+        let t = app.state.thread_mut(&id).unwrap();
+        t.items.push(Item::Thought("done".into()));
+        t.busy = false;
+        assert!(!rendered(&mut app).contains(tr("Thinking")));
+    }
+
+    #[test]
+    fn clicking_a_live_choice_bypasses_the_prompt_queue() {
+        let (mut app, ctx, id) = chat_app(1, true);
+        app.settings_open = false;
+        app.state.thread_mut(&id).unwrap().busy = true;
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion {
+            title: "Which?".into(), options: vec!["First option".into(), "Second option".into()], reply,
+        });
+        let mut window = Window { time: 0.0 };
+        window.settle(&mut app, &ctx, 5);
+        let out = window.frame(&mut app, &ctx, vec![]);
+        let pos = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Second option" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).unwrap();
+        for pressed in [true, false] {
+            window.frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(answer.try_recv().unwrap(), "Second option");
+        assert!(app.state.thread(&id).unwrap().busy);
+        assert!(app.queue.is_empty());
+    }
+
+    #[test]
+    fn dismissing_a_choice_dialog_preserves_the_draft() {
+        let (mut app, ctx, id) = chat_app(1, true);
+        app.settings_open = false;
+        app.draft.text = "unfinished".into();
+        app.questions.insert(id.clone(), ("Which?\n- A\n- B".into(), Instant::now()));
+        let mut window = Window { time: 0.0 };
+        window.settle(&mut app, &ctx, 5);
+        assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+        window.frame(&mut app, &ctx, vec![egui::Event::Key {
+            key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        assert!(!app.questions.contains_key(&id));
+        assert!(app.queue.is_empty());
+        assert_eq!(app.draft.text, "unfinished");
+    }
+
+    #[test]
+    fn interactive_questions_require_a_complete_choice_list() {
+        let text = "截图中主要想调整哪一处？\n\n- 缩小左右边距\n- 短对话靠下\n- 两者都调整";
+        assert_eq!(choice_prompt(text).unwrap().1, ["缩小左右边距", "短对话靠下", "两者都调整"]);
+        assert_eq!(choice_prompt("Which one?\n1. A\n2. B").unwrap().1, ["A", "B"]);
+        for plain in ["Summary\n- A\n- B", "Which?\n- A", "Which?\n- A\n- B\nMore text", "Why?\nExplanation"] {
+            assert!(choice_prompt(plain).is_none());
+        }
+    }
+
+    #[test]
     fn markdown_blocks() {
         let text = "# Title\nfirst line\nsecond line\n\n- one\n* two\n```rust\nlet x = 1;\n\nlet y = 2;\n```\nafter";
         assert_eq!(
@@ -7243,6 +7620,24 @@ mod tests {
                 Block::Para("after".into()),
             ]
         );
+    }
+
+    #[test]
+    fn selectable_link_cursor() {
+        let ctx = egui::Context::default();
+        let cursor = |text: &str| {
+            let input = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(5.0, 10.0))], ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.style_mut().interaction.selectable_labels = true;
+                inline_label(ui, text, &theme::pal(ui));
+            });
+            out.textures_delta.clear();
+            out.platform_output.cursor_icon
+        };
+        cursor("Release");
+        assert_eq!(cursor("[Release](https://github.com)"), egui::CursorIcon::PointingHand);
+        assert_eq!(cursor("Release"), egui::CursorIcon::Text);
+        assert_eq!(cursor("[Release]()"), egui::CursorIcon::Text);
     }
 
     #[test]
@@ -7389,3 +7784,6 @@ mod about_menu {
         OPEN.replace(false)
     }
 }
+
+#[path = "document.rs"]
+pub(crate) mod document;

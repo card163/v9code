@@ -88,17 +88,12 @@ pub fn apply(text: &mut String, sels: &mut Vec<Sel>, primary: usize, edit: Edit)
 
 /// The word around character `i`: `(start, end)`, empty when `i` is not in or next to a word.
 pub fn word_at(text: &str, i: usize) -> (usize, usize) {
-    let chars: Vec<char> = text.chars().collect();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut s = i.min(chars.len());
-    let mut e = s;
-    while s > 0 && word(chars[s - 1]) {
-        s -= 1;
-    }
-    while e < chars.len() && word(chars[e]) {
-        e += 1;
-    }
-    (s, e)
+    let word = |c: &char| c.is_alphanumeric() || *c == '_';
+    let byte = byte_of(text, i);
+    let at = if byte == text.len() { text.chars().count() } else { i };
+    let left = text[..byte].chars().rev().take_while(word).count();
+    let right = text[byte..].chars().take_while(word).count();
+    (at - left, at + right)
 }
 
 /// Sorts selections, drops duplicates and ones that overlap an earlier one; returns where the

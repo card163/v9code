@@ -190,7 +190,7 @@ impl Bridge {
             "write_file" => self.write_file(args).await,
             "edit_file" => self.edit_file(args).await,
             "run_command" => self.run_command(args).await,
-            "browser" | "simulator" | "terminal" | "app" | "http" => return self.device(name, args).await,
+            "ask_user" | "browser" | "simulator" | "terminal" | "app" | "http" => return self.device(name, args).await,
             other => Err(format!("unknown tool {other}")),
         };
         match outcome {
@@ -201,7 +201,11 @@ impl Bridge {
 
     /// The browser and the iOS Simulator live in the client; its answer is text and maybe a picture.
     async fn device(&self, name: &str, args: &Value) -> Value {
-        match self.ask_client(&format!("v9/{name}"), args.clone()).await {
+        let mut params = args.clone();
+        if let Some(fields) = params.as_object_mut() {
+            fields.remove("purpose");
+        }
+        match self.ask_client(&format!("v9/{name}"), params).await {
             Ok(r) => {
                 let mut content = vec![json!({"type": "text", "text": r["text"].as_str().unwrap_or("")})];
                 if let Some(data) = r["image"]["data"].as_str() {
@@ -299,6 +303,8 @@ impl Drop for Guard {
     }
 }
 
+const ASK_RULE: &str = "When a user choice is needed, call ask_user with the question and options instead of printing a list or using another question tool. Wait for the answer before proceeding. Never use it for permissions or secrets.";
+
 fn tools(computer: &str) -> Value {
     let mut list = json!([
         {
@@ -370,6 +376,25 @@ fn tools(computer: &str) -> Value {
                 "text": {"type": "string"}, "name": {"type": "string"}}, "required": ["action"]},
         },
     ]);
+    if computer.contains(ASK_RULE) {
+        list.as_array_mut().unwrap().push(json!({
+            "name": "ask_user",
+            "description": "Show a single-choice dialog and return the selected text during this turn. Cancellation means no choice was made.",
+            "inputSchema": {"type": "object", "required": ["question", "options"], "properties": {
+                "question": {"type": "string", "minLength": 1, "maxLength": 500},
+                "options": {"type": "array", "minItems": 2, "maxItems": 10, "uniqueItems": true,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 600}}
+            }}
+        }));
+    }
+    for tool in list.as_array_mut().unwrap() {
+        if tool["name"] != "ask_user" {
+            tool["inputSchema"]["properties"]["purpose"] = json!({
+                "type": "string", "maxLength": 180,
+                "description": "Short user-facing sentence in the user's language naming the action, target and specific goal. Example: Read ui.rs to locate the stop button. Omit secrets, raw commands and private reasoning."
+            });
+        }
+    }
     // the facts about this computer sit on the tools that act on it, where every agent reads them
     if !computer.is_empty() {
         for tool in list.as_array_mut().into_iter().flatten() {
@@ -388,6 +413,7 @@ pub fn instructions(root: &str, computer: &str) -> String {
         "The user's project is a folder on the user's own computer: {root}. You are running on a different machine, so \
          your own file and shell tools do not see it. Use the {SERVER_NAME} tools (read_file, write_file, edit_file, run_command) for \
          everything in the project: reading and changing files, listing and searching them, running tests and git. \
+         For each workspace tool that accepts purpose, supply it in the user's language. Describe the concrete task outcome or check for this call. \
          The `browser` and `simulator` tools drive a web browser and the iOS Simulator on that computer, which the user watches; the `terminal` tool runs shells there that you work in unseen. \
          Anything about the user's computer (its IP address, files, installed tools, running processes, system state) is answered by running a command there with run_command or terminal, never by asking the user to run it and never from this machine.\n\n{computer}{}",
         v9_core::acp::PLAN_RULE
@@ -418,6 +444,10 @@ pub fn describe_computer(info: &Value) -> String {
         out.push_str(" Before typing into a terminal, read it to see where it is and what it is waiting for; if the user says they did something in their own terminal tab, read their tab (`list` shows it as \"panel N\").\n");
     } else {
         out.push_str("The user has not allowed the `terminal` tool, so use run_command for commands there.\n");
+    }
+    if info["ask_user"] == json!(true) {
+        out.push_str(ASK_RULE);
+        out.push('\n');
     }
     if info["http"] == json!(true) {
         out.push_str("The `http` tool makes web requests from this computer: use it for APIs, endpoint checks and the user's public IP, instead of a shell `curl`.\n");

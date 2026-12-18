@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The guided macOS installer (Introduction > License > Destination > Install > Summary), built by assets/make-pkg.sh.
+     @VERSION@ and @ARCH@ are filled in by the script. -->
+<installer-gui-script minSpecVersion="2">
+    <title>V9 Code</title>
+    <organization>dev.v9code</organization>
+    <background file="background.pdf" alignment="bottomleft" scaling="none" mime-type="application/pdf"/>
+    <background-darkAqua file="background-dark.pdf" alignment="bottomleft" scaling="none" mime-type="application/pdf"/>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="license.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <!-- the standard "Install for all users of this computer" / "Install for me only" choice; for me only goes to ~/Applications -->
+    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="true"/>
+    <options customize="never" require-scripts="false" hostArchitectures="@ARCH@" rootVolumeOnly="false"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="dev.v9code.client.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="dev.v9code.client.pkg" visible="false" title="V9 Code">
+        <pkg-ref id="dev.v9code.client.pkg"/>
+    </choice>
+    <pkg-ref id="dev.v9code.client.pkg" version="@VERSION@" onConclusion="none">V9-Code-component.pkg</pkg-ref>
+</installer-gui-script>

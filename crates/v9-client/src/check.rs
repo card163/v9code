@@ -176,12 +176,11 @@ fn json(text: &str, out: &mut Vec<(usize, usize, String)>) {
     if let Err(e) = serde_json::from_str::<serde_json::Value>(text) {
         let (line, col) = (e.line().max(1), e.column().max(1));
         let line_start: usize = text.split_inclusive('\n').take(line - 1).map(str::len).sum();
-        let rest = &text[line_start.min(text.len())..];
-        let at = line_start + rest.char_indices().nth(col - 1).map_or(rest.trim_end_matches('\n').len().saturating_sub(0), |(b, _)| b);
-        let at = at.min(text.len().saturating_sub(1));
+        // serde_json columns count bytes. Underline the complete UTF-8 character.
+        let at = text.floor_char_boundary((line_start + col - 1).min(text.len() - 1));
         let msg = e.to_string();
         let msg = msg.split(" at line ").next().unwrap_or(&msg).to_string();
-        out.push((at, at + 1, msg));
+        out.push((at, text.ceil_char_boundary(at + 1), msg));
     }
 }
 
@@ -247,6 +246,8 @@ mod tests {
 
     #[test]
     fn json_that_does_not_parse() {
+        let d = run(r#"{"中文":新}"#, Lang::Json);
+        assert_eq!((d[0].start, d[0].end), (6, 7));
         assert!(run("{\"a\": [1, 2]}", Lang::Json).is_empty());
         let d = run("{\n  \"a\": 1,\n  \"b\": \n}", Lang::Json);
         assert_eq!(d.len(), 1, "{d:?}");

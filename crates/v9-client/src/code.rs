@@ -12,6 +12,9 @@ use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
+#[derive(Clone, Copy, PartialEq)]
+enum MarkdownMode { Preview, Inline, Source }
+
 /// Files above this size are not opened (the editor holds the whole text).
 pub const MAX_FILE: u64 = 2 << 20;
 /// Files above this many bytes open without colours.
@@ -124,6 +127,29 @@ pub struct OpenFile {
     blocks: Vec<Block>,
     pub diags: Vec<crate::check::Diag>,
     tokens_of: (usize, u64),
+    markdown_mode: MarkdownMode,
+    line_bytes: Vec<usize>,
+    max_columns: usize,
+    editor_active: bool,
+    pending: Option<((usize, u64), std::sync::mpsc::Receiver<Analysis>)>,
+}
+
+struct Analysis {
+    runs: Vec<(usize, usize, Kind)>,
+    blocks: Vec<Block>,
+    diags: Vec<crate::check::Diag>,
+}
+
+fn analyze(text: &str, lang: Lang) -> Analysis {
+    let (runs, diags) = if text.len() <= MAX_HIGHLIGHT {
+        let runs = tokens(text, lang);
+        let diags = crate::check::check(text, lang, &runs);
+        (runs, diags)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let blocks = minimap_blocks(text, &runs);
+    Analysis { runs, blocks, diags }
 }
 
 /// One word of the text as the minimap draws it.
@@ -186,7 +212,7 @@ impl OpenFile {
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not a UTF-8 text file"))?;
-        Ok(OpenFile { path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), blocks: Vec::new(), diags: Vec::new(), tokens_of: (usize::MAX, 0) })
+        Ok(OpenFile { pending: None, line_bytes: Vec::new(), max_columns: 0, editor_active: false, markdown_mode: MarkdownMode::Preview, path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), blocks: Vec::new(), diags: Vec::new(), tokens_of: (usize::MAX, 0) })
     }
 
     pub fn dirty(&self) -> bool {
@@ -203,22 +229,64 @@ impl OpenFile {
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    /// The colour runs of the text, worked out again only when the text changed.
-    fn tokens(&mut self) -> &[(usize, usize, Kind)] {
-        self.refresh();
-        &self.tokens
-    }
-
-    fn refresh(&mut self) {
+    // Build line offsets and syntax data once per revision, shared by the gutter,
+    // visible source, minimap and diagnostics.
+    fn refresh(&mut self, ctx: &egui::Context) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.text.hash(&mut h);
         let key = (self.text.len(), h.finish());
         if self.tokens_of != key {
-            self.tokens = if self.text.len() > MAX_HIGHLIGHT { Vec::new() } else { tokens(&self.text, self.lang) };
-            self.blocks = minimap_blocks(&self.text, &self.tokens);
-            self.diags = if self.text.len() > MAX_HIGHLIGHT { Vec::new() } else { crate::check::check(&self.text, self.lang, &self.tokens) };
+            self.line_bytes.clear();
+            self.max_columns = 0;
+            let mut offset = 0;
+            for line in self.text.split('\n') {
+                self.line_bytes.push(offset);
+                self.max_columns = self.max_columns.max(line.len() + 3 * line.matches('\t').count());
+                offset += line.len() + 1;
+            }
             self.tokens_of = key;
+            self.diags.clear();
+        } else if self.pending.is_none() {
+            return;
         }
+        // One scan at a time per tab. If typing overtakes it, skip intermediate
+        // revisions and immediately schedule the most recent buffer.
+        if let Some((revision, rx)) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) if *revision == key => {
+                    self.pending = None;
+                    self.tokens = result.runs;
+                    self.blocks = result.blocks;
+                    self.diags = result.diags;
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                _ => self.pending = None,
+            }
+        }
+        if self.text.len() > 16_384 && self.lang != Lang::Markdown {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let text = self.text.clone();
+            let lang = self.lang;
+            let repaint = ctx.clone();
+            if std::thread::Builder::new().name("source-analysis".into()).spawn(move || {
+                if tx.send(analyze(&text, lang)).is_ok() {
+                    repaint.request_repaint();
+                }
+            }).is_ok() {
+                self.pending = Some((key, rx));
+                // Colour the first screen while the whole-file scan runs.
+                let end = self.line_bytes.get(96).copied().unwrap_or(self.text.len());
+                if self.tokens.is_empty() && end <= 16_384 && self.text.len() <= MAX_HIGHLIGHT {
+                    self.tokens = tokens(&self.text[..end], self.lang);
+                }
+                return;
+            }
+        }
+        let analysis = analyze(&self.text, self.lang);
+        self.tokens = analysis.runs;
+        self.blocks = analysis.blocks;
+        self.diags = analysis.diags;
     }
 }
 
@@ -520,6 +588,191 @@ fn layout_job(text: &str, runs: &[(usize, usize, Kind)], font: &egui::FontId, pl
         job.append(&text[at..], 0.0, fmt(plain));
     }
     job
+}
+
+// TextEdit keeps the entire source for undo, clipboard and IME. Outside the
+// viewport, share unpainted rows by character count so global cursor offsets
+// remain valid. Always shape the caret neighbourhood for vertical navigation.
+fn source_viewport(
+    ui: &egui::Ui, text: &str, runs: &[(usize, usize, Kind)], visible: std::ops::Range<usize>,
+    caret: usize, viewport: egui::Rect, font: &egui::FontId, plain: Color32, dark: bool,
+) -> std::sync::Arc<egui::Galley> {
+    use std::sync::Arc;
+    let scale = ui.ctx().pixels_per_point();
+    let format = TextFormat { font_id: font.clone(), color: plain, line_height: Some(EDITOR_LINE), ..Default::default() };
+    let job = LayoutJob::simple_format(text.to_owned(), format.clone());
+    ui.fonts_mut(|fonts| {
+        let mut blanks = HashMap::new();
+        let mut rows = Vec::new();
+        let mut byte = 0;
+        let mut character = 0;
+        let mut after_caret = false;
+        for (i, line) in text.split('\n').enumerate() {
+            let count = line.chars().count();
+            let at_caret = (character..=character + count).contains(&caret);
+            let end = byte + line.len();
+            let row = if visible.contains(&i) || at_caret || after_caret {
+                // Minified ASCII has fixed advances. Shape only the horizontal
+                // window, retaining all hit-test positions for Home/End/selection.
+                let wide = count > 16_384 && line.is_ascii() && !line.contains('\t');
+                let width = fonts.glyph_width(font, '0');
+                let skip = if wide { ((viewport.left() / width) as usize).saturating_sub(64).min(count - 1) } else { 0 };
+                let lo = byte + skip;
+                let hi = if wide { end.min(lo + (viewport.width() / width).ceil() as usize + 128) } else { end };
+                let start = runs.partition_point(|r| r.1 <= lo);
+                let local: Vec<_> = runs[start..].iter().take_while(|r| r.0 < hi)
+                    .map(|&(a, b, kind)| (a.max(lo) - lo, b.min(hi) - lo, kind)).collect();
+                let mut layout = layout_job(&text[lo..hi], &local, font, plain, dark);
+                if line.is_empty() {
+                    layout = LayoutJob::simple_format(String::new(), format.clone());
+                }
+                let mut shaped = fonts.layout_job(layout);
+                if wide {
+                    let galley = Arc::make_mut(&mut shaped);
+                    let row = Arc::make_mut(&mut galley.rows[0].row);
+                    let delta = egui::vec2(skip as f32 * width, 0.);
+                    row.visuals.mesh.translate(delta);
+                    row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(delta);
+                    let window = std::mem::take(&mut row.glyphs);
+                    let last = row.visuals.glyph_vertex_range.end as u32;
+                    row.glyphs = line.bytes().enumerate().map(|(col, ch)| {
+                        let mut glyph = window[0].clone();
+                        glyph.chr = ch as char;
+                        glyph.pos.x = col as f32 * width;
+                        glyph.first_vertex = if col < skip { 0 } else {
+                            window.get(col - skip).map_or(last, |g| g.first_vertex)
+                        };
+                        glyph
+                    }).collect();
+                    row.size.x = count as f32 * width;
+                }
+                shaped
+            } else {
+                Arc::clone(blanks.entry(count).or_insert_with(|| {
+                    fonts.layout_job(LayoutJob::simple_format(" ".repeat(count), format.clone()))
+                }))
+            };
+            rows.push(row);
+            after_caret = at_caret;
+            byte = end + 1;
+            character += count + 1;
+        }
+        Arc::new(egui::Galley::concat(Arc::new(job), &rows, scale))
+    })
+}
+
+// Keep every source character in the galley so selection, undo and search use the
+// same offsets as TextEdit. Reveal syntax on the caret line for direct editing.
+fn markdown_job(text: &str, caret: Option<usize>, p: &Palette) -> LayoutJob {
+    use crate::ui::{bold_font, inline_ex, Style};
+    let mut job = LayoutJob::default();
+    let body = TextFormat {
+        font_id: egui::FontId::proportional(15.0),
+        line_height: Some(EDITOR_LINE),
+        color: p.text,
+        ..Default::default()
+    };
+    let hidden = TextFormat {
+        font_id: egui::FontId::monospace(0.1),
+        color: Color32::TRANSPARENT,
+        ..body.clone()
+    };
+    let code = TextFormat {
+        font_id: egui::FontId::monospace(EDITOR_FONT),
+        background: p.weak.gamma_multiply(0.13),
+        ..body.clone()
+    };
+    let mut start = 0;
+    let mut fence = None;
+    for row in text.split_inclusive('\n') {
+        let line = row.strip_suffix('\n').unwrap_or(row);
+        let end = start + row.chars().count();
+        let active = caret.is_some_and(|at| at >= start && (at < end || (at == end && !row.ends_with('\n'))));
+        start = end;
+        let marker = if active { TextFormat { color: p.weak, ..body.clone() } } else { hidden.clone() };
+        let trimmed = line.trim_start();
+        let delimiter = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if fence.is_some() || delimiter {
+            let mut fmt = &code;
+            if fence.is_none() {
+                let ch = trimmed.as_bytes()[0];
+                fence = Some((ch, trimmed.bytes().take_while(|&b| b == ch).count()));
+                fmt = &marker;
+            } else if let Some((ch, len)) = fence {
+                if trimmed.trim_end().len() >= len && trimmed.trim_end().bytes().all(|b| b == ch) {
+                    fence = None;
+                    fmt = &marker;
+                }
+            }
+            job.append(line, 0.0, fmt.clone());
+        } else {
+            let mut base = body.clone();
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+            let mut prefix = 0;
+            if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
+                base.font_id = bold_font((20.0 - level as f32).max(15.0));
+                base.color = p.accent;
+                prefix = level + 1;
+            } else if trimmed.starts_with("> ") {
+                base.italics = true;
+                base.color = p.weak;
+                prefix = 2;
+            } else if ["- ", "* ", "+ "].iter().any(|m| trimmed.starts_with(m)) {
+                prefix = 2;
+            }
+            let offset = line.len() - trimmed.len();
+            if offset > 0 {
+                job.append(&line[..offset], 0.0, body.clone());
+            }
+            if prefix > 0 {
+                let fmt = if level > 0 { marker.clone() } else { TextFormat { color: p.accent, ..body.clone() } };
+                job.append(&trimmed[..prefix], 0.0, fmt);
+            }
+            let mut rest = &trimmed[prefix..];
+            // Bound work on minified files and pathological unmatched delimiters.
+            if rest.len() <= 8192 {
+                for (style, run, url) in inline_ex(rest) {
+                    let (left, right) = match style {
+                        Style::Plain => (0, 0),
+                        Style::Bold => (2, 2),
+                        Style::Italic | Style::Code => (1, 1),
+                        Style::Link => (if rest.starts_with("![") { 2 } else { 1 }, url.len() + 3),
+                    };
+                    let mut fmt = base.clone();
+                    match style {
+                        Style::Plain => {}
+                        Style::Bold => fmt.font_id = bold_font(base.font_id.size),
+                        Style::Italic => fmt.italics = true,
+                        Style::Code => fmt = code.clone(),
+                        Style::Link => {
+                            fmt.color = p.link;
+                            fmt.underline = egui::Stroke::new(1.0, p.link);
+                        }
+                    }
+                    let finish = left + run.len();
+                    if left > 0 { job.append(&rest[..left], 0.0, marker.clone()); }
+                    job.append(&run, 0.0, fmt);
+                    if right > 0 { job.append(&rest[finish..finish + right], 0.0, marker.clone()); }
+                    rest = &rest[finish + right..];
+                }
+            }
+            if !rest.is_empty() { job.append(rest, 0.0, base); }
+        }
+        if row.ends_with('\n') { job.append("\n", 0.0, body.clone()); }
+    }
+    job
+}
+
+#[test]
+fn markdown_live_edit_keeps_source_offsets() {
+    let p = crate::theme::palette(true);
+    let text = "# 中文 **bold**\n- *item* [链接](地址) ![图](a.png)\r\n```rs\n**literal**\n```\n> `x`";
+    for caret in [None, Some(0), Some(15), Some(text.chars().count())] {
+        let job = markdown_job(text, caret, &p);
+        assert_eq!(job.text, text);
+        assert_eq!(job.sections[0].format.color == Color32::TRANSPARENT, caret != Some(0));
+        assert!(job.sections.iter().any(|s| &text[s.byte_range.start.0..s.byte_range.end.0] == "**literal**"));
+    }
 }
 
 // ---------------------------------------------------------------- the view
@@ -1031,7 +1284,16 @@ impl CodeView {
         // path under the tabs: project-relative, split into its parts
         let rel = roots.iter().find_map(|r| file.path.strip_prefix(r).ok()).unwrap_or(&file.path).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "  ›  ");
         ui.add_space(2.0);
-        ui.label(RichText::new(rel).small().color(p.weak));
+        if file.lang == Lang::Markdown {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut file.markdown_mode, MarkdownMode::Preview, tr("Live preview"));
+                ui.selectable_value(&mut file.markdown_mode, MarkdownMode::Inline, tr("Inline edit"));
+                ui.selectable_value(&mut file.markdown_mode, MarkdownMode::Source, tr("Markdown source"));
+                ui.add(egui::Label::new(RichText::new(rel).small().color(p.weak)).truncate());
+            });
+        } else {
+            ui.label(RichText::new(rel).small().color(p.weak));
+        }
         ui.add_space(4.0);
 
         let ctx = ui.ctx().clone();
@@ -1039,6 +1301,17 @@ impl CodeView {
         let font = egui::FontId::monospace(EDITOR_FONT);
         let edit_id = ui.make_persistent_id(("code_edit", &file.path));
         let find_id = ui.make_persistent_id("code_find");
+        if file.lang == Lang::Markdown && file.markdown_mode == MarkdownMode::Preview {
+            if self.find.open || self.select.is_some() || self.scroll_to.is_some() {
+                file.markdown_mode = MarkdownMode::Inline;
+            } else {
+                ctx.memory_mut(|m| m.surrender_focus(edit_id));
+                if let Some(target) = crate::ui::document::show(ui, &file.path, &file.text) {
+                    self.open(&target);
+                }
+                return;
+            }
+        }
         if self.extras_file.as_deref() != Some(file.path.as_path()) {
             self.extras.clear();
             self.extras_file = Some(file.path.clone());
@@ -1321,7 +1594,7 @@ impl CodeView {
         }
 
         // ---- problems found in the text
-        file.tokens();
+        file.refresh(&ctx);
         let diags: Vec<crate::check::Diag> = file.diags.clone();
         let mut goto_problem = None;
         // ---- status line first, so the text gets what is left
@@ -1349,12 +1622,16 @@ impl CodeView {
             });
         });
 
-        let lines = file.text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let lines = file.line_bytes.len();
         let digits = lines.to_string().len().max(3);
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let gutter_w = char_w * digits as f32 + 26.0;
         let gutter = if dark { Color32::from_rgb(0x85, 0x85, 0x85) } else { Color32::from_rgb(0x23, 0x78, 0x93) };
-        let runs: Vec<(usize, usize, Kind)> = file.tokens().to_vec();
+        // Keep the normal TextEdit for all interactions. On a newly opened large
+        // tab, avoid shaping offscreen glyphs until the user actually edits it.
+        file.editor_active |= focused || state_changed || self.find.open || self.jump.is_some()
+            || !self.extras.is_empty() || file.lang == Lang::Markdown;
+        let large = lines > 250 || file.text.len() > 16_384;
 
         // ---- the minimap on the right
         if ui.available_width() > 520.0 {
@@ -1427,18 +1704,64 @@ impl CodeView {
         if let Some(y) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(y);
         }
-        let sa = area.show(ui, |ui| {
+        let sa = area.show_viewport(ui, |ui, viewport| {
+            let first = ((viewport.top() / EDITOR_LINE).floor() as usize).saturating_sub(1).min(lines - 1);
+            let end = ((viewport.bottom() / EDITOR_LINE).ceil() as usize + 2).min(lines).max(first + 1);
+            let top = first as f32 * EDITOR_LINE;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                // line numbers: one monospace row per line, as high as the text rows
-                let numbers: String = (1..=lines).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+                let numbers: String = (first + 1..=end).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
                 ui.allocate_ui_with_layout(egui::vec2(gutter_w, 0.0), egui::Layout::top_down(egui::Align::Max), |ui| {
                     ui.set_width(gutter_w);
+                    ui.add_space(top);
                     ui.add(egui::Label::new(RichText::new(numbers).font(font.clone()).line_height(Some(EDITOR_LINE)).color(gutter)).selectable(false));
                 });
                 ui.add_space(10.0);
+                let runs = &file.tokens;
+                if large && !file.editor_active {
+                    let origin = ui.cursor().min;
+                    let size = egui::vec2((file.max_columns as f32 * char_w).max(ui.available_width()), lines as f32 * EDITOR_LINE);
+                    let rect = egui::Rect::from_min_size(origin, size);
+                    let pressed = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos()
+                        .is_some_and(|pos| rect.intersect(ui.clip_rect()).contains(pos)));
+                    if !pressed {
+                        // Register the same widget id so the first press goes straight
+                        // to TextEdit, including drag selection and context menus.
+                        ui.allocate_space(size);
+                        ui.interact(rect, edit_id, egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Text);
+                        let mut lo = file.line_bytes[first];
+                        let mut hi = file.line_bytes.get(end).map_or(file.text.len(), |n| n - 1);
+                        let mut left = 0.;
+                        if end == first + 1 && hi - lo > 16_384 {
+                            let line = &file.text[lo..hi];
+                            if line.is_ascii() && !line.contains('\t') {
+                                let skip = ((viewport.left() / char_w) as usize).saturating_sub(32).min(line.len());
+                                left = skip as f32 * char_w;
+                                lo += skip;
+                                hi = hi.min(lo + (viewport.width() / char_w).ceil() as usize + 64);
+                            }
+                        }
+                        let start = runs.partition_point(|r| r.1 <= lo);
+                        let visible: Vec<_> = runs[start..].iter().take_while(|r| r.0 < hi)
+                            .map(|&(a, b, kind)| (a.max(lo) - lo, b.min(hi) - lo, kind)).collect();
+                        let job = layout_job(&file.text[lo..hi], &visible, &font, plain, dark);
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        ui.painter().galley(origin + egui::vec2(left, top), galley, plain);
+                        return;
+                    }
+                    file.editor_active = true;
+                }
+                let live = file.lang == Lang::Markdown && file.markdown_mode == MarkdownMode::Inline;
+                let caret = ctx.memory(|m| m.has_focus(edit_id)).then_some(prim.head);
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
-                    let job = layout_job(text.as_str(), &runs, &font, plain, dark);
+                    if large && !live {
+                        return source_viewport(ui, text.as_str(), runs, first.saturating_sub(4)..end + 4, prim.head, viewport, &font, plain, dark);
+                    }
+                    let job = if live {
+                        markdown_job(text.as_str(), caret, p)
+                    } else {
+                        layout_job(text.as_str(), runs, &font, plain, dark)
+                    };
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
                 let out = egui::TextEdit::multiline(&mut file.text)
@@ -2223,4 +2546,116 @@ mod lang_tests {
         assert!(k.contains(&("function", Kind::Keyword)) && k.contains(&("return", Kind::Keyword)));
         assert!(!k.contains(&("class", Kind::Keyword)), "$class is a variable: {k:?}");
     }
+}
+
+#[test]
+fn edit_and_save_in_markdown_preview() {
+    let path = std::env::temp_dir().join(format!("v9-preview-{}.md", std::process::id()));
+    std::fs::write(&path, "# 标题\n**内容**").unwrap();
+    let mut cv = CodeView::default();
+    cv.open(&path);
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let p = crate::theme::palette(true);
+    for step in 0..3 {
+        let mut input = egui::RawInput::default();
+        if step == 2 { input.events.push(egui::Event::Text("新".into())); }
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if step == 1 {
+                    cv.select = Some((7, 7));
+                    let id = ui.make_persistent_id(("code_edit", &path));
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                cv.editor(ui, &[], &p);
+            });
+        });
+        out.textures_delta.clear();
+    }
+    assert!(cv.tabs[0].dirty());
+    cv.save_active();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# 标题\n**新内容**");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn large_source_open() {
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let p = crate::theme::palette(true);
+    for (ext, line) in [("rs", "let value = compute(42); // example"), ("json", "    \"name\": \"value\","), ("txt", "一段普通文本 with words")] {
+        let path = std::env::temp_dir().join(format!("v9-open-{}.{ext}", std::process::id()));
+        let text = if ext == "json" { format!("{{\n{}\"end\": true\n}}", format!("{line}\n").repeat(5000)) } else { format!("{line}\n").repeat(5000) };
+        std::fs::write(&path, &text).unwrap();
+        let mut cv = CodeView::default();
+        let start = std::time::Instant::now();
+        cv.open(&path);
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 720.))),
+            ..Default::default()
+        }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| cv.editor(ui, &[], &p));
+        });
+        eprintln!("{ext} first frame {:?}", start.elapsed());
+        out.textures_delta.clear();
+        assert_eq!(cv.tabs[0].text, text);
+        assert!(!cv.tabs[0].editor_active);
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().contains(line) && t.galley.rows.len() < 100)));
+        // Keep successive file clicks outside egui's double-click radius.
+        let pos = egui::pos2(110., match ext { "rs" => 105., "json" => 147., _ => 189. });
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        for events in [vec![egui::Event::PointerMoved(pos), button(true)], vec![button(false)], vec![egui::Event::Text("新".into())]] {
+            let started = std::time::Instant::now();
+            let mut out = ctx.run_ui(egui::RawInput {
+                events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 720.))),
+                ..Default::default()
+            }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| cv.editor(ui, &[], &p));
+            });
+            eprintln!("{ext} interaction {:?}", started.elapsed());
+            out.textures_delta.clear();
+        }
+        assert!(cv.tabs[0].editor_active);
+        assert!(cv.tabs[0].text.find('新').is_some_and(|i| i > 0 && i < 500));
+        assert_eq!(cv.tabs[0].text.replace('新', ""), text);
+        cv.save_active();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cv.tabs[0].text);
+        let mut undo = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND,
+            }],
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 720.))),
+            ..Default::default()
+        }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| cv.editor(ui, &[], &p));
+        });
+        undo.textures_delta.clear();
+        assert!(cv.tabs[0].text == text, "undo should restore the complete file");
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn viewport_keeps_global_positions_and_limits_meshes() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let font = egui::FontId::monospace(EDITOR_FONT);
+        let width = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let viewport = egui::Rect::from_min_size(egui::pos2(width * 18000., 0.), egui::vec2(800., 600.));
+        let text = format!("{}\n中文\n\n{}\n", "abc\n".repeat(900), "x".repeat(30000));
+        let g = source_viewport(ui, &text, &[], 900..905, 3601, viewport, &font, Color32::WHITE, true);
+        assert_eq!(g.text(), text);
+        assert_eq!(g.end().index.0, text.chars().count());
+        assert_eq!(g.rows[901].text(), "中文");
+        assert_eq!(g.rows[903].glyphs.len(), 30000);
+        assert!(g.num_vertices < 2000);
+        let index = 3605 + 18020;
+        let rect = g.pos_from_cursor(CCursor::new(index));
+        assert!((rect.top() - 903. * EDITOR_LINE).abs() < 1.);
+        assert_eq!(g.cursor_from_pos(rect.center().to_vec2()).index.0, index);
+    });
+    out.textures_delta.clear();
 }

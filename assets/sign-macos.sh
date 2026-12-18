@@ -4,6 +4,10 @@
 #   APPLE_CERTIFICATE           base64 of the Developer ID Application .p12
 #   APPLE_CERTIFICATE_PASSWORD  its password
 #   APPLE_ID, APPLE_PASSWORD (an app-specific password), APPLE_TEAM_ID  for notarization
+# Optional, for a signed guided installer (.pkg), which needs a "Developer ID Installer" certificate:
+#   APPLE_INSTALLER_CERTIFICATE (base64 of its .p12; omit it when APPLE_CERTIFICATE holds it too),
+#   APPLE_INSTALLER_CERTIFICATE_PASSWORD (omit when it is the same password)
+# Set PKG_OUT=path/to/V9-Code.pkg (and PKG_ARCH) to also build, sign and notarize the installer.
 set -eu
 APP="$1"
 shift
@@ -55,6 +59,28 @@ for f in "$@"; do
   ditto -c -k --keepParent "$f" "$TMP/notarize-tool.zip"
   notarize "$TMP/notarize-tool.zip"
 done
+
+# the guided installer, around the app that was just signed and stapled
+if [ -n "${PKG_OUT:-}" ]; then
+  if [ -n "${APPLE_INSTALLER_CERTIFICATE:-}" ]; then
+    echo "$APPLE_INSTALLER_CERTIFICATE" | base64 --decode > "$TMP/installer.p12"
+    security import "$TMP/installer.p12" -P "${APPLE_INSTALLER_CERTIFICATE_PASSWORD:-$APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "$KC"
+    security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC" > /dev/null
+    rm -f "$TMP/installer.p12"
+  fi
+  INSTALLER_IDENTITY="$(security find-identity -v "$KC" | grep "Developer ID Installer" | head -1 | sed -E 's/.*"(.+)".*/\1/')"
+  if [ -n "$INSTALLER_IDENTITY" ]; then
+    echo "signing the installer as: $INSTALLER_IDENTITY"
+    export INSTALLER_IDENTITY
+  else
+    echo "no 'Developer ID Installer' identity: the installer is built unsigned (the app inside is still signed)" >&2
+  fi
+  "$(dirname "$0")/make-pkg.sh" "$APP" "$PKG_OUT" "${PKG_ARCH:-}"
+  if [ -n "$INSTALLER_IDENTITY" ]; then
+    notarize "$PKG_OUT"
+    xcrun stapler staple "$PKG_OUT"
+  fi
+fi
 
 security delete-keychain "$KC"
 echo "signed and notarized"

@@ -86,6 +86,8 @@ pub struct PlanRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolItem {
+    #[serde(default)]
+    pub context: v9_core::acp::ToolContext,
     pub id: String,
     pub title: String,
     pub kind: String,
@@ -115,10 +117,93 @@ fn transcript(items: &[Item]) -> Option<String> {
     (!keep.trim().is_empty()).then_some(keep.trim_end().to_string())
 }
 
+impl ToolItem {
+    fn action(&self) -> &str {
+        let title = self.title.trim();
+        let name = title.rsplit("__").next().unwrap_or(title);
+        let action = match name {
+            "read_file" | "Read" => "Read files",
+            "edit_file" | "write_file" | "Edit" | "Write" => "Edit files",
+            "ask_user" => "Ask for a choice",
+            "browser" => "Inspect browser",
+            "terminal" => "Use terminal",
+            "Grep" | "Glob" => "Search code",
+            _ => match self.kind.as_str() {
+                "read" => "Read files", "search" => "Search code", "fetch" => "Request web content",
+                "edit" => "Edit files", "delete" => "Delete files", "move" => "Move files",
+                _ => v9_core::acp::command_action(title).unwrap_or_else(|| {
+                    if matches!(name, "run_command" | "Shell" | "Bash" | "Terminal" | "") { "Run shell command" }
+                    else { title }
+                }),
+            },
+        };
+        action
+    }
+
+    pub fn explanation(&self) -> String {
+        use crate::i18n::{tr, trf};
+        if let Some(purpose) = &self.context.purpose {
+            return purpose.clone();
+        }
+        let action = self.action();
+        if let Some(target) = self.context.target.as_deref() {
+            let template = match action {
+                "Read files" => "Read {} to understand the current implementation",
+                "Edit files" => "Edit {} to apply the requested changes",
+                "Search code" => "Search {} for matching code",
+                "Check code" => "Check {} for errors",
+                "Run tests" => "Run tests for {} to check for regressions",
+                "Build project" => "Build {} to verify it compiles",
+                "Review changes" => "Review changes in {} to verify the edits",
+                _ => return format!("{} · {target}", tr(action)),
+            };
+            return trf(template, &[target]);
+        }
+        tr(match action {
+            "Search code" => "Search code to locate the relevant implementation",
+            "Read files" => "Read files to understand the current implementation",
+            "Inspect project files" => "Inspect the project layout to locate relevant files",
+            "Review changes" => "Review changes to verify what was modified",
+            "Check commit history" => "Check commit history to trace earlier changes",
+            "Check code" => "Check code for compilation or lint errors",
+            "Run tests" => "Run tests to check for regressions",
+            "Build project" => "Build the project to verify it compiles",
+            "Edit files" => "Edit files to apply the requested changes",
+            _ => action,
+        }).to_owned()
+    }
+}
+
+pub fn tool_summary(tools: &[&ToolItem]) -> String {
+    let mut labels = Vec::new();
+    let mut failed = 0;
+    for tool in tools {
+        failed += usize::from(tool.status == "failed");
+        let label = crate::i18n::tr(tool.action()).lines().next().unwrap_or_default();
+        // Keep the latest action visible even during a long sequence of different tools.
+        if let Some(i) = labels.iter().position(|s| *s == label) {
+            labels.remove(i);
+        }
+        labels.push(label);
+        if labels.len() > 3 { labels.remove(0); }
+    }
+    let sep = if crate::i18n::current() == crate::i18n::Lang::Zh { "、" } else { ", " };
+    let mut text = labels.iter().map(|s| {
+        if s.chars().count() > 32 { format!("{}…", s.chars().take(31).collect::<String>()) } else { s.to_string() }
+    }).collect::<Vec<_>>().join(sep);
+    if let Some(current) = tools.iter().rev().find(|t| matches!(t.status.as_str(), "pending" | "in_progress")).or_else(|| tools.last()) {
+        if current.context.purpose.is_some() || current.context.target.is_some() || labels.len() == 1 {
+            text = current.explanation();
+        }
+    }
+    if tools.len() > 1 { text.push_str(&crate::i18n::trf(" · {} steps", &[&tools.len().to_string()])); }
+    if failed > 0 { text.push_str(&crate::i18n::trf(", {} failed", &[&failed.to_string()])); }
+    text
+}
+
 /// What the finished turn did, for a turn that worked (ran tools) but ended without a closing word
-/// from the agent: "Edited 2 files, ran 3 commands, 1 failed".
+/// from the agent.
 fn turn_summary(items: &[Item]) -> Option<String> {
-    use crate::i18n::{self, trf};
     let from = items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |i| i + 1);
     let turn = &items[from..];
     let last_work = turn.iter().rposition(|i| matches!(i, Item::Tool(_)))?;
@@ -126,22 +211,7 @@ fn turn_summary(items: &[Item]) -> Option<String> {
         return None;
     }
     let tools: Vec<&ToolItem> = turn.iter().filter_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).collect();
-    let failed = tools.iter().filter(|t| t.status == "failed").count();
-    let edits = tools.iter().filter(|t| matches!(t.kind.as_str(), "edit" | "delete" | "move")).count();
-    let files = turn.iter().find_map(|i| if let Item::Changes { files, .. } = i { Some(files.len()) } else { None }).unwrap_or(edits);
-    let mut parts = Vec::new();
-    if edits > 0 {
-        parts.push(trf("Edited {} files", &[&files.to_string()]));
-    }
-    if tools.len() > edits {
-        parts.push(trf(if edits > 0 { "ran {} commands" } else { "Ran {} commands" }, &[&(tools.len() - edits).to_string()]));
-    }
-    let sep = if i18n::current() == i18n::Lang::Zh { "\u{ff0c}" } else { ", " };
-    let mut text = parts.join(sep);
-    if failed > 0 {
-        text.push_str(&trf(", {} failed", &[&failed.to_string()]));
-    }
-    Some(text)
+    Some(tool_summary(&tools))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -486,7 +556,7 @@ pub enum Event {
     Permission { thread: String, req: String, title: String, options: Vec<OptionRow> },
     Done { thread: String, result: Result<String, String> },
     /// A title for the thread and a guess at the next message, from the agent's side session.
-    Assist { thread: String, title: Option<String>, next: Option<String> },
+    Assist { thread: String, title: Option<String>, next: Option<String>, notice: Option<String> },
     /// What the agent says follows the caret in the editor; the UI hands it to the editor, the state ignores it.
     Completion { thread: String, id: u64, text: String },
     /// The files a finished turn changed, measured from the checkpoint taken before it.
@@ -774,7 +844,7 @@ impl State {
                 }
             }
             Event::Completion { .. } => {}
-            Event::Assist { thread, title, next } => {
+            Event::Assist { thread, title, next, .. } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     if let Some(title) = title {
                         t.title = title.chars().take(40).collect();
@@ -931,18 +1001,21 @@ fn apply_update(items: &mut Vec<Item>, update: Update) {
         },
         Update::UserText(_) | Update::Usage { .. } | Update::Commands(_) | Update::CurrentMode(_) | Update::ConfigOptions(_) | Update::Other(_) => {}
         Update::ToolCall(c) => items.push(Item::Tool(ToolItem {
+            context: c.context,
             id: c.id,
             title: c.title,
             kind: c.kind,
             status: if c.status.is_empty() { "pending".into() } else { c.status },
             text: c.text,
         })),
-        Update::ToolCallUpdate { id, title, status, text } => {
+        Update::ToolCallUpdate { id, title, status, text, context } => {
             let found = items.iter_mut().rev().find_map(|i| match i {
                 Item::Tool(t) if t.id == id => Some(t),
                 _ => None,
             });
             if let Some(t) = found {
+                if context.purpose.is_some() { t.context.purpose = context.purpose; }
+                if context.target.is_some() { t.context.target = context.target; }
                 if let Some(v) = title {
                     t.title = v;
                 }
@@ -999,8 +1072,28 @@ mod tests {
     }
 
     #[test]
+    fn tool_purpose_survives_updates_and_old_records_still_load() {
+        let mut items = Vec::new();
+        let purpose = "查看 ui.rs，定位停止按钮的绘制位置";
+        for update in [
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"1","title":"read_file","kind":"read",
+                "rawInput":{"arguments":{"path":"/project/src/ui.rs","purpose":purpose}}}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed"}),
+        ] {
+            let (_, event) = v9_core::acp::parse_update(&serde_json::json!({"sessionId":"s","update":update})).unwrap();
+            apply_update(&mut items, event);
+        }
+        let Item::Tool(tool) = &items[0] else { panic!() };
+        assert_eq!(tool.explanation(), purpose);
+        assert_eq!(tool.context.target.as_deref(), Some("ui.rs"));
+        assert_eq!(tool_summary(&[tool]), purpose);
+        let old: ToolItem = serde_json::from_str(r#"{"id":"2","title":"cargo test","kind":"execute","status":"completed","text":""}"#).unwrap();
+        assert_eq!(old.explanation(), crate::i18n::tr("Run tests to check for regressions"));
+    }
+
+    #[test]
     fn a_turn_that_only_worked_gets_a_summary() {
-        let tool = |kind: &str, status: &str| Item::Tool(ToolItem { id: "t".into(), title: "x".into(), kind: kind.into(), status: status.into(), text: String::new() });
+        let tool = |kind: &str, status: &str| Item::Tool(ToolItem { context: Default::default(), id: "t".into(), title: "x".into(), kind: kind.into(), status: status.into(), text: String::new() });
         let items = vec![Item::User("go".into()), tool("edit", "completed"), tool("execute", "failed")];
         let s = turn_summary(&items).unwrap();
         assert!(s.contains('1') && s.contains("failed") || s.contains('1'));
@@ -1079,10 +1172,10 @@ mod tests {
     #[test]
     fn tool_calls_update_in_place() {
         let (mut s, id) = state();
-        let call = ToolCall { id: "t1".into(), title: "Read".into(), kind: "read".into(), status: "in_progress".into(), text: String::new() };
+        let call = ToolCall { context: Default::default(), id: "t1".into(), title: "Read".into(), kind: "read".into(), status: "in_progress".into(), text: String::new() };
         s.apply(Event::Update { thread: id.clone(), update: Update::ToolCall(call) });
         s.apply(Event::Update { thread: id.clone(), update: Update::AgentText("between".into()) });
-        s.apply(Event::Update { thread: id.clone(), update: Update::ToolCallUpdate { id: "t1".into(), title: None, status: Some("completed".into()), text: Some("ok".into()) } });
+        s.apply(Event::Update { thread: id.clone(), update: Update::ToolCallUpdate { context: Default::default(), id: "t1".into(), title: None, status: Some("completed".into()), text: Some("ok".into()) } });
         let items = &s.thread(&id).unwrap().items;
         assert_eq!(items.len(), 2);
         let Item::Tool(t) = &items[0] else { panic!() };

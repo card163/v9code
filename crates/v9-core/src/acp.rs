@@ -52,8 +52,52 @@ pub fn prompt_params_with(session_id: &str, text: &str, images: &[Image]) -> Val
     json!({"sessionId": session_id, "prompt": blocks})
 }
 
+/// Display metadata only. Never persist the entire tool input or its command arguments.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ToolContext {
+    pub purpose: Option<String>,
+    pub target: Option<String>,
+}
+
+fn command_target(command: &str) -> Option<&str> {
+    let action = command_action(command)?;
+    let mut words = command.split([';', '|', '&', '\n']).find(|part| command_action(part) == Some(action))?.split_whitespace();
+    let target = match action {
+        "Run tests" | "Check code" | "Build project" => {
+            if words.next()? != "cargo" { return None; }
+            words.find(|word| matches!(*word, "-p" | "--package"))?;
+            words.next()?
+        }
+        "Read files" | "Review changes" | "Search code" => {
+            let last = words.last()?.trim_matches(['\'', '"']).rsplit('/').next()?;
+            if !last.contains('.') || last.starts_with('.') { return None; }
+            last
+        }
+        _ => return None,
+    };
+    (!target.is_empty() && target.len() <= 80 && !target.starts_with('-')
+        && target.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))).then_some(target)
+}
+
+fn tool_context(u: &Value) -> ToolContext {
+    let raw = &u["rawInput"];
+    let args = raw.get("arguments").filter(|v| v.is_object()).unwrap_or(raw);
+    let purpose = [&args["purpose"], &raw["purpose"], &args["description"], &args["justification"]]
+        .into_iter().filter_map(Value::as_str).map(str::trim).find(|s| !s.is_empty())
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect());
+    let target = [&args["path"], &args["file_path"], &u["locations"][0]["path"]]
+        .into_iter().filter_map(Value::as_str).filter_map(|s| s.rsplit(['/', '\\']).next())
+        .find(|s| !s.is_empty() && s.len() <= 100 && !s.contains(['?', '#']) && !s.chars().any(char::is_control))
+        .or_else(|| {
+            let command = &args["command"];
+            command.as_str().or_else(|| command.as_array()?.last()?.as_str()).or_else(|| u["title"].as_str()).and_then(command_target)
+        }).map(str::to_owned);
+    ToolContext { purpose, target }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ToolCall {
+    pub context: ToolContext,
     pub id: String,
     pub title: String,
     pub kind: String,
@@ -74,7 +118,7 @@ pub enum Update {
     UserText(String),
     ToolCall(ToolCall),
     /// Only the fields that changed are set.
-    ToolCallUpdate { id: String, title: Option<String>, status: Option<String>, text: Option<String> },
+    ToolCallUpdate { context: ToolContext, id: String, title: Option<String>, status: Option<String>, text: Option<String> },
     Plan(Vec<PlanEntry>),
     Commands(Vec<(String, String)>),
     /// The agent switched mode by itself (or confirmed a switch).
@@ -107,6 +151,54 @@ fn parse_limits(meta: &Value) -> Vec<Limit> {
     out
 }
 
+/// Summarize common shell operations without storing arguments from rawInput.
+pub fn command_action(command: &str) -> Option<&'static str> {
+    for segment in command.split([';', '&', '|', '\n']) {
+        let segment = segment.trim();
+        let segment = ["Run ", "Ran ", "Bash: ", "run_command: ", "bash -lc ", "sh -c ", "zsh -lc "]
+            .iter().find_map(|prefix| segment.strip_prefix(prefix)).unwrap_or(segment);
+        let mut words = segment.split_whitespace();
+        let Some(first) = words.next() else { continue };
+        let exe = first.rsplit('/').next()?.trim_matches(['\'','"', '`']);
+        let arg = words.next().unwrap_or_default();
+        let action = match (exe, arg) {
+            ("cd" | "export" | "env", _) => continue,
+            ("git", "grep") | ("rg" | "grep" | "ag", _) => "Search code",
+            ("git", "diff" | "status" | "show") => "Review changes",
+            ("git", "log" | "blame") => "Check commit history",
+            ("git", _) => "Run Git",
+            ("ls" | "find" | "tree" | "pwd" | "fd", _) => "Inspect project files",
+            ("cat" | "head" | "tail" | "less" | "awk", _) => "Read files",
+            ("sed", a) if a.starts_with("-i") => "Edit files",
+            ("sed", _) => "Read files",
+            ("cargo" | "go" | "npm" | "pnpm" | "yarn", "test") | ("pytest" | "jest" | "vitest", _) => "Run tests",
+            ("cargo", "check" | "clippy") | ("tsc" | "eslint", _) => "Check code",
+            ("cargo" | "go" | "yarn" | "pnpm", "build") | ("make" | "cmake", _) => "Build project",
+            ("npm" | "pnpm" | "yarn", "run") => match words.next()? {
+                "build" => "Build project", "test" => "Run tests", "lint" => "Check code", _ => "Run project script",
+            },
+            ("python" | "python3", _) => "Run Python script",
+            ("node", _) => "Run JavaScript",
+            ("curl" | "wget", _) => "Request web content",
+            _ => continue,
+        };
+        return Some(action);
+    }
+    None
+}
+
+fn tool_title(u: &Value) -> String {
+    let title = str_field(u, "title");
+    if matches!(title.rsplit("__").next(), Some("run_command" | "Bash" | "Shell" | "Terminal" | "")) {
+        let raw = &u["rawInput"];
+        let command = raw.get("arguments").filter(|v| v.is_object()).unwrap_or(raw).get("command").unwrap_or(&Value::Null);
+        if let Some(action) = command.as_str().or_else(|| command.as_array()?.last()?.as_str()).and_then(command_action) {
+            return action.into();
+        }
+    }
+    title
+}
+
 /// Reads the params of a `session/update` notification into `(session id, update)`.
 pub fn parse_update(params: &Value) -> Option<(String, Update)> {
     let session = params.get("sessionId")?.as_str()?.to_string();
@@ -118,13 +210,15 @@ pub fn parse_update(params: &Value) -> Option<(String, Update)> {
         "agent_thought_chunk" => Update::AgentThought(text(u)),
         "user_message_chunk" => Update::UserText(text(u)),
         "tool_call" => Update::ToolCall(ToolCall {
+            context: tool_context(u),
             id: str_field(u, "toolCallId"),
-            title: str_field(u, "title"),
+            title: tool_title(u),
             kind: str_field(u, "kind"),
             status: str_field(u, "status"),
             text: text(u),
         }),
         "tool_call_update" => Update::ToolCallUpdate {
+            context: tool_context(u),
             id: str_field(u, "toolCallId"),
             title: opt_str(u, "title"),
             status: opt_str(u, "status"),
@@ -205,6 +299,7 @@ pub fn parse_permission(params: &Value) -> Option<PermissionRequest> {
     Some(PermissionRequest {
         session_id: str_field(params, "sessionId"),
         tool: ToolCall {
+            context: tool_context(tool),
             id: str_field(tool, "toolCallId"),
             title: str_field(tool, "title"),
             kind: str_field(tool, "kind"),
@@ -273,6 +368,19 @@ mod tests {
         let v = prompt_params_with("s", "", &[img]);
         assert_eq!(v["prompt"].as_array().unwrap().len(), 1);
         assert_eq!(v["prompt"][0]["type"], "image");
+    }
+
+    #[test]
+    fn shell_actions_use_only_the_operation_from_raw_input() {
+        assert_eq!(command_target("cd src; cargo test -p v9-client --offline"), Some("v9-client"));
+        assert_eq!(command_target("sed -n '5,10p' src/ui.rs"), Some("ui.rs"));
+        assert_eq!(command_target("curl https://example.com/?token=secret"), None);
+        assert_eq!(command_action("cd src; git grep name | head"), Some("Search code"));
+        assert_eq!(command_action("Run cargo test --offline"), Some("Run tests"));
+        assert_eq!(command_action("sed -n '1,5p' ui.rs"), Some("Read files"));
+        assert_eq!(command_action("sed -i 's/a/b/' ui.rs"), Some("Edit files"));
+        assert_eq!(tool_title(&json!({"title":"run_command","rawInput":{"command":"cargo check --token secret"}})), "Check code");
+        assert_eq!(tool_title(&json!({"title":"Custom action","rawInput":{"command":"cargo test"}})), "Custom action");
     }
 
     #[test]

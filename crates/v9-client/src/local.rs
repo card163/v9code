@@ -49,6 +49,7 @@ pub fn computer_info(cwd: &str) -> Value {
         "terminal": agent_terminal(),
         "app": agent_app(),
         "http": agent_http(),
+        "ask_user": true,
     })
 }
 

@@ -3,7 +3,38 @@
 
 use v9_client::{store, ui};
 
+// Launch local Cargo builds from a bundle so macOS sees the app name and icon.
+#[cfg(target_os = "macos")]
+fn launch_local_bundle() -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let exe = std::env::current_exe()?;
+    if !exe.ends_with("v9-client") {
+        return Ok(());
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
+    let target = root.join("target");
+    if exe != target.join("debug/v9-client") && exe != target.join("release/v9-client") {
+        return Ok(());
+    }
+    let bundled = exe.with_file_name("V9 Code.app").join("Contents/MacOS/V9 Code");
+    let script = root.join("assets/make-app.sh");
+    let built = std::fs::metadata(&bundled).and_then(|m| m.modified()).ok();
+    if built < Some(exe.metadata()?.modified()?) || built < Some(script.metadata()?.modified()?) {
+        let status = Command::new(script).arg(&exe).arg("--local-run").status()?;
+        if !status.success() {
+            return Err(std::io::Error::other("failed to build V9 Code.app"));
+        }
+    }
+    Err(Command::new(bundled).args(std::env::args_os().skip(1)).exec())
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = launch_local_bundle() {
+        eprintln!("Could not launch V9 Code.app, continuing directly: {err}");
+    }
     let path = std::env::var_os("V9_STATE").map(std::path::PathBuf::from).unwrap_or_else(store::default_path);
     let state = store::load(&path);
     let size = state.window_size.unwrap_or([1100.0, 760.0]);

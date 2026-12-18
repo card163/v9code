@@ -75,6 +75,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # optional: a Developer ID Installer certificate, so the .pkg itself is signed and notarized
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
         run: |
           VERSION="$TAG"
           NAME="${{ matrix.name }}"
@@ -83,10 +86,14 @@ jobs:
           case "$RUNNER_OS" in
             macOS)
               V9_VERSION="${VERSION#v}" ./assets/make-app.sh "$T/v9-client"
+              ARCH="${{ matrix.target }}"; ARCH="${ARCH%%-*}"; [ "$ARCH" = aarch64 ] && ARCH=arm64
+              PKG="dist/V9-Code-$VERSION-$NAME.pkg"
               if [ -n "$APPLE_CERTIFICATE" ]; then
-                ./assets/sign-macos.sh "target/V9 Code.app" "$T/v9-proxy"
+                # signs the app and the proxy, then builds, signs and notarizes the guided installer
+                PKG_OUT="$PKG" PKG_ARCH="$ARCH" V9_VERSION="${VERSION#v}" ./assets/sign-macos.sh "target/V9 Code.app" "$T/v9-proxy"
               else
                 echo "no signing secrets: the macOS build stays unsigned"
+                V9_VERSION="${VERSION#v}" ./assets/make-pkg.sh "target/V9 Code.app" "$PKG" "$ARCH"
               fi
               ditto -c -k --keepParent "target/V9 Code.app" "dist/V9-Code-$VERSION-$NAME.zip"
               tar -czf "dist/v9-proxy-$VERSION-$NAME.tar.gz" -C "$T" v9-proxy
@@ -136,7 +143,7 @@ jobs:
           cat > ../notes.md <<'NOTES'
           ## V9 Code
 
-          - **V9-Code-…**: the desktop client (egui). macOS: unzip and open `V9 Code.app`. Windows: run `…-windows-x64-setup.exe` to install (Start menu entry, optional desktop icon, uninstaller); it opens as a normal window app, with no console. The `.zip` is the portable exe. The macOS builds are signed and notarized. If a build was made without the signing secrets, macOS warns on first launch: right-click the app and choose Open, or run `xattr -cr "V9 Code.app"`.
+          - **V9-Code-…**: the desktop client (egui). macOS: open `…-macos-arm64.pkg` (Apple silicon) or `…-macos-x64.pkg` (Intel) and follow the installer; it puts `V9 Code.app` in Applications (or in your own Applications folder if you choose to install for you only). The `.zip` holds the bare app. Windows: run `…-windows-x64-setup.exe` to install (Start menu entry, optional desktop icon, uninstaller); it opens as a normal window app, with no console. The `.zip` is the portable exe. The macOS builds are signed and notarized. If a build was made without the signing secrets, macOS warns on first launch: right-click the app and choose Open, or run `xattr -cr "V9 Code.app"`.
           - **v9-proxy-…**: the ACP proxy for the machine that runs your agents (Claude, Codex, …). Run `v9-proxy --token <token> --listen 0.0.0.0:9765`, then add its address and token in the client's Settings. The Linux build is static.
           - `SHA256SUMS.txt` lists the checksums.
           NOTES

@@ -392,6 +392,44 @@ fn without_a_project_folder_the_agent_gets_no_access() {
 }
 
 #[test]
+fn a_choice_reaches_the_waiting_agent_in_the_same_turn() {
+    let dir = project_dir("live-choice");
+    let (backend, mut state, thread) = open_in(&dir);
+    let prompt = r#"mcpcall:ask_user:{"question":"Which?","options":["A","B"]}"#;
+    for choice in [Some("B"), None] {
+        state.push_user(&thread, prompt);
+        backend.send(Cmd::Prompt { thread: thread.clone(), text: prompt.into(), images: vec![] });
+        loop {
+            match backend.out.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Out::Question { thread: target, question, options, reply } => {
+                    assert_eq!(target, thread);
+                    assert_eq!(question, "Which?");
+                    assert_eq!(options, ["A", "B"]);
+                    assert!(state.thread(&thread).unwrap().busy);
+                    if let Some(text) = choice {
+                        reply.send(text.into()).unwrap();
+                    }
+                    break;
+                }
+                Out::Event(event) => {
+                    state.apply(event);
+                    assert!(state.thread(&thread).unwrap().busy, "{:?}", state.thread(&thread).unwrap().items);
+                }
+                _ => {}
+            }
+        }
+        pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
+        let items = &state.thread(&thread).unwrap().items;
+        let Some(Item::Agent(text)) = items.last() else { panic!("{items:?}") };
+        if choice.is_some() {
+            assert_eq!(text, "B");
+        } else {
+            assert!(text.contains("dismissed"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn an_agent_on_the_proxy_reaches_the_project_on_this_computer_through_the_bridge() {
     let dir = project_dir("bridge");
     std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();

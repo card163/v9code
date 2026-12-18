@@ -51,7 +51,7 @@ pub enum Cmd {
     SetChoice { thread: String, kind: acp::ChoiceKind, via: acp::Via, value: String },
     /// Asks the agent, in a side session that stays out of the conversation, for a title (the
     /// first turn only) and a guess at what the user will say next. Answered with `Event::Assist`.
-    Assist { thread: String, user: String, agent: String, want_title: bool },
+    Assist { thread: String, user: String, agent: String, want_title: bool, notice: Option<String> },
     /// Asks the agent, in its own side session, what code follows the caret. A newer ask makes an
     /// older one that is still running stale. Answered with `Event::Completion`.
     Complete { thread: String, id: u64, name: String, lang: String, prefix: String, suffix: String },
@@ -59,6 +59,7 @@ pub enum Cmd {
 
 #[derive(Debug)]
 pub enum Out {
+    Question { thread: String, question: String, options: Vec<String>, reply: tokio::sync::oneshot::Sender<String> },
     Event(Event),
     Probe { connection: String, result: Result<String, String> },
     /// The agents a proxy offers and its default one.
@@ -70,7 +71,7 @@ enum ThreadCmd {
     Prompt(String, Vec<acp::Image>),
     Cancel,
     Answer(String, Option<String>),
-    Assist { user: String, agent: String, want_title: bool },
+    Assist { user: String, agent: String, want_title: bool, notice: Option<String> },
     Complete { id: u64, name: String, lang: String, prefix: String, suffix: String },
 }
 
@@ -203,9 +204,9 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             Cmd::Cancel { thread } => forward(&threads, &thread, ThreadCmd::Cancel, &emit),
             Cmd::Answer { thread, req, option } => forward(&threads, &thread, ThreadCmd::Answer(req, option), &emit),
             // a missing helper is no error worth showing: the title stays as it is
-            Cmd::Assist { thread, user, agent, want_title } => {
+            Cmd::Assist { thread, user, agent, want_title, notice } => {
                 if let Some(t) = threads.get(&thread) {
-                    let _ = t.send(ThreadCmd::Assist { user, agent, want_title });
+                    let _ = t.send(ThreadCmd::Assist { user, agent, want_title, notice });
                 }
             }
             Cmd::Complete { thread, id, name, lang, prefix, suffix } => {
@@ -416,6 +417,24 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                         let options = p.options.into_iter().map(|o| OptionRow { id: o.id, name: o.name, kind: o.kind }).collect();
                         emit.event(Event::Permission { thread: thread.clone(), req, title: p.tool.title, options });
                     }
+                    _ if method == "v9/ask_user" && root.is_some() => {
+                        let question = params["question"].as_str().unwrap_or_default().trim();
+                        let options = serde_json::from_value::<Vec<String>>(params["options"].clone()).unwrap_or_default();
+                        if question.is_empty() || question.chars().count() > 500 || !(2..=10).contains(&options.len())
+                            || options.iter().enumerate().any(|(i, s)| s.trim().is_empty() || s.chars().count() > 600
+                                || options[..i].iter().any(|other| other.trim() == s.trim())) {
+                            client.respond(id, Err(RpcError::new(-32602, "Expected a question and 2–10 distinct choices")));
+                            return true;
+                        }
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        emit.out(Out::Question { thread: thread.clone(), question: question.to_owned(), options, reply });
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            let result = answer.await.map(|text| json!({"text": text}))
+                                .map_err(|_| RpcError::internal("Question dismissed. No option selected."));
+                            client.respond(id, result);
+                        });
+                    }
                     _ if method == "v9/app" => {
                         // the window the agent operates
                         let (client, emit, thread, id) = (client.clone(), emit.clone(), thread.clone(), id);
@@ -476,16 +495,15 @@ async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<
                     let (client, emit, thread, session, root, shells) = (client.clone(), emit.clone(), thread.clone(), session.clone(), root.clone(), shells.clone());
                     tokio::spawn(async move { run_ext(cmd, client, session, thread, root, shells, emit).await });
                 }
-                Some(ThreadCmd::Assist { user, agent, want_title }) => {
+                Some(ThreadCmd::Assist { user, agent, want_title, notice }) => {
                     let (client, emit, thread, cwd, side, side_text) = (client.clone(), emit.clone(), thread.clone(), cwd.clone(), side.clone(), side_text.clone());
                     tokio::spawn(async move {
                         let prompt = assist_prompt(&user, &agent, want_title);
-                        if let Some(reply) = side_ask(&client, &cwd, &side, &side_text, &prompt).await {
-                            let (title, next) = parse_assist(&reply);
-                            let title = if want_title { title } else { None };
-                            if title.is_some() || next.is_some() {
-                                emit.event(Event::Assist { thread, title, next });
-                            }
+                        let (title, next) = side_ask(&client, &cwd, &side, &side_text, &prompt).await
+                            .map(|reply| parse_assist(&reply)).unwrap_or_default();
+                        let title = if want_title { title } else { None };
+                        if notice.is_some() || title.is_some() || next.is_some() {
+                            emit.event(Event::Assist { thread, title, next, notice });
                         }
                     });
                 }
