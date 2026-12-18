@@ -41,6 +41,8 @@ pub enum Cmd {
     TermInput { thread: String, id: String, data: Vec<u8> },
     TermResize { thread: String, id: String, cols: u16, rows: u16 },
     TermClose { thread: String, id: String },
+    /// Fetches a file the agent made on its computer (the proxy's `v9/fetch_file`) into the local cache.
+    Fetch { thread: String, path: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
     /// Asks the proxy which agents it offers (the form's address and token, `key` identifies the ask).
@@ -219,6 +221,7 @@ async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) {
             | Cmd::TermInput { ref thread, .. }
             | Cmd::TermResize { ref thread, .. }
             | Cmd::SetChoice { ref thread, .. }
+            | Cmd::Fetch { ref thread, .. }
             | Cmd::TermClose { ref thread, .. } => {
                 let thread = thread.clone();
                 forward(&threads, &thread, ThreadCmd::Ext(cmd), &emit)
@@ -666,6 +669,35 @@ fn checkpoint_row(c: &git::Checkpoint) -> CheckpointRow {
     CheckpointRow { id: c.id.clone(), label: c.label.clone(), time: c.time }
 }
 
+/// Asks the proxy for a file of the agent's computer and keeps it under the cache folder, where
+/// the system can open it; returns the local path.
+/// Where the copy of a file of the agent's computer is kept on this computer.
+pub fn fetched_copy(thread: &str, path: &str) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty())?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (thread, path).hash(&mut h);
+    Some(dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("v9code").join("fetched").join(format!("{:016x}", h.finish())).join(name))
+}
+
+async fn fetch_file(client: &AcpClient, thread: &str, path: &str) -> Result<String, String> {
+    let file = fetched_copy(thread, path).ok_or("no file name")?;
+    let dir = file.parent().ok_or("no folder")?.to_path_buf();
+    // the proxy deletes what it handed out after a while: a copy kept here is all that is left of it
+    if file.is_file() {
+        return Ok(file.to_string_lossy().into_owned());
+    }
+    let r = client.request("v9/fetch_file", json!({"path": path})).await.map_err(|e| e.message)?;
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().ok_or("no data")?).map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    // written aside and renamed, so a half-written file is never taken for the copy
+    let part = file.with_extension("part");
+    tokio::fs::write(&part, bytes).await.map_err(|e| e.to_string())?;
+    tokio::fs::rename(&part, &file).await.map_err(|e| e.to_string())?;
+    Ok(file.to_string_lossy().into_owned())
+}
+
 const NO_PROJECT: &str = "Pick a project folder first: changes and checkpoints work on a folder on this computer.";
 
 /// Everything that works on the project on this computer: checkpoints, diffs and the shell in
@@ -679,6 +711,10 @@ async fn run_ext(cmd: Cmd, client: AcpClient, session: String, thread: String, r
                 Ok(id) => emit.event(Event::TermOpened { thread, id, rows, cols, name: None }),
                 Err(error) => emit.event(Event::TermFailed { thread, error }),
             }
+        }
+        Cmd::Fetch { path, .. } => {
+            let result = fetch_file(&client, &thread, &path).await;
+            emit.event(Event::Fetched { thread, path, result });
         }
         Cmd::TermInput { id, data, .. } => shells.input(&id, &data),
         Cmd::TermResize { id, cols, rows, .. } => shells.resize(&id, cols, rows),

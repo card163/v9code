@@ -5,7 +5,13 @@ use v9_client::{store, ui};
 
 fn main() -> eframe::Result<()> {
     let path = std::env::var_os("V9_STATE").map(std::path::PathBuf::from).unwrap_or_else(store::default_path);
-    let mut viewport = eframe::egui::ViewportBuilder::default().with_title("V9 Code").with_inner_size([1100.0, 760.0]).with_min_inner_size([640.0, 420.0]);
+    let state = store::load(&path);
+    let size = state.window_size.unwrap_or([1100.0, 760.0]);
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("V9 Code")
+        .with_inner_size(size)
+        .with_min_inner_size([640.0, 420.0])
+        .with_maximized(state.window_maximized);
     // macOS: the window's own title bar goes; the app draws its top bar under the window buttons
     #[cfg(target_os = "macos")]
     {
@@ -26,6 +32,20 @@ fn main() -> eframe::Result<()> {
         "V9 Code",
         eframe::NativeOptions { viewport, ..Default::default() },
         Box::new(move |cc| {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+                if let Ok(RawWindowHandle::Win32(window)) = cc.window_handle().map(|h| h.as_raw()) {
+                    let corner = DWMWCP_ROUND;
+                    // SAFETY: the creation context owns the live HWND and DWM copies the value.
+                    // Older Windows versions ignore this optional Windows 11 preference.
+                    unsafe {
+                        DwmSetWindowAttribute(window.hwnd.get() as _, DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                            std::ptr::from_ref(&corner).cast(), std::mem::size_of_val(&corner) as u32);
+                    }
+                }
+            }
             ui::install_fonts(&cc.egui_ctx);
             v9_client::theme::install(&cc.egui_ctx);
             match std::env::var("V9_THEME").as_deref() {
@@ -33,7 +53,7 @@ fn main() -> eframe::Result<()> {
                 Ok("light") => cc.egui_ctx.set_theme(eframe::egui::ThemePreference::Light),
                 _ => {}
             }
-            Ok(Box::new(ui::App::new(cc.egui_ctx.clone(), path)))
+            Ok(Box::new(ui::App::from_state(cc.egui_ctx.clone(), path, state)))
         }),
     )
 }

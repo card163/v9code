@@ -15,6 +15,42 @@ pub struct Connection {
     pub agent: String,
 }
 
+/// One quota window of an account, as an agent last reported it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct QuotaWindow {
+    pub window: String,
+    /// 0.0..=1.0 used.
+    pub used: f64,
+    /// Unix seconds.
+    pub resets_at: u64,
+}
+
+/// Seconds the local clock is ahead of UTC.
+pub fn local_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        // `date +%z` -> "+0800"; where it is not there, UTC
+        std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|z| {
+                let z = z.trim();
+                let sign = if z.starts_with('-') { -1 } else { 1 };
+                let n: i64 = z.get(1..)?.parse().ok()?;
+                Some(sign * ((n / 100) * 3600 + (n % 100) * 60))
+            })
+            .unwrap_or(0)
+    })
+}
+
+/// The day number (days since 1970) where the user is: the local clock, not UTC.
+pub fn local_day() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    ((now + local_offset()).max(0) / 86_400) as u64
+}
+
 impl Connection {
     pub fn link(&self) -> ProxyLink {
         ProxyLink::new(self.address.clone(), self.token.clone()).agent(self.agent.clone())
@@ -182,6 +218,9 @@ pub struct Thread {
     pub active_term: Option<String>,
     #[serde(skip)]
     pub terminal_error: Option<String>,
+    /// A first shell has been requested and has not answered yet: do not request another one.
+    #[serde(skip)]
+    pub term_starting: bool,
     /// Not persisted: the modes and models the agent offers for this session.
     #[serde(skip)]
     pub choices: Choices,
@@ -194,6 +233,12 @@ pub struct Thread {
     /// Not persisted: context window used and its size, as the agent last reported.
     #[serde(skip)]
     pub usage: Option<(u64, u64)>,
+    /// Tokens this conversation has taken in so far: the growth of its context window, summed.
+    #[serde(default)]
+    pub spent: u64,
+    /// Not persisted: the context size last reported, to tell how much a new report adds.
+    #[serde(skip)]
+    pub last_used: u64,
     /// Not persisted: a turn ended while the thread was not on screen, so the agent was not asked
     /// for a next-message suggestion; it is asked when the thread is opened.
     #[serde(skip)]
@@ -281,6 +326,11 @@ impl State {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct State {
+    /// Last non-maximized client area in logical window units.
+    #[serde(default)]
+    pub window_size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub window_maximized: bool,
     pub connections: Vec<Connection>,
     pub projects: Vec<Project>,
     #[serde(serialize_with = "serialize_threads")]
@@ -307,6 +357,12 @@ pub struct State {
     /// Every model an agent has offered so far, `(id, name)`, so Settings can list them offline.
     #[serde(default)]
     pub seen_models: Vec<(String, String)>,
+    /// The account quota each connection's agent last reported.
+    #[serde(default)]
+    pub limits: Vec<(String, Vec<QuotaWindow>)>,
+    /// Tokens taken in per day, `(days since 1970 in local time, tokens)`, the last 30 days.
+    #[serde(default)]
+    pub daily: Vec<(u64, u64)>,
     /// The window shows the code editor instead of the chat.
     #[serde(default)]
     pub code_mode: bool,
@@ -454,6 +510,8 @@ pub enum Event {
     AgentUi { thread: String, id: u64, op: String, args: serde_json::Value },
     TermOutput { thread: String, id: String, data: Vec<u8> },
     TermExit { thread: String, id: String, code: i64 },
+    /// A file the agent made on its own computer, fetched into a local cache (`path` as the agent wrote it).
+    Fetched { thread: String, path: String, result: Result<String, String> },
 }
 
 impl Event {
@@ -464,7 +522,7 @@ impl Event {
             Opened { thread, .. } | TakesImages { thread, .. } | Plugins { thread, .. } | OpenFailed { thread, .. } | Update { thread, .. } | Permission { thread, .. }
             | Done { thread, .. } | Assist { thread, .. } | Completion { thread, .. } | TurnChanges { thread, .. } | Closed { thread } | Choices { thread, .. }
             | ChoiceSet { thread, .. } | ChoiceFailed { thread, .. } | Checkpoints { thread, .. } | CheckpointCreated { thread, .. } | Diff { thread, .. }
-            | Restored { thread, .. } | TermOpened { thread, .. } | TermFailed { thread, .. } | TermReveal { thread } | AgentUi { thread, .. } | TermOutput { thread, .. } | TermExit { thread, .. } => thread,
+            | Restored { thread, .. } | TermOpened { thread, .. } | TermFailed { thread, .. } | TermReveal { thread } | AgentUi { thread, .. } | TermOutput { thread, .. } | TermExit { thread, .. } | Fetched { thread, .. } => thread,
         }
     }
 }
@@ -491,6 +549,26 @@ impl State {
 
     pub fn connection(&self, id: &str) -> Option<&Connection> {
         self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// Counts tokens into today's total.
+    pub fn add_daily(&mut self, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let today = local_day();
+        match self.daily.last_mut() {
+            Some((d, n)) if *d == today => *n += tokens,
+            _ => self.daily.push((today, tokens)),
+        }
+        let keep = self.daily.len().saturating_sub(30);
+        self.daily.drain(..keep);
+    }
+
+    /// Tokens taken in today.
+    pub fn today_tokens(&self) -> u64 {
+        let today = local_day();
+        self.daily.iter().filter(|(d, _)| *d == today).map(|(_, n)| n).sum()
     }
 
     /// Whether an option carries the "requires usage credits" tag: the agent said so, or the user did.
@@ -579,6 +657,7 @@ impl State {
         t.carry = transcript(&t.items);
         t.session = None;
         t.live = false;
+        t.term_starting = false;
         t.connecting = false;
         t.suggestion = None;
         match removed.first() {
@@ -600,6 +679,7 @@ impl State {
         }
         t.session = None;
         t.live = false;
+        t.term_starting = false;
         t.connecting = false;
         t.takes_images = None;
         t.choices = Default::default();
@@ -656,6 +736,7 @@ impl State {
             Event::OpenFailed { thread, error } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     t.live = false;
+                    t.term_starting = false;
                     t.connecting = false;
                     t.busy = false;
                     t.alert(&error);
@@ -667,6 +748,7 @@ impl State {
                         t.alert("The connection closed.");
                     }
                     t.live = false;
+                    t.term_starting = false;
                     t.connecting = false;
                     t.busy = false;
                 }
@@ -716,14 +798,33 @@ impl State {
                 }
             }
             Event::Update { thread, update } => {
+                let mut added = 0;
+                let mut new_limits: Option<(String, Vec<QuotaWindow>)> = None;
                 if let Some(t) = self.thread_mut(&thread) {
                     match update {
                         Update::CurrentMode(id) => t.choices.set_current(ChoiceKind::Mode, &id),
                         Update::ConfigOptions(c) => t.choices = c,
                         Update::Commands(c) => t.commands = c,
-                        Update::Usage { used, size } => t.usage = (size > 0).then_some((used, size)),
+                        Update::Usage { used, size, limits } => {
+                            if !limits.is_empty() {
+                                let key = t.connection.clone();
+                                new_limits = Some((key, limits.iter().map(|l| QuotaWindow { window: l.window.clone(), used: l.used, resets_at: l.resets_at }).collect()));
+                            }
+                            t.usage = (size > 0).then_some((used, size));
+                            // a report that is smaller than the last one (compaction, a new session) adds nothing
+                            // the first report of a resumed thread is only its starting point
+                            let add = if t.last_used == 0 && t.spent > 0 { 0 } else { used.saturating_sub(t.last_used) };
+                            t.last_used = used;
+                            t.spent += add;
+                            added = add;
+                        }
                         other => apply_update(&mut t.items, other),
                     }
+                }
+                self.add_daily(added);
+                if let Some((key, windows)) = new_limits {
+                    self.limits.retain(|(k, _)| *k != key);
+                    self.limits.push((key, windows));
                 }
             }
             Event::Choices { thread, choices } => {
@@ -770,12 +871,14 @@ impl State {
                     }
                     t.active_term = Some(id);
                     t.terminal_error = None;
+                    t.term_starting = false;
                 }
             }
-            Event::TermReveal { .. } | Event::AgentUi { .. } => {}
+            Event::TermReveal { .. } | Event::AgentUi { .. } | Event::Fetched { .. } => {}
             Event::TermFailed { thread, error } => {
                 if let Some(t) = self.thread_mut(&thread) {
                     t.terminal_error = Some(error);
+                    t.term_starting = false;
                 }
             }
             Event::TermOutput { thread, id, data } => {
@@ -920,6 +1023,19 @@ mod tests {
         assert_eq!(t.items, vec![Item::User("hello there".into()), Item::Agent("ab".into())]);
         s.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
         assert!(!s.thread(&id).unwrap().busy);
+    }
+
+    #[test]
+    fn context_growth_is_counted_per_thread_and_per_day() {
+        let mut s = State::default();
+        let id = s.new_thread("c", None);
+        let report = |s: &mut State, used| s.apply(Event::Update { thread: id.clone(), update: Update::Usage { used, size: 200_000, limits: vec![] } });
+        report(&mut s, 1000);
+        report(&mut s, 3000);
+        report(&mut s, 500); // compaction adds nothing
+        report(&mut s, 900);
+        assert_eq!(s.thread(&id).unwrap().spent, 3400);
+        assert_eq!(s.today_tokens(), 3400);
     }
 
     #[test]

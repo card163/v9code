@@ -36,6 +36,8 @@ pub struct Config {
     pub collab_approve: bool,
     pub collab_timeout_secs: u64,
     pub max_depth: u32,
+    /// Hours after which a file handed to a client (`v9/fetch_file`) is deleted here; 0 keeps them.
+    pub artifact_ttl_hours: u64,
 }
 
 impl Config {
@@ -100,6 +102,8 @@ OPTIONS (each also readable from an env var):
     --max-conn <N>          concurrent sessions (default 16)              [V9_MAX_CONN]
     --allow <IP/CIDR>       only accept these sources (repeatable; loopback is
                             always accepted)                              [V9_ALLOW]
+    --artifact-ttl <HOURS>  delete files the agents made once a client has fetched them, after
+                            this many hours (default 24, 0 keeps them)   [V9_ARTIFACT_TTL]
     --no-collab             do not offer agents the v9 collaboration tools [V9_NO_COLLAB]
     --no-workspace          do not let agents reach the client's project folder [V9_NO_WORKSPACE]
     --host-tools            UNSAFE: let clients use the agents' own shell and file tools, which
@@ -128,6 +132,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
             "--allow" => "allow",
             "--collab-timeout" => "collab_timeout",
             "--max-depth" => "max_depth",
+            "--artifact-ttl" => "artifact_ttl",
             "--no-collab" => {
                 flags.push("no_collab");
                 continue;
@@ -221,6 +226,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         collab_approve: flag("collab_approve", "V9_COLLAB_APPROVE"),
         collab_timeout_secs: num("collab_timeout", "V9_COLLAB_TIMEOUT", 600)?,
         max_depth: num("max_depth", "V9_MAX_DEPTH", 2)? as u32,
+        artifact_ttl_hours: num("artifact_ttl", "V9_ARTIFACT_TTL", 24)?,
     })
 }
 

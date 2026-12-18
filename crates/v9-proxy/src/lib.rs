@@ -2,6 +2,7 @@
 
 pub mod collab;
 pub mod config;
+pub mod files;
 pub mod relay;
 pub mod workspace;
 

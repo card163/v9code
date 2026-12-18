@@ -14,12 +14,13 @@ pub fn load(path: &Path) -> State {
 }
 
 /// Writes are serialised, so a slow one never overtakes a newer one.
-static WRITING: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+static WRITING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// `ticket` orders the saves: one that arrives after a newer save was already written is dropped.
 fn write(path: &Path, bytes: &[u8], ticket: u64) -> std::io::Result<()> {
-    let mut last = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut writes = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let last = writes.entry(path.to_owned()).or_default();
     if ticket < *last {
         return Ok(());
     }
@@ -60,6 +61,27 @@ pub fn save_async(path: &Path, state: &State) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::model::{Connection, Item};
+
+    #[test]
+    fn restores_window_after_restart_and_accepts_old_settings() {
+        let dir = std::env::temp_dir().join(format!("v9-window-{}", crate::model::new_id()));
+        let path = dir.join("state.json");
+        let mut old = serde_json::to_value(State::default()).unwrap();
+        old.as_object_mut().unwrap().remove("window_size");
+        old.as_object_mut().unwrap().remove("window_maximized");
+        old["language"] = "zh".into();
+        let mut state: State = serde_json::from_value(old).unwrap();
+        assert_eq!(state.window_size, None);
+        assert!(!state.window_maximized);
+        state.window_size = Some([1280.0, 840.0]);
+        state.window_maximized = true;
+        save(&path, &state).unwrap();
+        let restored = load(&path);
+        assert_eq!(restored.window_size, state.window_size);
+        assert!(restored.window_maximized);
+        assert_eq!(restored.language, "zh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn round_trips_and_hides_runtime_flags() {

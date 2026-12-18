@@ -536,23 +536,23 @@ impl RepoView {
 
     /// The branch row: click for the branches, a new branch, a merge.
     fn branch_row(&mut self, ui: &mut egui::Ui, info: &Info, p: &Palette) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Switch branch"));
         ui.painter().rect(rect, 8.0, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
         icons::paint(ui.painter(), Icon::Branch, egui::Rect::from_center_size(rect.left_center() + egui::vec2(16.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
         let dirty = if info.changes.is_empty() { "" } else { "*" };
         let name = if info.branch.is_empty() { "—".to_string() } else { format!("{}{}", info.branch, dirty) };
         let mut x = rect.left() + 32.0;
-        let galley = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.5), p.text);
+        let galley = ui.painter().layout_no_wrap(name, egui::FontId::proportional(14.0), p.text);
         let w = galley.size().x;
         ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, p.text);
         x += w + 8.0;
         if info.ahead > 0 || info.behind > 0 {
-            ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, format!("↑{} ↓{}", info.ahead, info.behind), egui::FontId::proportional(11.5), p.weak);
+            ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, format!("↑{} ↓{}", info.ahead, info.behind), egui::FontId::proportional(12.0), p.weak);
         }
-        icons::paint(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(rect.right_center() - egui::vec2(14.0, 0.0), egui::vec2(12.0, 12.0)), p.weak);
+        icons::paint(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(14.0, 14.0)), p.weak);
         if info.has_remote {
-            let r = egui::Rect::from_center_size(rect.right_center() - egui::vec2(38.0, 0.0), egui::vec2(22.0, 22.0));
+            let r = egui::Rect::from_center_size(rect.right_center() - egui::vec2(42.0, 0.0), egui::vec2(22.0, 22.0));
             let b = ui.interact(r, ui.make_persistent_id(("scm_sync", self.idx)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Sync"));
             if b.hovered() {
                 ui.painter().rect_filled(r, 5.0, p.line);
@@ -622,6 +622,7 @@ impl RepoView {
     }
 
     fn repo_view(&mut self, ui: &mut egui::Ui, info: &Info, p: &Palette, history: bool) {
+        ui.spacing_mut().item_spacing.y = 8.0;
         self.branch_row(ui, info, p);
         let conflicts: Vec<&Change> = info.changes.iter().filter(|c| c.conflicted()).collect();
         if info.merging {
@@ -655,12 +656,13 @@ impl RepoView {
         if (crate::ui::primary_button(ui, tr("Commit"), can, p) || quick) && can {
             self.commit();
         }
-        if !info.changes.is_empty() && !info.merging && info.has_commits && ui.add(egui::Button::new(tr("Stash changes")).min_size(egui::vec2(ui.available_width(), 28.0))).on_hover_text(tr("Put the changes aside, the message names the stash")).clicked() {
+        if !info.changes.is_empty() && !info.merging && info.has_commits && ui.add(egui::Button::new(tr("Stash changes")).min_size(egui::vec2(ui.available_width(), 32.0))).on_hover_text(tr("Put the changes aside, the message names the stash")).clicked() {
             self.stash();
         }
-        if !info.has_remote && info.has_commits && ui.add(egui::Button::new(tr("Publish to GitHub")).min_size(egui::vec2(ui.available_width(), 28.0))).clicked() && self.job.is_none() {
+        if !info.has_remote && info.has_commits && ui.add(egui::Button::new(tr("Publish to GitHub")).min_size(egui::vec2(ui.available_width(), 32.0))).clicked() && self.job.is_none() {
             self.open_publish();
         }
+        ui.spacing_mut().item_spacing.y = 0.0;
         ui.add_space(4.0);
         if !conflicts.is_empty() {
             let mut open = self.conflicts_open;
@@ -712,14 +714,13 @@ impl RepoView {
             }
         }
         if history && !self.log.is_empty() {
-            ui.add_space(4.0);
             let mut open = self.history_open;
             section(ui, &mut open, tr("History"), self.log.len(), None, p);
             self.history_open = open;
             if open {
                 let n = self.log.len();
                 for (i, c) in self.log.iter().enumerate() {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
                     resp.on_hover_text(format!("{} · {} · {}", c.hash, c.author, c.when));
                     let x = rect.left() + 14.0;
                     let stroke = egui::Stroke::new(1.5, p.accent.gamma_multiply(0.6));
@@ -733,7 +734,7 @@ impl RepoView {
     }
 
     fn stash_row(&mut self, ui: &mut egui::Ui, s: &Stash, p: &Palette) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
         if resp.hovered() {
             ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
         }
@@ -768,7 +769,7 @@ impl RepoView {
     }
 
     fn row(&mut self, ui: &mut egui::Ui, c: &Change, staged: bool, p: &Palette) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         let selected = self.selected.as_ref().is_some_and(|(s, st)| *s == c.path && *st == staged);
         if selected {
@@ -780,7 +781,7 @@ impl RepoView {
             Some((d, n)) => (n, d),
             None => (c.path.as_str(), ""),
         };
-        crate::code::paint_file_icon(ui.painter(), name, egui::pos2(rect.left() + 14.0, rect.center().y), p);
+        crate::code::paint_file_icon_sized(ui.painter(), name, egui::pos2(rect.left() + 14.0, rect.center().y), p, 24.0);
         let letter = if c.conflicted() {
             '!'
         } else {
@@ -1041,7 +1042,14 @@ impl Scm {
         let active = self.active.min(self.views.len().saturating_sub(1));
         let mut pick = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
+            let style = ui.style_mut();
+            for text in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                style.text_styles.insert(text, egui::FontId::proportional(14.0));
+            }
+            style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+            style.spacing.item_spacing.y = 4.0;
+            style.visuals.widgets.hovered.expansion = 0.0;
+            style.visuals.widgets.active.expansion = 0.0;
             if many {
                 // the repositories: a row each, the chosen one owns the history below
                 ui.label(RichText::new(tr("Repositories")).small().bold().color(p.weak));
@@ -1076,12 +1084,12 @@ impl Scm {
             }
             for (i, v) in self.views.iter_mut().enumerate() {
                 if many {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.hovered() {
                         ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
                     }
-                    icons::paint(ui.painter(), if v.open { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(rect.left() + 10.0, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
+                    icons::paint(ui.painter(), if v.open { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(rect.left() + 10.0, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
                     ui.painter().text(egui::pos2(rect.left() + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, v.name(), egui::TextStyle::Body.resolve(ui.style()), p.text);
                     if resp.clicked() {
                         v.open = !v.open;
@@ -1090,7 +1098,7 @@ impl Scm {
                         continue;
                     }
                 }
-                v.body(ui, p, i == active);
+                ui.scope(|ui| v.body(ui, p, i == active));
                 if many {
                     ui.add_space(6.0);
                 }
@@ -1168,18 +1176,20 @@ fn diff_of(root: &Path, c: &Change, staged: bool) -> FileDiff {
 
 /// A section title with its fold chevron, a count and one action. True when the action is clicked.
 fn section(ui: &mut egui::Ui, open: &mut bool, title: &str, count: usize, action: Option<(Icon, &str)>, p: &Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
     }
-    icons::paint(ui.painter(), if *open { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(rect.left() + 10.0, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
-    let galley = ui.painter().layout_no_wrap(title.to_string(), egui::FontId::proportional(13.0), p.text);
+    icons::paint(ui.painter(), if *open { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(rect.left() + 10.0, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
+    let galley = ui.painter().layout_no_wrap(title.to_string(), egui::TextStyle::Body.resolve(ui.style()), p.text);
     let w = galley.size().x;
     ui.painter().galley(egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
-    let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 24.0 + w + 16.0, rect.center().y), egui::vec2(24.0, 16.0));
-    ui.painter().rect_filled(badge, 8.0, p.accent.gamma_multiply(0.35));
-    ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, count, egui::FontId::proportional(11.0), p.text);
+    let number = ui.painter().layout_no_wrap(count.to_string(), egui::TextStyle::Small.resolve(ui.style()), p.text);
+    let size = egui::vec2((number.size().x + 10.0).max(22.0), 18.0);
+    let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 30.0 + w + size.x / 2.0, rect.center().y), size);
+    ui.painter().rect_filled(badge, 9.0, p.accent.gamma_multiply(0.28));
+    ui.painter().galley(badge.center() - number.size() / 2.0, number, p.text);
     let mut clicked = false;
     let mut toggled = resp.clicked();
     if let Some((icon, tip)) = action {

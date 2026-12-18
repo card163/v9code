@@ -82,8 +82,29 @@ pub enum Update {
     /// The full set of session options, after any of them changed.
     ConfigOptions(Choices),
     /// How much of the context window the session uses (`usage_update`).
-    Usage { used: u64, size: u64 },
+    Usage { used: u64, size: u64, limits: Vec<Limit> },
     Other(String),
+}
+
+/// One account quota window the agent reported (Claude Code: `_meta["_claude/rateLimit"]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limit {
+    /// "five_hour", "seven_day", ...
+    pub window: String,
+    /// 0.0..=1.0 of the window's quota used.
+    pub used: f64,
+    /// When the window resets, unix seconds.
+    pub resets_at: u64,
+}
+
+fn parse_limits(meta: &Value) -> Vec<Limit> {
+    let Some(rl) = meta.get("_claude/rateLimit") else { return Vec::new() };
+    let mut out: Vec<Limit> = rl["unifiedWindows"]
+        .as_object()
+        .map(|m| m.iter().filter_map(|(k, w)| Some(Limit { window: k.clone(), used: w["utilization"].as_f64()?, resets_at: w["resetsAt"].as_u64().unwrap_or(0) })).collect())
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.resets_at.cmp(&b.resets_at));
+    out
 }
 
 /// Reads the params of a `session/update` notification into `(session id, update)`.
@@ -125,7 +146,7 @@ pub fn parse_update(params: &Value) -> Option<(String, Update)> {
                 .map(|a| a.iter().map(|c| (str_field(c, "name"), str_field(c, "description"))).collect())
                 .unwrap_or_default(),
         ),
-        "usage_update" => Update::Usage { used: u.get("used").and_then(Value::as_u64).unwrap_or(0), size: u.get("size").and_then(Value::as_u64).unwrap_or(0) },
+        "usage_update" => Update::Usage { used: u.get("used").and_then(Value::as_u64).unwrap_or(0), size: u.get("size").and_then(Value::as_u64).unwrap_or(0), limits: parse_limits(&u["_meta"]) },
         "current_mode_update" => Update::CurrentMode(str_field(u, "currentModeId")),
         "config_option_update" => Update::ConfigOptions(parse_choices(&serde_json::json!({"configOptions": u.get("configOptions").cloned().unwrap_or(Value::Null)}))),
         other => Update::Other(other.to_string()),
@@ -221,9 +242,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_the_quota_windows_claude_code_reports() {
+        let u = json!({"sessionId":"s","update":{"sessionUpdate":"usage_update","used":1,"size":2,"_meta":{"_claude/rateLimit":{"unifiedWindows":{
+            "seven_day":{"utilization":0.43,"resetsAt":1797912000,"status":"allowed"},"five_hour":{"utilization":0.36,"resetsAt":1797573600}}}}}});
+        let Some((_, Update::Usage { limits, .. })) = parse_update(&u) else { panic!() };
+        assert_eq!(limits.iter().map(|l| (l.window.as_str(), l.resets_at)).collect::<Vec<_>>(), vec![("five_hour", 1797573600), ("seven_day", 1797912000)]);
+        assert!((limits[0].used - 0.36).abs() < 1e-9);
+    }
+
+    #[test]
     fn reads_context_usage() {
         let u = json!({"sessionId":"s","update":{"sessionUpdate":"usage_update","used":53000,"size":200000}});
-        assert!(matches!(parse_update(&u), Some((_, Update::Usage { used: 53000, size: 200000 }))));
+        assert!(matches!(parse_update(&u), Some((_, Update::Usage { used: 53000, size: 200000, .. }))));
     }
 
     #[test]

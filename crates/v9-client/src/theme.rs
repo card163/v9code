@@ -2,6 +2,8 @@
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, TextStyle, Theme, Visuals};
 
+pub(crate) const TOP_TAB_HEIGHT: f32 = 28.0;
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Color32,

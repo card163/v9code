@@ -43,8 +43,9 @@ pub enum Icon {
     EyeOff,
     /// A paperclip: add files.
     Attach,
-    /// A speech bubble: chat mode.
+    /// Overlapping speech bubbles for the mode switch and conversation tab.
     Chat,
+    ModeCode,
     /// `</>`: code mode.
     Code,
     /// A page with a folded corner.
@@ -77,16 +78,20 @@ pub enum Icon {
     Sparkle,
     /// A speech bubble holding a character: language.
     Translate,
+    /// A tray with an arrow going down: download.
+    Download,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
     p.add(Shape::line(pts.to_vec(), s));
 }
 
+const ICON_STROKE: f32 = 1.25;
+
 /// Draws `icon` centred in `r`, about 16 units across.
 pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
     let c = r.center();
-    let s = Stroke::new(1.25, color);
+    let s = Stroke::new(ICON_STROKE, color);
     let at = |x: f32, y: f32| pos2(c.x + x, c.y + y);
     match icon {
         Icon::ChevronRight => line(p, &[at(-2.5, -5.0), at(2.5, 0.0), at(-2.5, 5.0)], s),
@@ -95,6 +100,12 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(-3.5, -1.5), at(-6.0, -1.5), at(-6.0, 6.0), at(6.0, 6.0), at(6.0, -1.5), at(3.5, -1.5)], s);
             line(p, &[at(0.0, 3.0), at(0.0, -7.0)], s);
             line(p, &[at(-3.0, -4.0), at(0.0, -7.0), at(3.0, -4.0)], s);
+        }
+        Icon::Download => {
+            let at = |x: f32, y: f32| at(x * 0.625, y * 0.625);
+            line(p, &[at(-6.0, 1.5), at(-6.0, 6.0), at(6.0, 6.0), at(6.0, 1.5)], s);
+            line(p, &[at(0.0, -7.0), at(0.0, 3.0)], s);
+            line(p, &[at(-3.5, -0.5), at(0.0, 3.0), at(3.5, -0.5)], s);
         }
         Icon::ChevronDown => line(p, &[at(-5.0, -2.5), at(0.0, 2.5), at(5.0, -2.5)], s),
         Icon::Mic => {
@@ -317,17 +328,25 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[r(0.0, 4.0), r(0.0, 8.0)], s);
         }
         Icon::Chat => {
-            // two bubbles: a round one with a tail at the lower right, and an open arc behind it
-            let round = at(2.0, 2.0);
-            p.circle_stroke(round, 5.2, s);
-            line(p, &[at(5.4, 5.6), at(7.2, 7.4), at(4.0, 7.0)], s);
-            let arc: Vec<Pos2> = (0..=16)
-                .map(|i| {
-                    let a = (-40.0f32 - 190.0 * i as f32 / 16.0).to_radians();
-                    at(-1.5, -1.5) + vec2(a.cos(), a.sin()) * 5.6
-                })
-                .collect();
-            line(p, &arc, s);
+            // Leave the back bubble open where the smaller bubble overlaps it.
+            let mut back: Vec<_> = (0..=24).map(|i| {
+                let angle = (-26.0 - 194.0 * i as f32 / 24.0).to_radians();
+                at(-1.6, -1.5) + vec2(angle.cos(), angle.sin()) * 5.65
+            }).collect();
+            back.extend([at(-7.0, 4.2), at(-2.2, 4.2)]);
+            p.add(Shape::line(back, s));
+
+            let mut front: Vec<_> = (0..=30).map(|i| {
+                let angle = (90.0 + 306.0 * i as f32 / 30.0).to_radians();
+                at(3.8, 2.65) + vec2(angle.cos(), angle.sin()) * 3.8
+            }).collect();
+            front.push(at(7.6, 6.45));
+            p.add(Shape::closed_line(front, s));
+        }
+        Icon::ModeCode => {
+            line(p, &[at(-3.5, -3.7), at(-7.0, 0.0), at(-3.5, 3.7)], s);
+            line(p, &[at(3.5, -3.7), at(7.0, 0.0), at(3.5, 3.7)], s);
+            line(p, &[at(1.1, -6.5), at(-1.1, 6.5)], s);
         }
         Icon::Code => {
             line(p, &[at(-3.5, -4.5), at(-8.0, 0.0), at(-3.5, 4.5)], s);
@@ -420,16 +439,41 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
                 line(p, &[at(-6.5, 6.0), at(6.5, -6.0)], s);
             }
         }
-        Icon::Refresh => {
-            let mut pts = Vec::new();
-            for k in 0..=20 {
-                let a = -0.6 + k as f32 * (std::f32::consts::TAU * 0.8 / 20.0);
-                pts.push(at(a.cos() * 5.5, a.sin() * 5.5));
-            }
-            line(p, &pts, s);
-            let end = *pts.last().unwrap();
-            line(p, &[end + vec2(-3.5, -0.5), end, end + vec2(0.5, -3.8)], s);
+        Icon::Refresh => refresh_arrow(p, c, color, 0.0),
+    }
+}
+
+fn refresh_arrow(p: &Painter, c: Pos2, color: Color32, angle: f32) {
+    let rotation = egui::emath::Rot2::from_angle(angle);
+    let at = |x, y| c + rotation * vec2(x, y);
+    let stroke = Stroke::new(ICON_STROKE, color);
+    let cap = ICON_STROKE / 2.0;
+    let radius = 8.0 - cap;
+    let mut points = Vec::with_capacity(34);
+    for i in 0..=32 {
+        let a = 0.84 + (std::f32::consts::TAU - 1.16) * i as f32 / 32.0;
+        points.push(at(radius * a.cos(), radius * a.sin()));
+    }
+    let tip = at(radius, -2.2);
+    points.push(tip);
+    p.circle_filled(points[0], cap, color);
+    p.add(Shape::line(points, stroke));
+    let head = [at(2.2, -2.2), tip, at(radius, -radius)];
+    line(p, &head, stroke);
+    for point in head {
+        p.circle_filled(point, cap, color);
+    }
+}
+
+pub fn spinner(color: Color32) -> impl egui::Widget {
+    move |ui: &mut Ui| {
+        let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let angle = ui.input(|i| i.time.fract() as f32) * std::f32::consts::TAU;
+            refresh_arrow(ui.painter(), rect.center(), color, angle);
+            ui.ctx().request_repaint();
         }
+        response
     }
 }
 
@@ -465,9 +509,11 @@ pub fn chevron_icon(ui: &mut Ui, openness: f32, resp: &Response) {
     ui.painter().add(Shape::line(vec![rot(-2.0, -3.5), rot(2.0, 0.0), rot(-2.0, 3.5)], Stroke::new(1.25, color)));
 }
 
+pub const LABELLED_ROW_HEIGHT: f32 = 30.0;
+
 /// An icon followed by a label, as one clickable row (sidebar entries and the like).
 pub fn labelled_row(ui: &mut Ui, icon: Icon, label: &str, p: &Palette) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LABELLED_ROW_HEIGHT), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.bubble.gamma_multiply(0.55));

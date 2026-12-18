@@ -82,8 +82,12 @@ fn seti_icon(name: &str, dark: bool) -> (char, egui::Color32) {
 /// Paints the icon for a file of this name, centred on `c`, with the glyph VS Code's Seti theme
 /// uses for that kind of file.
 pub(crate) fn paint_file_icon(painter: &egui::Painter, name: &str, c: egui::Pos2, p: &Palette) {
+    paint_file_icon_sized(painter, name, c, p, 16.0);
+}
+
+pub(crate) fn paint_file_icon_sized(painter: &egui::Painter, name: &str, c: egui::Pos2, p: &Palette, size: f32) {
     let (ch, color) = seti_icon(name, p.bg.r() < 128);
-    painter.text(c, egui::Align2::CENTER_CENTER, ch, egui::FontId::new(16.0, egui::FontFamily::Name(SETI_FONT.into())), color);
+    painter.text(c, egui::Align2::CENTER_CENTER, ch, egui::FontId::new(size, egui::FontFamily::Name(SETI_FONT.into())), color);
 }
 
 /// Name of the font family that holds the Seti file icons.
@@ -722,7 +726,7 @@ impl CodeView {
         self.roots = roots.to_vec();
         let mut open: Option<PathBuf> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
             if let [root] = roots {
                 self.tree(ui, root, 0, &active, &mut open, scm, p);
                 return;
@@ -734,9 +738,9 @@ impl CodeView {
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
                 }
-                icons::paint(ui.painter(), if shut { Icon::ChevronRight } else { Icon::ChevronDown }, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
+                icons::paint(ui.painter(), if shut { Icon::ChevronRight } else { Icon::ChevronDown }, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
-                ui.painter().text(egui::pos2(rect.left() + 28.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+                ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), p.text);
                 if resp.clicked() && !self.collapsed_roots.remove(root) {
                     self.collapsed_roots.insert(root.clone());
                 }
@@ -753,7 +757,7 @@ impl CodeView {
     fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, active: &Option<PathBuf>, open: &mut Option<PathBuf>, scm: &crate::scm::Scm, p: &Palette) {
         let entries = self.listings.entry(dir.to_path_buf()).or_insert_with(|| std::rc::Rc::new(list_dir(dir))).clone();
         for e in entries.iter() {
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 26.0), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 28.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let selected = active.as_deref() == Some(e.path.as_path());
             if selected {
@@ -764,16 +768,16 @@ impl CodeView {
             let x = rect.left() + 8.0 + depth as f32 * 14.0;
             let open_dir = e.dir && self.expanded.contains(&e.path);
             if e.dir {
-                icons::paint(ui.painter(), if open_dir { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(x + 6.0, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
+                icons::paint(ui.painter(), if open_dir { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
             }
             if !e.dir {
-                paint_file_icon(ui.painter(), &e.name, egui::pos2(x + 8.0, rect.center().y), p);
+                paint_file_icon_sized(ui.painter(), &e.name, egui::pos2(x + 8.0, rect.center().y), p, 24.0);
             }
             let deco = scm.decoration(&e.path, e.dir);
             let dark = p.bg.r() < 128;
             let name_color = deco.map_or(p.text, |(k, _)| k.color(dark));
             let clip = ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - if deco.is_some() { 22.0 } else { 4.0 }, rect.max.y)));
-            clip.text(egui::pos2(x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::TextStyle::Body.resolve(ui.style()), name_color);
+            clip.text(egui::pos2(x + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(14.0), name_color);
             if let Some((k, letter)) = deco {
                 let c = k.color(dark);
                 match letter {
@@ -885,7 +889,7 @@ impl CodeView {
             {
                 let on = !self.file_front;
                 let galley = label(ui, chat_title.to_string(), if on { p.text } else { p.weak }, 210.0);
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 44.0, 32.0), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 44.0, crate::theme::TOP_TAB_HEIGHT), egui::Sense::click());
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(chat_title);
                 if on {
                     ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
@@ -903,7 +907,7 @@ impl CodeView {
                         let on = self.file_front && i == self.active;
                         let title = if t.dirty() { format!("● {}", t.name()) } else { t.name() };
                         let galley = label(ui, title, if on { p.text } else { p.weak }, 170.0);
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 66.0, 32.0), egui::Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 66.0, crate::theme::TOP_TAB_HEIGHT), egui::Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t.path.display().to_string());
                         if on {
                             ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
@@ -911,7 +915,13 @@ impl CodeView {
                             ui.painter().rect_filled(rect, 8.0, p.bubble);
                         }
                         paint_file_icon(ui.painter(), &t.name(), egui::pos2(rect.left() + 17.0, rect.center().y), p);
-                        ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+                        // Center the visible filename glyphs, excluding the font's extra line spacing.
+                        let text_center = if galley.mesh_bounds.is_positive() {
+                            galley.mesh_bounds.center().y
+                        } else {
+                            galley.rect.center().y
+                        };
+                        ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - text_center), galley, p.text);
                         let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(18.0, 18.0));
                         let xr = ui.interact(x, resp.id.with("x"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                         if xr.hovered() {

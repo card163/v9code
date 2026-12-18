@@ -25,6 +25,7 @@ const MAX_CHAIN: u32 = 4;
 /// Accepts connections until the listener is dropped or ctrl-c is pressed.
 pub async fn serve(listener: TcpListener, cfg: Arc<Config>, collab: Option<Arc<Collab>>) {
     let slots = Arc::new(Semaphore::new(cfg.max_conn));
+    crate::files::start_cleanup(cfg.artifact_ttl_hours);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
@@ -138,6 +139,8 @@ where
     let state = Mutex::new(Negotiated::default());
     let offer = collab.filter(|_| cfg.collab && depth < cfg.max_depth);
     let to_agent = agent.tx.clone();
+    // the files the agent named, which the client may fetch (`v9/fetch_file`)
+    let seen = crate::files::Seen::default();
     // lines the proxy itself sends to the client (requests of the workspace bridge)
     let (own_tx, mut own_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (bridge, _bridge_guard) = match local && cfg.workspace {
@@ -159,6 +162,13 @@ where
                     let text = t.as_str();
                     // the client's answer to a request of the bridge stays here
                     if bridge.as_ref().is_some_and(|b| b.complete(text)) {
+                        continue;
+                    }
+                    if let Some((id, path)) = seen.wanted(text) {
+                        let tx = own_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx.send(crate::files::read(id, path).await);
+                        });
                         continue;
                     }
                     let line = rewrite_client_line(text, cfg, offer, depth, &state, bridge.as_deref(), local);
@@ -185,6 +195,7 @@ where
                     continue;
                 }
             };
+            seen.note(&line);
             let line = note_agent_line(line, &state, cfg);
             if sink.send(Message::text(line)).await.is_err() {
                 break;

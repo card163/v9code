@@ -21,6 +21,7 @@ pub mod scm;
 mod seti_map;
 pub mod store;
 pub mod terminal;
+pub mod update;
 pub mod voice;
 pub mod termview;
 pub mod theme;

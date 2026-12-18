@@ -286,6 +286,10 @@ fn inline_ex(text: &str) -> Vec<(Style, String, String)> {
             // [text](url)
             if let Some(close) = (i + 1..chars.len()).find(|&j| chars[j] == ']').filter(|&j| j > i + 1 && chars.get(j + 1) == Some(&'(')) {
                 if let Some(end) = (close + 2..chars.len()).find(|&j| chars[j] == ')') {
+                    // `![alt](path)`: the picture mark is not text
+                    if plain.ends_with('!') {
+                        plain.pop();
+                    }
                     if !plain.is_empty() {
                         out.push((Style::Plain, std::mem::take(&mut plain), String::new()));
                     }
@@ -358,7 +362,8 @@ fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette, all_bold: 
             Style::Bold => TextFormat::simple(bold_font(body.size), strong),
             Style::Italic => TextFormat { italics: true, ..TextFormat::simple(body.clone(), p.text) },
             Style::Code => TextFormat::simple(egui::FontId::monospace(12.5), p.text),
-            Style::Link => TextFormat { underline: egui::Stroke::new(1.0, p.link), ..TextFormat::simple(body.clone(), p.link) },
+            // no underline: it was drawn run by run, so it broke at every change of font (Chinese next to Latin) and ran on under spaces
+            Style::Link => TextFormat::simple(body.clone(), p.link),
         };
         let fmt = TextFormat { line_height: Some(21.0), valign: egui::Align::Center, ..fmt };
         let n = run.chars().count();
@@ -372,18 +377,40 @@ fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette, all_bold: 
         job.append(&run, gap, fmt);
     }
     let (pos, galley, resp) = egui::Label::new(job).wrap().layout_in_ui(ui);
-    // links: a pointing hand over them, a click opens web addresses and local files
+    // links: a pointing hand over them and an underline under the whole link, a click opens web
+    // addresses and files (those of the agent's computer are brought over first)
+    let mut hovered_link: Option<(usize, usize)> = None;
     if !link_spans.is_empty() {
         if let Some(at) = ui.input(|i| i.pointer.hover_pos()).filter(|at| resp.rect.contains(*at)) {
             let index = galley.cursor_from_pos(at - pos).index.0;
-            if let Some((_, _, url)) = link_spans.iter().find(|(a, b, _)| index >= *a && index < *b) {
+            if let Some((a, b, url)) = link_spans.iter().find(|(a, b, _)| index >= *a && index < *b) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                hovered_link = Some((*a, *b));
                 if ui.input(|i| i.pointer.primary_clicked()) && !url.is_empty() {
-                    let target = if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") { url.clone() } else if url.starts_with('/') { format!("file://{url}") } else { String::new() };
-                    if !target.is_empty() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(target));
+                    open_link(ui.ctx(), url);
+                }
+            }
+        }
+    }
+    if let Some((a, b)) = hovered_link {
+        let mut index = 0usize;
+        for row in &galley.rows {
+            let mut span: Option<(f32, f32, f32)> = None;
+            for g in &row.glyphs {
+                if index >= a && index < b {
+                    let (l, r) = (g.pos.x, g.pos.x + g.advance_width);
+                    match &mut span {
+                        Some((_, right, _)) => *right = r,
+                        None => span = Some((l, r, g.pos.y)),
                     }
                 }
+                index += 1;
+            }
+            // one line under the link's part of the row, whatever fonts its letters are in
+            if let Some((l, r, _)) = span {
+                // near the bottom of the row: the glyphs' own baselines differ between the fonts
+                let y = pos.y + row.pos.y + row.size.y - 2.5;
+                ui.painter().line_segment([egui::pos2(pos.x + row.pos.x + l, y), egui::pos2(pos.x + row.pos.x + r, y)], egui::Stroke::new(1.0, p.link));
             }
         }
     }
@@ -742,6 +769,8 @@ struct Draft {
 }
 
 pub struct App {
+    /// A newer release on GitHub, once the background check finds one.
+    update: crate::update::Shared,
     state: State,
     backend: Backend,
     path: PathBuf,
@@ -795,6 +824,19 @@ pub struct App {
     chat_rect: Option<egui::Rect>,
     /// The sidebar can be folded away from the top bar.
     sidebar_open: bool,
+    /// Window layout rules: the sidebar's width last frame (and a counter that renews its saved
+    /// width when it is folded by dragging), the side pane's width, its slide-in progress (0..1),
+    /// how much the window was widened to make room for it, and the window width it grows from.
+    side_w: f32,
+    side_gen: u32,
+    pane_w: f32,
+    pane_t: f32,
+    prev_pane_open: bool,
+    last_screen_w: f32,
+    code_w: f32,
+    explorer_folded: bool,
+    side_auto_folded: bool,
+    last_min_w: f32,
     /// Threads visited, for the back and forward buttons: the list, where we are in it, the thread
     /// seen last frame, and whether the change came from the buttons themselves.
     nav: Vec<String>,
@@ -859,11 +901,15 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: egui::Context, path: PathBuf) -> App {
+        let state = store::load(&path);
+        Self::from_state(ctx, path, state)
+    }
+
+    pub fn from_state(ctx: egui::Context, path: PathBuf, state: State) -> App {
         let repaint = {
             let ctx = ctx.clone();
             Arc::new(move || ctx.request_repaint())
         };
-        let state = store::load(&path);
         crate::local::set_agent_terminal(state.agent_terminal);
         crate::local::set_agent_app(state.agent_app);
         crate::local::set_agent_http(state.agent_http);
@@ -873,6 +919,7 @@ impl App {
             apply_theme(&ctx, &state.theme);
         }
         App {
+            update: crate::update::spawn(repaint.clone()),
             settings_open: state.connections.is_empty(),
             settings_page: 0,
             settings_search: String::new(),
@@ -907,6 +954,16 @@ impl App {
             editing: None,
             chat_rect: None,
             sidebar_open: true,
+            side_w: 310.0,
+            side_gen: 0,
+            pane_w: 480.0,
+            pane_t: 0.0,
+            prev_pane_open: false,
+            last_screen_w: 0.0,
+            code_w: 300.0,
+            explorer_folded: false,
+            side_auto_folded: false,
+            last_min_w: 0.0,
             nav: Vec::new(),
             nav_pos: 0,
             nav_last: None,
@@ -968,6 +1025,9 @@ impl App {
 
     fn drain(&mut self) {
         self.sync_panel_front();
+        for (thread, path) in std::mem::take(&mut *FETCH_QUEUE.lock().unwrap()) {
+            self.backend.send(Cmd::Fetch { thread, path });
+        }
         self.backend.set_focus(self.state.selected.as_deref());
         while let Ok(out) = self.backend.out.try_recv() {
             self.dirty = true;
@@ -986,6 +1046,7 @@ impl App {
                     };
                     self.want_diff |= refresh && self.changes_open;
                     match &e {
+                        Event::Fetched { thread, path, result } => fetch_done(thread, path, result),
                         Event::AgentUi { thread, id, op, args } => {
                             let result = self.run_agent_op(thread, op, args);
                             crate::appctl::reply(*id, result);
@@ -1265,12 +1326,12 @@ impl App {
             Action::ShowChanges(id) => {
                 self.compare = Compare::Checkpoint(id);
                 self.focus_file = None;
-                self.show_tab(Pane::Changes);
+                self.show_chat_changes();
             }
             Action::ShowFile { checkpoint, path } => {
                 self.compare = Compare::Checkpoint(checkpoint);
                 self.focus_file = Some(path);
-                self.show_tab(Pane::Changes);
+                self.show_chat_changes();
                 // an old conversation has no connection; the diff is read from the agent's machine
                 if let Some(id) = self.state.selected.clone() {
                     if self.state.thread(&id).is_some_and(|t| !t.live && !t.connecting) && !self.reconnect.contains_key(&id) {
@@ -1307,6 +1368,15 @@ impl App {
             if let Ok(address) = std::env::var("V9_DEMO_ADDRESS") {
                 self.add_connection.address = address;
                 self.add_connection.token = "not-a-real-token".into();
+            }
+            if std::env::var_os("V9_DEMO_QUOTA").is_some() {
+                let now = now_secs();
+                for c in self.state.connections.clone() {
+                    self.state.limits.push((c.id, vec![
+                        crate::model::QuotaWindow { window: "five_hour".into(), used: 0.38, resets_at: now + 2 * 3600 + 24 * 60 },
+                        crate::model::QuotaWindow { window: "seven_day".into(), used: 0.44, resets_at: now + 4 * 86_400 },
+                    ]));
+                }
             }
             d.sent = d.prompts.len();
             d.typed = true;
@@ -1477,6 +1547,17 @@ impl App {
         }
     }
 
+    fn show_chat_changes(&mut self) {
+        // The changes pane is only rendered in chat, even when chat is visible in Code.
+        if self.state.code_mode || self.state.scm_mode {
+            self.state.code_mode = false;
+            self.state.scm_mode = false;
+            self.prev_pane_open = false;
+            self.dirty = true;
+        }
+        self.show_tab(Pane::Changes);
+    }
+
     /// Opens a tab (if it is not open), brings it to the front and shows the pane.
     fn show_tab(&mut self, pane: Pane) {
         self.pane_open = true;
@@ -1540,8 +1621,9 @@ impl App {
 
     fn start_terminal(&mut self, thread: &str) {
         let Some(t) = self.state.thread_mut(thread) else { return };
-        if t.live && t.terminals.is_empty() {
+        if t.live && t.terminals.is_empty() && !t.term_starting {
             t.terminal_error = None;
+            t.term_starting = true;
             self.backend.send(Cmd::TermOpen { thread: thread.to_string(), cols: 80, rows: 24 });
         }
     }
@@ -1752,8 +1834,28 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
+        let zoom = ctx.zoom_factor();
+        let size = ctx.content_rect().size() * zoom;
+        self.dirty |= ctx.input(|input| {
+            let v = input.viewport();
+            if v.minimized == Some(true) || v.fullscreen == Some(true) || size.min_elem() <= 0.0 {
+                return false;
+            }
+            let maximized = v.maximized.unwrap_or(false);
+            let mut changed = self.state.window_maximized != maximized;
+            self.state.window_maximized = maximized;
+            if !maximized {
+                let logical = [size.x.round(), size.y.round()];
+                if self.state.window_size != Some(logical) {
+                    self.state.window_size = Some(logical);
+                    changed = true;
+                }
+            }
+            changed
+        });
         #[cfg(target_os = "macos")]
-        crate::mac::place_window_buttons(frame, 44.0);
+        crate::mac::place_window_buttons(frame, f64::from(BAR_HEIGHT));
         #[cfg(target_os = "macos")]
         if crate::mac::ZOOM_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
             crate::mac::toggle_zoom(frame);
@@ -1790,10 +1892,12 @@ impl eframe::App for App {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
             self.sidebar_open = !self.sidebar_open;
         }
+        if cfg!(windows) {
+            window_edges(ui.ctx());
+        }
+        self.layout_rules(ui.ctx());
         self.sidebar(ui, &mut actions);
         self.topbar(ui, &mut actions);
-        #[cfg(windows)]
-        window_caption(ui, &theme::pal(ui));
         if self.state.scm_mode {
             self.scm_panel(ui);
         } else if self.state.code_mode {
@@ -1806,6 +1910,12 @@ impl eframe::App for App {
             }
         }
         self.restore_dialog(ui.ctx(), &mut actions);
+        #[cfg(target_os = "macos")]
+        if about_menu::requested(ui.ctx()) {
+            self.settings_search.clear();
+            self.settings_page = SETTINGS_PAGES.iter().position(|p| p.title == "About Us").unwrap();
+            self.settings_open = true;
+        }
         self.settings(ui.ctx());
         self.add_project_dialog(ui.ctx());
         if actions.iter().any(|a| matches!(a, Action::Select(_) | Action::NewThread)) {
@@ -1873,7 +1983,9 @@ impl App {
     /// Sidebar toggle, back and forward: the first thing in the top strip, after the macOS window buttons.
     fn nav_controls(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, margin: f32) {
         ui.spacing_mut().item_spacing.x = 4.0;
-        // room for the window buttons that sit on the strip on macOS
+        if cfg!(windows) {
+            window_caption(ui, margin);
+        }
         if cfg!(target_os = "macos") {
             // macOS hides the real buttons in full screen until the pointer hits the top edge:
             // draw our own, so they stay in reach
@@ -1937,7 +2049,7 @@ impl App {
     fn topbar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8, 0));
-        egui::Panel::top("topbar").exact_size(44.0).frame(frame).show(ui, |ui| {
+        egui::Panel::top("topbar").exact_size(BAR_HEIGHT).frame(frame).show(ui, |ui| {
             window_grab(ui);
             let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
             let chat = !self.state.scm_mode && !(self.state.code_mode && self.code.file_front);
@@ -1953,10 +2065,6 @@ impl App {
                 }
                 // on the right: the side panel and export; the title takes what is left
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Windows: the caption buttons sit at the top right of the window
-                    if cfg!(windows) && !(self.pane_open && !self.state.code_mode && !self.state.scm_mode && self.state.selected.is_some()) {
-                        ui.add_space(CAPTION_W);
-                    }
                     if self.state.code_mode {
                         // code mode: the conversation and the open files are tabs in this strip
                         if let Some(t) = selected.as_ref().filter(|_| chat).and_then(|id| self.state.thread(id)) {
@@ -2006,15 +2114,90 @@ impl App {
         });
     }
 
+    /// Window rules: the conversation keeps a minimum width; the side pane gives way (closes) when
+    /// the window gets too narrow for it; opening it widens the window to the right when the screen
+    /// has room, else it pushes the conversation over, and when even that is too tight the pane
+    /// fills the window.
+    fn layout_rules(&mut self, ctx: &egui::Context) {
+        let screen_w = ctx.content_rect().width();
+        let chat = !self.state.code_mode && !self.state.scm_mode;
+        let side = if self.sidebar_open { self.side_w } else { 0.0 };
+        if self.pane_open != self.prev_pane_open {
+            self.prev_pane_open = self.pane_open;
+            if self.pane_open {
+                // not enough room beside the conversation: it folds away and the pane fills the window
+                if chat && !self.pane_max && screen_w - side < CENTER_MIN + self.pane_w {
+                    self.pane_max = true;
+                }
+            }
+        }
+        let t = if self.pane_max || !chat { self.pane_open as u8 as f32 } else { ctx.animate_bool_with_time(egui::Id::unique("pane_t"), self.pane_open, 0.2) };
+        self.pane_t = t;
+        if t > 0.0 && t < 1.0 {
+            ctx.request_repaint();
+        }
+        // As the window narrows the conversation keeps its width: the right side (the pane, or the
+        // explorer in code mode) folds first, then the sidebar. They come back, sidebar first, as
+        // the window widens again (the pane is only opened by hand).
+        let code = self.state.code_mode && !self.state.scm_mode;
+        let narrowing = screen_w < self.last_screen_w - 0.5;
+        let widening = screen_w > self.last_screen_w + 0.5;
+        self.last_screen_w = screen_w;
+        if self.sidebar_open {
+            self.side_auto_folded = false;
+        }
+        let pane_shown = chat && self.pane_open && self.state.selected.is_some() && !self.pane_max;
+        let explorer_shown = code && !self.explorer_folded;
+        if narrowing && !self.pane_max && !(pane_shown && t < 1.0) {
+            let mut side = side;
+            let mut right = if pane_shown { self.pane_w } else if explorer_shown { self.code_w } else { 0.0 };
+            if screen_w - side - right < CENTER_MIN - 2.0 && right > 0.0 {
+                if pane_shown {
+                    self.pane_open = false;
+                    self.prev_pane_open = false;
+                } else {
+                    self.explorer_folded = true;
+                }
+                right = 0.0;
+            }
+            if screen_w - side - right < CENTER_MIN - 2.0 && self.sidebar_open {
+                self.sidebar_open = false;
+                self.side_auto_folded = true;
+                self.side_gen += 1;
+                side = 0.0;
+            }
+            let _ = side;
+        }
+        if widening && !self.pane_max {
+            if self.side_auto_folded && screen_w - self.side_w >= CENTER_MIN + 20.0 {
+                self.sidebar_open = true;
+                self.side_auto_folded = false;
+            } else if !self.side_auto_folded && code && self.explorer_folded {
+                let side = if self.sidebar_open { self.side_w } else { 0.0 };
+                if screen_w - side - self.code_w >= CENTER_MIN + 20.0 {
+                    self.explorer_folded = false;
+                }
+            }
+        }
+        // the window never goes narrower than the conversation and its top bar need
+        if (MIN_WINDOW_W - self.last_min_w).abs() > 0.5 {
+            self.last_min_w = MIN_WINDOW_W;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(MIN_WINDOW_W, 420.0)));
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         if !self.sidebar_open {
             return;
         }
         let p = theme::pal(ui);
-        let frame = egui::Frame::new().fill(p.side).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: 12 });
-        egui::Panel::left("sidebar").resizable(true).default_size(310.0).size_range(280.0..=520.0).frame(frame).show(ui, |ui| {
+        let frame = egui::Frame::new().fill(p.side).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: ((BAR_HEIGHT - icons::LABELLED_ROW_HEIGHT) / 2.0) as i8 });
+        let screen_w = ui.ctx().content_rect().width();
+        let pane_w = if self.pane_open && !self.state.code_mode && !self.state.scm_mode && !self.pane_max { self.pane_w } else { 0.0 };
+        let max_w = (screen_w - CENTER_MIN - pane_w).clamp(SIDE_MIN + 10.0, 520.0);
+        let sidebar_resp = egui::Panel::left(("sidebar", self.side_gen)).resizable(true).default_size(310.0).size_range(SIDE_MIN - 80.0..=max_w).frame(frame).show(ui, |ui| {
             // the sidebar runs up to the top of the window: its top strip holds the window controls
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BAR_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 window_grab(ui);
                 self.nav_controls(ui, actions, &p, 10.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.mode_tabs(ui, &p));
@@ -2058,7 +2241,7 @@ impl App {
             ui.add_space(8.0);
 
             let needle = self.draft.search.trim().to_lowercase();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - BAR_HEIGHT).show(ui, |ui| {
                 let thread_rows = |ui: &mut egui::Ui, threads: &[&crate::model::Thread], actions: &mut Vec<Action>, selected_id: Option<&str>| {
                     for t in threads {
                         let selected = selected_id == Some(t.id.as_str());
@@ -2159,11 +2342,47 @@ impl App {
                 });
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                if icons::labelled_row(ui, Icon::Gear, tr("Settings"), &p).on_hover_text(tr("Settings (Cmd+,)")).clicked() {
+                let height = icons::LABELLED_ROW_HEIGHT;
+                let width = ui.available_width();
+                let (row, ring) = ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let settings_width = width - height - ui.spacing().item_spacing.x;
+                    let row = ui.allocate_ui(egui::vec2(settings_width, height), |ui| {
+                        icons::labelled_row(ui, Icon::Gear, tr("Settings"), &p).on_hover_text(tr("Settings (Cmd+,)"))
+                    }).inner;
+                    let (_, ring) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::click());
+                    (row, ring.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Usage")))
+                }).inner;
+                let spot = ring.rect;
+                let thread = self.state.selected.as_ref().and_then(|id| self.state.thread(id));
+                // the account's nearest quota window when the agent reports one, else the context window
+                let quota = thread.and_then(|t| self.state.limits.iter().find(|(k, _)| *k == t.connection)).and_then(|(_, w)| w.first()).map(|w| w.used as f32);
+                let frac = quota.or_else(|| thread.and_then(|t| t.usage).map(|(u, s)| u as f32 / s.max(1) as f32)).unwrap_or(0.0).clamp(0.0, 1.0);
+                if ring.hovered() {
+                    ui.painter().rect_filled(spot, 8.0, p.bubble);
+                }
+                ring_gauge(ui.painter(), spot.center(), 6.75, frac, if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.accent }, p.line);
+                if ring.clicked() {
+                    self.settings_page = SETTINGS_PAGES.iter().position(|pg| pg.title == "Usage").unwrap_or(0);
+                    self.settings_open = true;
+                } else if row.clicked() {
                     self.settings_open = true;
                 }
             });
         });
+        // dragged narrower than the least it can be: it folds away (and forgets that width)
+        let bounds = sidebar_resp.response.rect;
+        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        // Match egui's top panel separator, drawn just inside the panel edge.
+        let offset = BAR_HEIGHT - stroke.width * 0.5;
+        ui.painter().hline(bounds.x_range(), bounds.top() + offset, stroke);
+        ui.painter().hline(bounds.x_range(), bounds.bottom() - offset, stroke);
+        self.side_w = bounds.width();
+        if self.side_w < SIDE_MIN {
+            self.sidebar_open = false;
+            self.side_gen += 1;
+            self.side_w = 310.0;
+        }
     }
 
     /// The project whose folder code mode shows: the chosen one, else the open thread's, else the first.
@@ -2178,7 +2397,12 @@ impl App {
     fn code_explorer_panel(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 12 });
-        egui::Panel::right("code_explorer").resizable(true).default_size(300.0).size_range(220.0..=560.0).frame(frame).show(ui, |ui| self.code_sidebar(ui, &p));
+        let side = if self.sidebar_open { self.side_w } else { 0.0 };
+        let max_w = (ui.ctx().content_rect().width() - side - CENTER_MIN).clamp(EXPLORER_MIN, 560.0);
+        if !self.explorer_folded {
+            let r = egui::Panel::right("code_explorer").resizable(true).default_size(300.0).size_range(EXPLORER_MIN..=max_w).frame(frame).show(ui, |ui| self.code_sidebar(ui, &p));
+            self.code_w = r.response.rect.width();
+        }
         // files chosen with "Add file to chat": their paths go into the message, and chat shows
         let refs = std::mem::take(&mut self.code.chat_refs);
         if !refs.is_empty() {
@@ -2197,7 +2421,9 @@ impl App {
         let project = self.code_project();
         let scm = self.state.scm_mode;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(if scm { tr("Source control") } else { tr("Explorer") }).small().bold().color(p.weak));
+            ui.set_height(30.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.label(RichText::new(if scm { tr("Source control") } else { tr("Explorer") }).size(14.0).bold().color(p.weak));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::button(ui, Icon::Refresh, tr("Refresh"), false, p).clicked() {
                     self.code.refresh();
@@ -2220,9 +2446,9 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.painter().rect(rect, 9.0, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-        icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(15.0, 15.0)), p.accent);
-        ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, &name, egui::TextStyle::Body.resolve(ui.style()), p.text);
-        icons::paint(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(12.0, 12.0)), p.weak);
+        icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(rect.left_center() + egui::vec2(16.0, 0.0), egui::vec2(16.0, 16.0)), p.accent);
+        ui.painter().text(rect.left_center() + egui::vec2(32.0, 0.0), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(14.0), p.text);
+        icons::paint(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(14.0, 14.0)), p.weak);
         let mut pick = None;
         let mut add = false;
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).show(|ui| {
@@ -2230,7 +2456,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 2.0;
             // roomy rows: the text sits well inside its highlight
             let row = |ui: &mut egui::Ui, icon: Option<Icon>, text: &str, on: bool| -> bool {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if on {
                     ui.painter().rect_filled(r, 8.0, p.accent.gamma_multiply(0.25));
@@ -2242,7 +2468,7 @@ impl App {
                     icons::paint(ui.painter(), i, egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), egui::vec2(16.0, 16.0)), if on { p.accent } else { p.weak });
                     x += 26.0;
                 }
-                ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
+                ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(14.0), p.text);
                 resp.clicked()
             };
             ui.add_space(4.0);
@@ -2272,7 +2498,7 @@ impl App {
         self.scm.set_dirs(project.as_ref().map(|pr| pr.roots().into_iter().map(std::path::PathBuf::from).collect()).unwrap_or_default());
         match &project {
             Some(_) if scm => {
-                let h = (ui.available_height() - 44.0).max(60.0);
+                let h = (ui.available_height() - BAR_HEIGHT).max(60.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| self.scm.sidebar(ui, p));
                 if let Some(f) = self.scm.open_request.take() {
                     self.code.open(&f);
@@ -2355,18 +2581,18 @@ impl App {
     /// The right-hand pane: a tab strip with a "+" launcher, the front tab below it, or the
     /// launcher itself when no tab is open.
     fn side_pane(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let Some(id) = self.state.selected.clone().filter(|s| self.pane_open && self.state.thread(s).is_some()) else { return };
+        let Some(id) = self.state.selected.clone().filter(|s| (self.pane_open || self.pane_t > 0.0) && self.state.thread(s).is_some()) else { return };
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 12 });
         let maximized = self.pane_max;
+        let (t, pane_w) = (self.pane_t, self.pane_w);
+        let side = if self.sidebar_open { self.side_w } else { 0.0 };
+        let max_w = (ui.ctx().content_rect().width() - side - CENTER_MIN).max(PANE_MIN).min(900.0);
         let body = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // window controls keep the right edge; the tabs take what is left
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if cfg!(windows) {
-                        ui.add_space(CAPTION_W - 12.0);
-                    }
                     if icons::button(ui, Icon::PaneRight, tr("Hide the side panel"), false, &p).clicked() {
                         actions.push(Action::TogglePane);
                     }
@@ -2444,7 +2670,13 @@ impl App {
         if maximized {
             egui::CentralPanel::default().frame(frame).show(ui, body);
         } else {
-            egui::Panel::right("pane").frame(frame).resizable(true).default_size(480.0).size_range(320.0..=900.0).show(ui, body);
+            if t < 1.0 {
+                // sliding in or out
+                egui::Panel::right("pane").frame(frame).exact_size((pane_w * t).max(1.0)).show(ui, |_| {});
+            } else {
+                let r = egui::Panel::right("pane").frame(frame).resizable(true).default_size(pane_w).size_range(PANE_MIN..=max_w).show(ui, body);
+                self.pane_w = r.response.rect.width();
+            }
         }
     }
 
@@ -2605,33 +2837,42 @@ impl App {
                 Compare::Head => tr("Since the last commit (HEAD)").to_string(),
                 Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid).map(|c| c.label.clone()).unwrap_or_else(|| tr("A checkpoint").into()),
             };
-            egui::ComboBox::from_id_salt("compare").width(ui.available_width()).selected_text(label_of(&self.compare)).show_ui(ui, |ui| {
-                for c in [Compare::Latest, Compare::Head] {
-                    if ui.selectable_label(self.compare == c, label_of(&c)).clicked() {
-                        actions.push(Action::Compare(c));
-                    }
+            ui.scope(|ui| {
+                // Keep the button outlines and dropdown arrow stationary across pointer states.
+                let widgets = &mut ui.visuals_mut().widgets;
+                for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+                    state.expansion = 0.0;
+                    state.bg_stroke = egui::Stroke::new(1.0, p.line);
                 }
-                for cp in t.checkpoints.iter().rev() {
-                    let c = Compare::Checkpoint(cp.id.clone());
-                    if ui.selectable_label(self.compare == c, &cp.label).clicked() {
-                        actions.push(Action::Compare(c));
+                egui::ComboBox::from_id_salt("compare").width(ui.available_width()).selected_text(label_of(&self.compare)).show_ui(ui, |ui| {
+                    for c in [Compare::Latest, Compare::Head] {
+                        if ui.selectable_label(self.compare == c, label_of(&c)).clicked() {
+                            actions.push(Action::Compare(c));
+                        }
                     }
-                }
-            });
-            // restoring needs a checkpoint to restore to
-            let target = match &self.compare {
-                Compare::Head => None,
-                Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid),
-                Compare::Latest => t.checkpoints.last(),
-            };
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let button = egui::Button::new(RichText::new(tr("Restore files to this point")).color(if target.is_some() { p.bad } else { p.weak })).stroke(egui::Stroke::new(1.0, p.line)).fill(p.card);
-                if ui.add_enabled(target.is_some(), button).clicked() {
-                    if let Some(c) = target {
-                        actions.push(Action::AskRestore { thread: id.clone(), id: c.id.clone(), label: c.label.clone() });
+                    for cp in t.checkpoints.iter().rev() {
+                        let c = Compare::Checkpoint(cp.id.clone());
+                        if ui.selectable_label(self.compare == c, &cp.label).clicked() {
+                            actions.push(Action::Compare(c));
+                        }
                     }
-                }
+                });
+                // restoring needs a checkpoint to restore to
+                let target = match &self.compare {
+                    Compare::Head => None,
+                    Compare::Checkpoint(cid) => t.checkpoints.iter().find(|c| &c.id == cid),
+                    Compare::Latest => t.checkpoints.last(),
+                };
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = p.card;
+                    let button = egui::Button::new(RichText::new(tr("Restore files to this point")).color(if target.is_some() { p.bad } else { p.weak })).stroke(egui::Stroke::new(1.0, p.line));
+                    if ui.add_enabled(target.is_some(), button).clicked() {
+                        if let Some(c) = target {
+                            actions.push(Action::AskRestore { thread: id.clone(), id: c.id.clone(), label: c.label.clone() });
+                        }
+                    }
+                });
             });
             if let Some(note) = &t.restore_note {
                 ui.label(RichText::new(note).small().color(p.weak));
@@ -2864,10 +3105,16 @@ impl App {
         let mut close = scrim(ctx, "add_project_scrim");
         let editing = self.editing_project.clone();
         let heading = if editing.is_some() { tr("Edit project") } else { tr("Create project") };
-        egui::Window::new(heading).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(20).inner_margin(Margin::same(24))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([520.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new(heading).order(egui::Order::Foreground).title_bar(false).frame(egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::same(20))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([460.0, 0.0]).show(ctx, |ui| {
+            const ROW_H: f32 = 38.0;
+            const BUTTON_H: f32 = 32.0;
+            for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                ui.style_mut().text_styles.insert(style, egui::FontId::proportional(14.0));
+            }
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
             // title and close
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(heading).size(22.0).bold());
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(heading).size(17.0).bold());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
                     icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(r.center(), egui::vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.weak });
@@ -2879,10 +3126,10 @@ impl App {
             ui.add_space(14.0);
             // the name, with a folder glyph in a cell on the left
             let width = ui.available_width();
-            let (row, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, ROW_H), egui::Sense::hover());
             let stroke = egui::Stroke::new(1.0, p.line);
-            ui.painter().rect(row, 14.0, p.card, stroke, egui::StrokeKind::Inside);
-            let cell = egui::Rect::from_min_size(row.min, egui::vec2(44.0, 44.0));
+            ui.painter().rect(row, 10.0, p.card, stroke, egui::StrokeKind::Inside);
+            let cell = egui::Rect::from_min_size(row.min, egui::vec2(ROW_H, ROW_H));
             ui.painter().vline(cell.right(), row.y_range(), stroke);
             icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(cell.center(), egui::vec2(18.0, 18.0)), p.text);
             let edit = egui::Rect::from_min_max(egui::pos2(cell.right() + 8.0, row.top() + 4.0), egui::pos2(row.right() - 8.0, row.bottom() - 4.0));
@@ -2892,7 +3139,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr("Source folders")).bold());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(tr("This computer")).color(p.weak).bold());
+                    ui.label(RichText::new(tr("This computer")).size(13.0).color(p.weak));
                     let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 16.0), egui::Sense::hover());
                     let st = egui::Stroke::new(1.4, p.weak);
                     let screen = egui::Rect::from_min_max(egui::pos2(r.left() + 3.0, r.top() + 1.5), egui::pos2(r.right() - 3.0, r.bottom() - 4.5));
@@ -2900,16 +3147,16 @@ impl App {
                     ui.painter().hline(r.left()..=r.right(), r.bottom() - 1.5, st);
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             // the folders: a card of rows, then the "add" row (or a centred invitation while empty)
             let mut drop_at = None;
             let mut add = false;
-            let frame = egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(14);
+            let frame = egui::Frame::new().fill(p.card).stroke(stroke).corner_radius(10);
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if self.add_paths.is_empty() {
-                    ui.add_space(18.0);
+                    ui.add_space(14.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(tr("Add folders on this computer")).color(p.weak));
                         ui.add_space(10.0);
@@ -2918,23 +3165,28 @@ impl App {
                         let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0 + 6.0 + galley.size().x + 28.0, 32.0), egui::Sense::click());
                         let fill = if resp.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { p.bubble };
-                        ui.painter().rect_filled(r, 16.0, fill);
+                        ui.painter().rect_filled(r, 8.0, fill);
                         let left = r.left() + 14.0;
                         icons::paint(ui.painter(), Icon::FolderPlus, egui::Rect::from_center_size(egui::pos2(left + 9.0, r.center().y), egui::vec2(18.0, 18.0)), p.text);
                         ui.painter().galley(egui::pos2(left + 24.0, r.center().y - galley.size().y / 2.0), galley, p.text);
                         add = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                     });
-                    ui.add_space(18.0);
+                    ui.add_space(14.0);
                 } else {
                     // a long list scrolls inside the card so the buttons below stay on screen
-                    let list_h = (self.add_paths.len() as f32 * 48.0).min(192.0);
+                    let max_list_h = (ctx.content_rect().height() - 300.0).clamp(ROW_H, 4.0 * ROW_H);
+                    let list_h = (self.add_paths.len() as f32 * ROW_H).min(max_list_h);
                     egui::ScrollArea::vertical().min_scrolled_height(list_h).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                         for (i, path) in self.add_paths.iter().enumerate() {
-                            let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
-                            icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(egui::pos2(row.left() + 28.0, row.center().y), egui::vec2(20.0, 20.0)), p.weak);
+                            let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::hover());
+                            icons::paint(ui.painter(), Icon::Folder, egui::Rect::from_center_size(egui::pos2(row.left() + 19.0, row.center().y), egui::vec2(20.0, 20.0)), p.weak);
                             let name = path.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or(path.as_str());
-                            ui.painter().text(egui::pos2(row.left() + 50.0, row.center().y), egui::Align2::LEFT_CENTER, name, egui::TextStyle::Body.resolve(ui.style()), p.text);
-                            let x = egui::Rect::from_center_size(egui::pos2(row.right() - 24.0, row.center().y), egui::vec2(24.0, 24.0));
+                            let x = egui::Rect::from_center_size(egui::pos2(row.right() - 19.0, row.center().y), egui::vec2(24.0, 24.0));
+                            let start = row.left() + 38.0;
+                            let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), egui::TextStyle::Body.resolve(ui.style()), p.text);
+                            job.wrap = egui::text::TextWrapping { max_width: x.left() - start - 6.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                            let text = ui.painter().layout_job(job);
+                            ui.painter().galley(egui::pos2(start, row.center().y - text.size().y / 2.0), text, p.text);
                             let over = ui.rect_contains_pointer(x);
                             icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(x.center(), egui::vec2(11.0, 11.0)), if over { p.bad } else { p.weak });
                             if over && ui.input(|i| i.pointer.primary_clicked()) {
@@ -2944,10 +3196,10 @@ impl App {
                             ui.painter().hline(row.x_range(), row.bottom(), stroke);
                         }
                     });
-                    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+                    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
                     let c = if resp.hovered() { p.text } else { p.weak };
-                    icons::paint(ui.painter(), Icon::FolderPlus, egui::Rect::from_center_size(egui::pos2(row.left() + 28.0, row.center().y), egui::vec2(20.0, 20.0)), c);
-                    ui.painter().text(egui::pos2(row.left() + 50.0, row.center().y), egui::Align2::LEFT_CENTER, tr("Add folder"), egui::TextStyle::Body.resolve(ui.style()), p.text);
+                    icons::paint(ui.painter(), Icon::FolderPlus, egui::Rect::from_center_size(egui::pos2(row.left() + 19.0, row.center().y), egui::vec2(20.0, 20.0)), c);
+                    ui.painter().text(egui::pos2(row.left() + 38.0, row.center().y), egui::Align2::LEFT_CENTER, tr("Add folder"), egui::TextStyle::Body.resolve(ui.style()), p.text);
                     add = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                 }
             });
@@ -2968,11 +3220,12 @@ impl App {
                     }
                 }
             }
-            ui.add_space(22.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(18.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BUTTON_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding.x = 14.0;
                 let ok = !self.add_paths.is_empty();
                 let (fill, color) = if ok { (p.text, p.card) } else { (p.bubble, p.weak) };
-                let btn = ui.add(egui::Button::new(RichText::new(if editing.is_some() { tr("Save") } else { heading }).color(color).bold()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(14).min_size(egui::vec2(0.0, 42.0)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
+                let btn = ui.add(egui::Button::new(RichText::new(if editing.is_some() { tr("Save") } else { heading }).color(color).bold()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(8).min_size(egui::vec2(84.0, BUTTON_H)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
                 if ok && btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     // one project, however many folders it has
                     let mut paths = std::mem::take(&mut self.add_paths).into_iter().map(|d| d.trim().trim_end_matches('/').to_string());
@@ -2993,7 +3246,7 @@ impl App {
                     self.dirty = true;
                     close = true;
                 }
-                if ui.add(egui::Button::new(RichText::new(tr("Cancel")).color(p.weak).bold()).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, 42.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if ui.add(egui::Button::new(RichText::new(tr("Cancel")).color(p.text)).fill(p.card).stroke(stroke).corner_radius(8).min_size(egui::vec2(64.0, BUTTON_H))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     close = true;
                 }
             });
@@ -3108,6 +3361,9 @@ impl App {
             } else {
                 0
             };
+            // the project folder, where an agent's relative file names point
+            let root: std::path::PathBuf = self.state.thread(&id).and_then(|t| t.project.clone()).and_then(|p| self.state.project(&p).map(|p| std::path::PathBuf::from(&p.path))).unwrap_or_else(|| std::path::PathBuf::from(crate::local::chat_dir()));
+            ui.ctx().data_mut(|d| d.insert_temp(ui_key(("root", id.clone())), root));
             let mut pending: Vec<usize> = Vec::new();
             self.chat_stats = ChatStats::default();
             let area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
@@ -3559,7 +3815,7 @@ impl App {
             // the connection dropped and is being brought back
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
-                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                ui.add(icons::spinner(p.accent));
                 ui.label(RichText::new(trf("Connection lost. Reconnecting… (try {} of {})", &[&n.to_string(), &RECONNECT_TRIES.to_string()])).size(13.0).color(p.weak));
             });
             ui.add_space(6.0);
@@ -3851,7 +4107,7 @@ impl App {
                             Some(t) => egui::Image::new((t.id(), rect.size())).corner_radius(8).paint_at(ui, rect),
                             None => {
                                 ui.painter().rect_filled(rect, 8, p.bubble);
-                                ui.put(egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)), egui::Spinner::new().size(16.0).color(p.weak));
+                                ui.put(egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)), icons::spinner(p.weak));
                             }
                         }
                         ui.painter().rect_stroke(rect, 8, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
@@ -4196,6 +4452,9 @@ impl App {
                     ui.painter().circle_filled(dot, 3.0, color);
                     resp.on_hover_text(if agent.is_empty() { status.to_string() } else { format!("{agent}: {status}") });
                 }
+                if let Some(u) = self.update.available.lock().unwrap().clone() {
+                    update_button(ui, &u, p);
+                }
                 if let Some((used, size)) = self.state.thread(id).and_then(|t| t.usage) {
                     usage_ring(ui, used, size, p);
                 }
@@ -4306,11 +4565,16 @@ impl App {
             open = false;
         }
         egui::Window::new(tr("Settings")).order(egui::Order::Foreground).title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size(size).collapsible(false).show(ctx, |ui| {
-            let nav_w = 210.0;
+            let nav_w = (size.x * 0.34).clamp(164.0, 220.0);
+            let header_h = 44.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                ui.style_mut().text_styles.insert(style, egui::FontId::proportional(14.0));
+            }
             // header
-            ui.allocate_ui_with_layout(egui::vec2(size.x, 54.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add_space(24.0);
-                ui.label(RichText::new(tr("Settings")).size(18.0).bold());
+            ui.allocate_ui_with_layout(egui::vec2(size.x, header_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(16.0);
+                ui.label(RichText::new(tr("Settings")).size(15.0).bold());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(14.0);
                     if icons::button(ui, Icon::Close, tr("Done"), false, &p).clicked() {
@@ -4320,52 +4584,59 @@ impl App {
             });
             let y = ui.cursor().top();
             ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
-            let body_h = size.y - 55.0;
+            let body_h = size.y - header_h;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 // ---- navigation
                 ui.allocate_ui_with_layout(egui::vec2(nav_w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_min_height(body_h);
-                    egui::Frame::new().inner_margin(Margin::same(14)).show(ui, |ui| {
-                        ui.set_width(nav_w - 28.0);
-                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+                    egui::Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+                        ui.set_width(nav_w - 32.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
                         // search
-                        egui::Frame::new().fill(p.side).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
-                            ui.set_height(34.0);
+                        egui::Frame::new().fill(p.bubble).corner_radius(8).inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+                            ui.set_height(28.0);
                             ui.horizontal_centered(|ui| {
                                 let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                                 icons::paint(ui.painter(), Icon::Search, r, p.weak);
-                                ui.add_space(6.0);
+                                ui.add_space(14.0);
                                 ui.add(egui::TextEdit::singleline(&mut self.settings_search).hint_text(tr("Search")).frame(egui::Frame::new()).desired_width(f32::INFINITY));
                             });
                         });
                         ui.add_space(10.0);
                         let query = self.settings_search.trim().to_lowercase();
-                        let mut last_group = 0;
-                        for (i, page) in SETTINGS_PAGES.iter().enumerate() {
-                            let label = tr(page.title);
-                            if !query.is_empty() && !label.to_lowercase().contains(&query) && !page.title.to_lowercase().contains(&query) {
-                                continue;
+                        egui::ScrollArea::vertical().id_salt("settings_nav").max_height(body_h - 71.0).show(ui, |ui| {
+                            let mut last_group = 0;
+                            for (i, page) in SETTINGS_PAGES.iter().enumerate() {
+                                let label = tr(page.title);
+                                if !query.is_empty() && !label.to_lowercase().contains(&query) && !page.title.to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                if page.group != last_group && last_group != 0 {
+                                    ui.add_space(11.0);
+                                    let y = ui.cursor().top();
+                                    ui.painter().hline(ui.max_rect().shrink(12.0).x_range(), y, egui::Stroke::new(1.0, p.line));
+                                    ui.add_space(12.0);
+                                }
+                                last_group = page.group;
+                                let selected = self.settings_page == i;
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                                let hover_id = ui.make_persistent_id(("settings_nav_hover", i));
+                                let hover = ui.ctx().animate_bool_with_time(hover_id, resp.hovered(), 0.14);
+                                let highlight = r.shrink2(egui::vec2(0.0, 1.0));
+                                if selected || resp.is_pointer_button_down_on() {
+                                    ui.painter().rect_filled(highlight, 8, p.line);
+                                } else if hover > 0.0 {
+                                    ui.painter().rect_filled(highlight, 8, p.bubble.gamma_multiply(0.75 * hover));
+                                }
+                                let ink = p.text;
+                                icons::paint(ui.painter(), page.icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(18.0, 0.0), egui::vec2(18.0, 18.0)), ink);
+                                ui.painter().text(r.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), ink);
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    self.settings_page = i;
+                                }
                             }
-                            if page.group != last_group && last_group != 0 {
-                                ui.add_space(6.0);
-                                let y = ui.cursor().top();
-                                ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
-                                ui.add_space(8.0);
-                            }
-                            last_group = page.group;
-                            let selected = self.settings_page == i;
-                            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
-                            if selected || resp.hovered() {
-                                ui.painter().rect_filled(r, 10, if selected { p.bubble } else { p.card });
-                            }
-                            let ink = if selected { p.text } else { p.weak };
-                            icons::paint(ui.painter(), page.icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(20.0, 0.0), egui::vec2(18.0, 18.0)), ink);
-                            ui.painter().text(r.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(15.0), ink);
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                self.settings_page = i;
-                            }
-                        }
+                        });
                     });
                 });
                 let x = ui.cursor().left();
@@ -4375,11 +4646,11 @@ impl App {
                 let page_w = size.x - nav_w - 1.0;
                 ui.allocate_ui_with_layout(egui::vec2(page_w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        egui::Frame::new().inner_margin(Margin { left: 30, right: 30, top: 22, bottom: 24 }).show(ui, |ui| {
-                            ui.set_width(page_w - 60.0 - 8.0);
+                        egui::Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+                            ui.set_width(page_w - 32.0 - 8.0);
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let page = &SETTINGS_PAGES[self.settings_page.min(SETTINGS_PAGES.len() - 1)];
-                            ui.label(RichText::new(tr(page.title)).size(20.0).bold());
+                            ui.label(RichText::new(tr(page.title)).size(15.0).bold());
                             if !page.hint.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(tr(page.hint)).color(p.weak));
@@ -4387,6 +4658,8 @@ impl App {
                             ui.add_space(8.0);
                             match page.title {
                                 "Connections" => self.settings_connections(ui, &p, &mut probe),
+                                "Usage" => self.settings_usage(ui, &p),
+                                "About Us" => about_page(ui, &p, &self.update),
                                 "Appearance" => {
                                     let mut theme = self.state.theme.clone();
                                     setting_row(ui, &p, tr("Theme"), tr("Light, dark, or follow the system."), |ui| {
@@ -4468,6 +4741,63 @@ impl App {
         self.settings_open = open;
     }
 
+    fn settings_usage(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let thread = self.state.selected.as_ref().and_then(|id| self.state.thread(id));
+        let (spent, ctx) = thread.map(|t| (t.spent, t.usage)).unwrap_or((0, None));
+        let weak = |ui: &mut egui::Ui, text: &str| {
+            ui.label(RichText::new(text).color(p.weak));
+        };
+        setting_row(ui, p, tr("Tokens used in this conversation"), "", |ui| {
+            ui.label(RichText::new(if thread.is_some() { tokens(spent) } else { "—".into() }).size(14.0));
+        });
+        if let Some((used, size)) = ctx {
+            setting_row(ui, p, tr("Context window"), "", |ui| {
+                ui.label(RichText::new(format!("{} / {}  ({}%)", tokens(used), tokens(size), (used as f64 / size.max(1) as f64 * 100.0).round() as u32)).size(14.0));
+            });
+        }
+        let today = self.state.today_tokens();
+        setting_row(ui, p, tr("Used today"), tr("Counted by this app across all threads, on this computer."), |ui| {
+            ui.label(RichText::new(tokens(today)).size(14.0));
+        });
+        let week: u64 = self.state.daily.iter().filter(|(d, _)| *d + 7 > crate::model::local_day()).map(|(_, n)| n).sum();
+        setting_row(ui, p, tr("Last 7 days"), "", |ui| {
+            ui.label(RichText::new(tokens(week)).size(14.0));
+        });
+        let mut any = false;
+        for c in self.state.connections.clone() {
+            let Some((_, windows)) = self.state.limits.iter().find(|(k, _)| *k == c.id) else { continue };
+            any = true;
+            ui.add_space(14.0);
+            ui.label(RichText::new(&c.name).size(15.0).bold());
+            ui.add_space(8.0);
+            for w in windows {
+                quota_row(ui, p, w);
+            }
+        }
+        if !any {
+            setting_row(ui, p, tr("Account quota left"), tr("Shown once an agent that reports it (Claude Code) has answered."), |ui| weak(ui, "—"));
+        }
+        ui.add_space(18.0);
+        ui.label(RichText::new(tr("Usage credits")).size(15.0).bold());
+        ui.label(RichText::new(tr("Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu.")).color(p.weak));
+        ui.add_space(6.0);
+        let rows: Vec<(String, String)> = self.state.seen_models.clone();
+        if rows.is_empty() {
+            ui.add_space(6.0);
+            weak(ui, tr("Models appear here once a connection has offered them."));
+        }
+        for (value, name) in rows {
+            let marked = self.state.credit_models.iter().any(|m| m.eq_ignore_ascii_case(&value) || m.eq_ignore_ascii_case(&name));
+            let mut on = if marked { "on" } else { "off" }.to_string();
+            let desc = if name != value { value.clone() } else { String::new() };
+            setting_row(ui, p, &name, &desc, |ui| segmented(ui, p, &mut on, &[("off", tr("Off")), ("on", tr("On"))]));
+            if (on == "on") != marked {
+                self.state.set_credit_model(&value, &name, on == "on");
+                self.dirty = true;
+            }
+        }
+    }
+
     fn settings_connections(&mut self, ui: &mut egui::Ui, p: &theme::Palette, probe: &mut Option<String>) {
         let mut remove = None;
         let mut edit: Option<Connection> = None;
@@ -4493,7 +4823,7 @@ impl App {
                         ui.painter().circle_filled(corner, 3.5, color);
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&c.name).size(15.0));
+                            ui.label(RichText::new(&c.name).size(14.0));
                             ui.add_space(2.0);
                             ui.label(RichText::new(&desc).small().color(p.weak));
                             if let Some(r) = result {
@@ -4531,7 +4861,7 @@ impl App {
         }
         ui.add_space(18.0);
         let editing = self.editing_connection.clone();
-        ui.label(RichText::new(tr(if editing.is_some() { "Edit connection" } else { "Add a connection" })).size(15.0).bold());
+        ui.label(RichText::new(tr(if editing.is_some() { "Edit connection" } else { "Add a connection" })).size(14.0).bold());
         ui.add_space(3.0);
         ui.label(RichText::new(tr("Each connection is a V9 proxy address plus its access token.")).small().color(p.weak));
         ui.add_space(12.0);
@@ -4667,6 +4997,99 @@ enum Sniff {
     Failed(String),
 }
 
+fn about_page(ui: &mut egui::Ui, p: &theme::Palette, update: &crate::update::Shared) {
+    use crate::update::Status;
+
+    ui.add_space(14.0);
+    ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+    ui.horizontal(|ui| {
+        let id = egui::Id::unique("about_app_icon");
+        let icon = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).or_else(|| {
+            let image = attach::decode_bytes(include_bytes!("../../../assets/icon-256.png")).ok()?;
+            let icon = ui.ctx().load_texture("about_app_icon", image, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, icon.clone()));
+            Some(icon)
+        });
+        if let Some(icon) = icon {
+            ui.image((icon.id(), egui::vec2(56.0, 56.0)));
+        }
+        ui.vertical(|ui| {
+            ui.label(RichText::new("V9 Code").size(22.0).bold().color(p.text));
+            ui.label(RichText::new(tr("Desktop client for coding agents")).color(p.weak));
+        });
+    });
+    ui.add_space(14.0);
+    let status = update.status.lock().unwrap().clone();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.allocate_ui_with_layout(egui::vec2(58.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(58.0);
+            ui.label(RichText::new(tr("Version")).color(p.weak));
+        });
+        let link = egui::Link::new(env!("CARGO_PKG_VERSION"));
+        if ui.add_enabled(!matches!(status, Status::Checking), link).on_hover_text(tr("Check for updates")).clicked() {
+            update.check();
+            ui.ctx().request_repaint();
+        }
+        match &status {
+            Status::Idle => {
+                if ui.small_button(tr("Check for updates")).clicked() {
+                    update.check();
+                }
+            }
+            Status::Checking => {
+                ui.spinner();
+                ui.weak(tr("Checking for updates…"));
+            }
+            Status::Current => { ui.colored_label(p.ok, tr("Up to date")); }
+            Status::Failed => { ui.colored_label(p.bad, tr("Check failed. Click the version to retry.")); }
+            Status::Available(u) => {
+                ui.hyperlink_to(format!("{} {}", tr("Update"), u.version), &u.url);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.allocate_ui_with_layout(egui::vec2(58.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(58.0);
+            ui.label(RichText::new(tr("Author")).color(p.weak));
+        });
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label("木匠");
+        ui.hyperlink_to("（card126@gmail.com）", "mailto:card126@gmail.com");
+    });
+
+    ui.add_space(22.0);
+    ui.label(RichText::new(tr("Technology")).size(16.0).bold());
+    ui.add_space(4.0);
+    egui::Frame::new().fill(p.side).corner_radius(12).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for (i, (name, role)) in [
+            ("Rust", "Core application logic"),
+            ("eframe + egui", "Desktop windows and interface"),
+            ("Tokio", "Asynchronous tasks and network I/O"),
+            ("ACP", "Agent Client Protocol for communicating with coding agents"),
+        ].into_iter().enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            if ui.available_width() < 320.0 {
+                ui.strong(name);
+                ui.label(RichText::new(tr(role)).color(p.weak));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(124.0, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(124.0);
+                        ui.strong(name);
+                    });
+                    ui.add(egui::Label::new(RichText::new(tr(role)).color(p.weak)).wrap());
+                });
+            }
+        }
+    });
+}
+
 struct SettingsPage {
     title: &'static str,
     hint: &'static str,
@@ -4674,25 +5097,34 @@ struct SettingsPage {
     group: u8,
 }
 
-const SETTINGS_PAGES: [SettingsPage; 6] = [
+const SETTINGS_PAGES: [SettingsPage; 8] = [
     SettingsPage { title: "Connections", hint: "", icon: Icon::Link, group: 1 },
+    SettingsPage { title: "Usage", hint: "Tokens spent and the models that draw on paid usage credits.", icon: Icon::Diff, group: 1 },
     SettingsPage { title: "Appearance", hint: "", icon: Icon::Palette, group: 2 },
     SettingsPage { title: "Editor", hint: "", icon: Icon::Code, group: 2 },
     SettingsPage { title: "Terminal", hint: "", icon: Icon::Terminal, group: 2 },
     SettingsPage { title: "Agents", hint: "", icon: Icon::Sparkle, group: 2 },
     SettingsPage { title: "Language", hint: "", icon: Icon::Translate, group: 2 },
+    SettingsPage { title: "About Us", hint: "", icon: Icon::Globe, group: 3 },
 ];
 
 /// One setting: title and description on the left, its control on the right, a hairline below.
 fn setting_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
     row_frame(ui, p, |ui| {
-        split_row(ui, 0.55, |ui| {
-            ui.label(RichText::new(title).size(15.0));
+        let labels = |ui: &mut egui::Ui| {
+            ui.label(RichText::new(title).size(14.0));
             if !desc.is_empty() {
-                ui.add_space(3.0);
+                ui.add_space(6.0);
                 ui.label(RichText::new(desc).color(p.weak));
             }
-        }, control);
+        };
+        if ui.available_width() < 470.0 {
+            labels(ui);
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), control);
+        } else {
+            split_row(ui, 0.55, labels, control);
+        }
     });
 }
 
@@ -4712,12 +5144,12 @@ fn split_row(ui: &mut egui::Ui, frac: f32, left: impl FnOnce(&mut egui::Ui), rig
 
 /// Vertical padding and a hairline under a row.
 fn row_frame(ui: &mut egui::Ui, p: &theme::Palette, content: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(12.0);
+    ui.add_space(16.0);
     content(ui);
-    ui.add_space(12.0);
+    ui.add_space(16.0);
     let y = ui.cursor().top();
     let r = ui.max_rect();
-    ui.painter().hline(r.x_range(), y, egui::Stroke::new(1.0, p.line));
+    ui.painter().hline(r.x_range(), y, egui::Stroke::new(1.0, p.line.gamma_multiply(0.6)));
 }
 
 /// A row of exclusive choices in one rounded track; the chosen one is raised.
@@ -4727,8 +5159,8 @@ fn segmented(ui: &mut egui::Ui, p: &theme::Palette, current: &mut String, option
         // right_to_left lays out backwards: add the last option first so the order reads left to right
         for (value, label) in options.iter().rev() {
             let selected = current.as_str() == *value;
-            let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(15.0), if selected { p.text } else { p.weak });
-            let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 28.0, 28.0), egui::Sense::click());
+            let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), if selected { p.text } else { p.weak });
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 18.0, 24.0), egui::Sense::click());
             if selected {
                 ui.painter().rect(r, 8, p.bg, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
             }
@@ -4953,57 +5385,81 @@ fn effort_menu(ui: &mut egui::Ui, thread: &str, e: &v9_core::acp::Choice, state:
 /// The chat / code switch: two icon buttons in a pill. Returns the new mode when one is clicked.
 /// Makes the empty parts of the top strip move the window (the macOS title bar is hidden); a
 /// double click zooms it. Call before the widgets, so they sit on top.
-/// Width the Windows caption buttons take at the top right.
-const CAPTION_W: f32 = 138.0;
-
-/// Windows: minimise, maximise / restore and close, painted over the top right corner of the
-/// window (there is no system title bar; the tabs run along the top instead).
-#[cfg(windows)]
-fn window_caption(ui: &mut egui::Ui, p: &theme::Palette) {
-    let ctx = ui.ctx().clone();
+fn window_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon as Cursor, viewport::ResizeDirection as Edge};
     let screen = ctx.content_rect();
-    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    egui::Area::new(egui::Id::new("window-caption")).order(egui::Order::Foreground).fixed_pos(screen.right_top() - egui::vec2(CAPTION_W, 0.0)).show(&ctx, |ui| {
-        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        ui.horizontal(|ui| {
-            for n in 0..3 {
-                let (rect, r) = ui.allocate_exact_size(egui::vec2(CAPTION_W / 3.0, 36.0), egui::Sense::click());
-                let close = n == 2;
-                if r.hovered() {
-                    let fill = if close { egui::Color32::from_rgb(0xE8, 0x11, 0x23) } else { p.bubble };
-                    ui.painter().rect_filled(rect, 0.0, fill);
-                }
-                let color = if close && r.hovered() { egui::Color32::WHITE } else { p.text };
-                let s = egui::Stroke::new(1.0, color);
-                let c = rect.center();
-                let pt = ui.painter();
-                match n {
-                    0 => {
-                        pt.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)], s);
-                    }
-                    1 if maximized => {
-                        pt.rect_stroke(egui::Rect::from_min_size(c + egui::vec2(-5.0, -2.0), egui::vec2(7.0, 7.0)), 0.0, s, egui::StrokeKind::Inside);
-                        pt.line_segment([c + egui::vec2(-2.0, -5.0), c + egui::vec2(5.0, -5.0)], s);
-                        pt.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(5.0, 2.0)], s);
-                    }
-                    1 => {
-                        pt.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)), 0.0, s, egui::StrokeKind::Inside);
-                    }
-                    _ => {
-                        pt.line_segment([c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)], s);
-                        pt.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(-5.0, 5.0)], s);
-                    }
-                }
-                if r.clicked() {
-                    ctx.send_viewport_cmd(match n {
-                        0 => egui::ViewportCommand::Minimized(true),
-                        1 => egui::ViewportCommand::Maximized(!maximized),
-                        _ => egui::ViewportCommand::Close,
-                    });
+    let Some((pos, pressed)) = ctx.input(|i| {
+        let v = i.viewport();
+        if v.maximized == Some(true) || v.fullscreen == Some(true) || (i.pointer.any_down() && !i.pointer.primary_pressed()) {
+            return None;
+        }
+        Some((i.pointer.hover_pos()?, i.pointer.primary_pressed()))
+    }) else { return };
+    if !screen.contains(pos) {
+        return;
+    }
+    let (edge, cursor) = match (pos.x - screen.left() < 5.0, screen.right() - pos.x < 5.0,
+                               pos.y - screen.top() < 5.0, screen.bottom() - pos.y < 5.0) {
+        (true, _, true, _) => (Edge::NorthWest, Cursor::ResizeNwSe),
+        (true, _, _, true) => (Edge::SouthWest, Cursor::ResizeNeSw),
+        (_, true, true, _) => (Edge::NorthEast, Cursor::ResizeNeSw),
+        (_, true, _, true) => (Edge::SouthEast, Cursor::ResizeNwSe),
+        (true, ..) => (Edge::West, Cursor::ResizeHorizontal),
+        (_, true, ..) => (Edge::East, Cursor::ResizeHorizontal),
+        (_, _, true, _) => (Edge::North, Cursor::ResizeVertical),
+        (_, _, _, true) => (Edge::South, Cursor::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(edge));
+    }
+}
+
+/// Use the same 72-point leading inset as the macOS title bar.
+fn window_caption(ui: &mut egui::Ui, margin: f32) {
+    use egui::{Color32, ViewportCommand, vec2};
+    let (maximized, fullscreen) = ui.ctx().input(|i| {
+        let v = i.viewport();
+        (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false))
+    });
+    let (green_tip, green_cmd) = if fullscreen {
+        (tr("Exit full screen"), ViewportCommand::Fullscreen(false))
+    } else {
+        (tr(if maximized { "Restore" } else { "Maximize" }), ViewportCommand::Maximized(!maximized))
+    };
+    ui.add_space(12.0 - margin);
+    let (group, _) = ui.allocate_exact_size(vec2(56.0, 30.0), egui::Sense::hover());
+    let hover = ui.rect_contains_pointer(group);
+    for (index, (color, tip, command)) in [
+        (Color32::from_rgb(255, 95, 87), tr("Close"), ViewportCommand::Close),
+        (Color32::from_rgb(255, 189, 46), tr("Minimize"), ViewportCommand::Minimized(true)),
+        (Color32::from_rgb(40, 200, 64), green_tip, green_cmd),
+    ].into_iter().enumerate() {
+        let c = group.left_center() + vec2(6.0 + index as f32 * 22.0, 0.0);
+        let hit = egui::Rect::from_center_size(c, vec2(20.0, 24.0));
+        let response = ui.interact(hit, ui.make_persistent_id(("caption", index)), egui::Sense::click()).on_hover_text(tip);
+        let painter = ui.painter();
+        painter.circle_filled(c, 6.5, color);
+        if hover || response.hovered() {
+            let stroke = egui::Stroke::new(1.2, Color32::from_black_alpha(175));
+            let line = |d: egui::Vec2| painter.line_segment([c - d, c + d], stroke);
+            if index == 0 {
+                line(vec2(2.6, 2.6));
+                line(vec2(2.6, -2.6));
+            } else {
+                line(vec2(3.5, 0.0));
+                if index == 2 && !maximized && !fullscreen {
+                    line(vec2(0.0, 3.5));
+                } else if index == 2 {
+                    line(vec2(2.5, -2.5));
                 }
             }
-        });
-    });
+        }
+        if response.clicked() {
+            ui.ctx().send_viewport_cmd(command);
+        }
+    }
 }
 
 fn window_grab(ui: &mut egui::Ui) {
@@ -5038,24 +5494,29 @@ fn thread_markdown(t: &crate::model::Thread) -> String {
 
 fn mode_switch(ui: &mut egui::Ui, mode: usize, changes: usize, p: &theme::Palette) -> Option<usize> {
     let mut picked = None;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(123.0, 32.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 10.0, p.bubble);
-    for (n, (icon, tip)) in [(Icon::Chat, tr("Chat")), (Icon::Code, tr("Code")), (Icon::Branch, tr("Source control"))].into_iter().enumerate() {
-        let cell = egui::Rect::from_min_size(rect.min + egui::vec2(3.0 + n as f32 * 39.0, 3.0), egui::vec2(39.0, 26.0));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(105.0, theme::TOP_TAB_HEIGHT), egui::Sense::hover());
+    let (track, selected, border) = if ui.visuals().dark_mode {
+        (p.bubble, Color32::from_rgb(61, 68, 83), Color32::from_rgb(78, 86, 102))
+    } else {
+        (p.line, p.card, Color32::from_gray(216))
+    };
+    ui.painter().rect_filled(rect, 8.0, track);
+    for (n, (icon, tip)) in [(Icon::Chat, tr("Chat")), (Icon::ModeCode, tr("Code")), (Icon::Branch, tr("Source control"))].into_iter().enumerate() {
+        let width = rect.width() / 3.0;
+        let cell = egui::Rect::from_min_size(rect.min + egui::vec2(n as f32 * width, 0.0), egui::vec2(width, rect.height()));
         let resp = ui.interact(cell, ui.make_persistent_id(("mode", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-        let on = mode == n;
-        if on {
-            ui.painter().rect(cell, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        if mode == n {
+            ui.painter().rect(cell, 8.0, selected, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
         } else if resp.hovered() {
-            ui.painter().rect_filled(cell, 8.0, p.line.gamma_multiply(0.5));
+            ui.painter().rect_filled(cell, 8.0, selected.gamma_multiply(0.5));
         }
-        icons::paint(ui.painter(), icon, cell, if on { p.text } else { p.weak });
+        icons::paint(ui.painter(), icon, cell, p.text);
         if n == 2 && changes > 0 {
-            let badge = egui::Rect::from_center_size(cell.right_top() + egui::vec2(-5.0, 4.0), egui::vec2(14.0, 12.0));
+            let badge = egui::Rect::from_center_size(cell.right_top() + egui::vec2(-8.0, 7.0), egui::vec2(14.0, 12.0));
             ui.painter().rect_filled(badge, 6.0, p.accent);
             ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, changes.min(99), egui::FontId::proportional(9.0), egui::Color32::WHITE);
         }
-        if resp.clicked() && !on {
+        if resp.clicked() && mode != n {
             picked = Some(n);
         }
     }
@@ -5071,6 +5532,137 @@ fn tokens(n: u64) -> String {
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// "2:00 PM" (English) or "14:00" (Chinese) for a unix time, on the local clock.
+fn clock_text(at: u64) -> String {
+    let local = (at as i64 + crate::model::local_offset()).max(0) as u64;
+    let (h, m) = (local % 86_400 / 3600, local % 3600 / 60);
+    match i18n::current() {
+        i18n::Lang::Zh => format!("{h:02}:{m:02}"),
+        i18n::Lang::En => format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" }),
+    }
+}
+
+/// "Resets at 2:00 PM" today, "Resets Tuesday 12:00 PM" on another day.
+fn resets_text(at: u64) -> String {
+    let day = |t: u64| ((t as i64 + crate::model::local_offset()).max(0) / 86_400) as u64;
+    let time = clock_text(at);
+    if day(at) == day(now_secs()) {
+        return trf("Resets at {}", &[&time]);
+    }
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    // 1970-01-01 was a Thursday
+    let name = DAYS[((day(at) + 4) % 7) as usize];
+    trf("Resets {} {}", &[tr(name), &time])
+}
+
+/// "2 hr 36 min" / "1 hr" / "12 min" for a span in seconds.
+fn span_text(secs: u64) -> String {
+    let (h, m) = (secs / 3600, secs % 3600 / 60);
+    match (h, m) {
+        (0, m) => trf("{} min", &[&m.to_string()]),
+        (h, 0) => trf("{} hr", &[&h.to_string()]),
+        (h, m) => format!("{} {}", trf("{} hr", &[&h.to_string()]), trf("{} min", &[&m.to_string()])),
+    }
+}
+
+/// One quota window: its name and reset time, a bar of the share used with a tick for how far the
+/// window itself has run, and the percentage.
+fn quota_row(ui: &mut egui::Ui, p: &theme::Palette, w: &crate::model::QuotaWindow) {
+    let (title, len) = match w.window.as_str() {
+        "five_hour" => (tr("Current session").to_string(), 5 * 3600),
+        "seven_day" => (tr("This week").to_string(), 7 * 86_400),
+        other => (other.replace('_', " "), 0),
+    };
+    let now = now_secs();
+    let remaining = w.resets_at.saturating_sub(now);
+    let elapsed_frac = if len > 0 { 1.0 - (remaining.min(len) as f32 / len as f32) } else { 0.0 };
+    let caption = if len == 0 {
+        String::new()
+    } else if len > 86_400 {
+        let day = ((len - remaining.min(len)) / 86_400 + 1).min(len / 86_400);
+        trf("Now: day {} of {}", &[&day.to_string(), &(len / 86_400).to_string()])
+    } else {
+        trf("Now: {} of {}", &[&span_text(len - remaining.min(len)), &span_text(len)])
+    };
+    let used = w.used.clamp(0.0, 1.0) as f32;
+    let width = ui.available_width();
+    let compact = width < 530.0;
+    let (row, response) = ui.allocate_exact_size(egui::vec2(width, if compact { 100.0 } else { 66.0 }), egui::Sense::hover());
+    let painter = ui.painter();
+    let hover = ui.ctx().animate_bool_with_time(response.id.with("quota_hover"), response.hovered(), 0.14);
+    let bg = p.card.lerp_to_gamma(p.bubble, 0.75 * hover);
+    let detail = p.weak.lerp_to_gamma(p.text, 0.45 * hover);
+    painter.rect_filled(row.shrink2(egui::vec2(0.0, 2.0)), 8.0, bg);
+    let left = row.left() + 10.0;
+    let right = row.right() - 10.0;
+    let center = row.top() + 29.0;
+    let bar_left = if compact { left } else { left + (width * 0.30).max(190.0) };
+    let bar_right = if compact { right } else { right - width * 0.12 };
+    let y = if compact { row.top() + 62.0 } else { center };
+    let bar = egui::Rect::from_min_max(egui::pos2(bar_left, y - 4.0), egui::pos2(bar_right, y + 4.0));
+    let label_right = if compact { right - 48.0 } else { bar_left - 8.0 };
+    let labels = painter.with_clip_rect(row.intersect(ui.clip_rect()).intersect(egui::Rect::everything_left_of(label_right)));
+    let font = egui::FontId::proportional;
+    labels.text(egui::pos2(left, center - 11.0), egui::Align2::LEFT_CENTER, title, font(14.0), p.text);
+    if w.resets_at > 0 {
+        labels.text(egui::pos2(left, center + 11.0), egui::Align2::LEFT_CENTER, resets_text(w.resets_at), font(13.0), detail);
+    }
+    painter.text(egui::pos2(right, center), egui::Align2::RIGHT_CENTER, format!("{:.0}%", used * 100.0), font(13.0), detail);
+    if bar.width() <= 0.0 {
+        return;
+    }
+    let blue = Color32::from_rgb(35, 128, 230);
+    let track = if used > 0.0 { blue } else { p.weak };
+    painter.rect(bar, 4.0, track.gamma_multiply(0.12), egui::Stroke::new(1.0, p.text.gamma_multiply(0.06)), egui::StrokeKind::Inside);
+    if used > 0.0 {
+        let mut fill = bar;
+        fill.set_width(bar.width() * used);
+        painter.rect_filled(fill, 4.0, blue);
+    }
+    if len > 0 && w.resets_at > 0 {
+        let x = bar.left() + bar.width() * elapsed_frac;
+        let tick = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(2.0, 16.0));
+        painter.rect_filled(tick.expand(1.0), 2.0, bg);
+        painter.rect_filled(tick, 1.0, p.text);
+        let text = painter.layout_no_wrap(caption, font(12.5), detail);
+        let start = (x - text.size().x / 2.0).clamp(bar.left(), (bar.right() - text.size().x).max(bar.left()));
+        painter.galley(egui::pos2(start, y + 11.0), text, detail);
+    }
+}
+
+/// A ring of radius `r` filled clockwise from the top up to `frac`.
+fn ring_gauge(painter: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, color: Color32, track: Color32) {
+    painter.circle_stroke(c, r, egui::Stroke::new(2.5, track));
+    if frac > 0.0 {
+        let steps = ((frac * 48.0).ceil() as usize).max(2);
+        let pts: Vec<egui::Pos2> = (0..=steps)
+            .map(|k| {
+                let a = -std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::TAU * k as f32 / steps as f32;
+                c + egui::vec2(a.cos(), a.sin()) * r
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(2.5, color)));
+    }
+}
+
+/// A dark round button with a download arrow: a newer release is out. Hover for "Update", click
+/// to open its page.
+fn update_button(ui: &mut egui::Ui, u: &crate::update::Update, p: &theme::Palette) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if resp.hovered() { p.text.gamma_multiply(0.85) } else { p.text };
+    ui.painter().circle_filled(rect.center(), 8.0, fill);
+    icons::paint(ui.painter(), Icon::Download, egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)), p.bg);
+    resp.clone().on_hover_text(tr("Update"));
+    if resp.clicked() {
+        crate::code::open_external(std::path::Path::new(&u.url), false);
+    }
+}
+
 /// A small ring showing how full the context window is; click it for the numbers.
 fn usage_ring(ui: &mut egui::Ui, used: u64, size: u64, p: &theme::Palette) {
     let frac = (used as f32 / size.max(1) as f32).clamp(0.0, 1.0);
@@ -5080,18 +5672,7 @@ fn usage_ring(ui: &mut egui::Ui, used: u64, size: u64, p: &theme::Palette) {
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.bubble);
     }
-    let (c, r) = (rect.center(), 8.0);
-    ui.painter().circle_stroke(c, r, egui::Stroke::new(2.5, p.line));
-    if frac > 0.0 {
-        let steps = ((frac * 48.0).ceil() as usize).max(2);
-        let pts: Vec<egui::Pos2> = (0..=steps)
-            .map(|k| {
-                let a = -std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::TAU * k as f32 / steps as f32;
-                c + egui::vec2(a.cos(), a.sin()) * r
-            })
-            .collect();
-        ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(2.5, color)));
-    }
+    ring_gauge(ui.painter(), rect.center(), 8.0, frac, color, p.line);
     if std::env::var_os("V9_DEMO_USAGE").is_some() && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_USAGE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
     }
@@ -5327,6 +5908,15 @@ pub(crate) fn diff_lines(ui: &mut egui::Ui, patch: &crate::diffview::FileDiff, p
 }
 
 /// One clickable list row: highlight on hover/selection, text cut with "…", optional busy dot.
+/// Window layout limits: the least width the sidebar keeps before it folds away, the least the
+/// conversation keeps, the narrowest side pane, and the narrowest window.
+const BAR_HEIGHT: f32 = 44.0;
+const SIDE_MIN: f32 = 230.0;
+const CENTER_MIN: f32 = 440.0;
+const PANE_MIN: f32 = 320.0;
+const EXPLORER_MIN: f32 = 220.0;
+const MIN_WINDOW_W: f32 = 480.0;
+
 /// A sidebar thread row. The bool is true when its hover trash icon was clicked.
 /// A section title with the turning chevron after it, folding on a click. Returns the fold state, the row and its response.
 fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, title: &str) -> (egui::collapsing_header::CollapsingState, egui::Rect, egui::Response) {
@@ -5425,7 +6015,7 @@ fn voice_controls(ui: &mut egui::Ui, v: &VoiceUi, p: &theme::Palette) -> Option<
             }
             ui.ctx().request_repaint();
         } else {
-            ui.put(egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)), egui::Spinner::new().size(14.0).color(p.weak));
+            ui.put(egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)), icons::spinner(p.weak));
         }
         ui.painter().galley(r.left_center() + egui::vec2(40.0, -galley.size().y / 2.0), galley, p.weak);
         let let_go = v.held && phase == Phase::Recording && !ui.input(|i| i.pointer.any_down());
@@ -5580,15 +6170,18 @@ fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
     });
 }
 
+const CHANGE_FONT_SIZE: f32 = 14.0;
+const CHANGE_ROW_HEIGHT: f32 = 26.0;
+
 /// An outlined pill button of a fixed size: hovering only tints it. egui's own button grows and
 /// shrinks its frame under the pointer, which made the rows around it jump.
 fn pill_button(ui: &mut egui::Ui, text: &str, p: &theme::Palette) -> egui::Response {
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = egui::FontId::proportional(CHANGE_FONT_SIZE);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 32.0, 32.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 24.0, CHANGE_ROW_HEIGHT), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if resp.is_pointer_button_down_on() { p.line } else if resp.hovered() { p.bubble } else { p.card };
-    ui.painter().rect(rect, 16.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, CHANGE_ROW_HEIGHT / 2.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text);
     resp
 }
@@ -5596,12 +6189,12 @@ fn pill_button(ui: &mut egui::Ui, text: &str, p: &theme::Palette) -> egui::Respo
 /// A text-only button of a fixed size: hovering tints a soft pill behind it and changes nothing
 /// about its size, so the row it sits in never moves.
 fn quiet_button(ui: &mut egui::Ui, text: &str, ink: Color32, p: &theme::Palette) -> egui::Response {
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = egui::FontId::proportional(CHANGE_FONT_SIZE);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, ink);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 20.0, 32.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 16.0, CHANGE_ROW_HEIGHT), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 16.0, if resp.is_pointer_button_down_on() { p.line } else { p.bubble });
+        ui.painter().rect_filled(rect, CHANGE_ROW_HEIGHT / 2.0, if resp.is_pointer_button_down_on() { p.line } else { p.bubble });
     }
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
     resp
@@ -5690,6 +6283,367 @@ fn pic_texture(ctx: &egui::Context, key: egui::Id, data: &str) -> Option<egui::T
     t
 }
 
+/// A file the agent produced and named in its reply: `[name](/abs/path)` or `![alt](/abs/path)`
+/// pointing at a file that exists on this machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Artifact {
+    pub path: std::path::PathBuf,
+    pub image: bool,
+    /// Not on this computer: the agent's computer has it, and it is fetched when shown.
+    pub remote: bool,
+}
+
+fn ui_key(salt: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
+    egui::Id::NULL.with(salt)
+}
+
+/// The kinds of file the proxy hands out (see `v9_proxy::files`).
+fn fetchable_kind(path: &std::path::Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv" | "tsv" | "txt" | "md" | "json" | "html" | "zip" | "mp3" | "wav" | "mp4" | "mov")
+}
+
+/// Where the files of the agent's computer stand: asked for, here, or not to be had.
+enum Fetch {
+    Loading,
+    Ready(std::path::PathBuf),
+    Failed,
+}
+
+static FETCHES: std::sync::Mutex<Vec<((String, String), Fetch)>> = std::sync::Mutex::new(Vec::new());
+/// Files to ask for, taken by the window on its next frame.
+static FETCH_QUEUE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The local copy of a file of the agent's computer, asking for it the first time:
+/// `None` when it could not be had, `Some(None)` while it is on its way.
+fn fetched(thread: &str, path: &std::path::Path) -> Option<Option<std::path::PathBuf>> {
+    let key = (thread.to_string(), path.to_string_lossy().into_owned());
+    let mut all = FETCHES.lock().unwrap();
+    match all.iter().find(|(k, _)| *k == key) {
+        Some((_, Fetch::Ready(p))) => Some(Some(p.clone())),
+        Some((_, Fetch::Loading)) => Some(None),
+        Some((_, Fetch::Failed)) => None,
+        None => {
+            // brought over before (an earlier run, another visit to this thread): nothing to ask for
+            if let Some(copy) = crate::runtime::fetched_copy(&key.0, &key.1).filter(|c| c.is_file()) {
+                all.push((key, Fetch::Ready(copy.clone())));
+                return Some(Some(copy));
+            }
+            all.push((key.clone(), Fetch::Loading));
+            FETCH_QUEUE.lock().unwrap().push(key);
+            Some(None)
+        }
+    }
+}
+
+fn artifact_frame(p: &theme::Palette) -> egui::Frame {
+    egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line))
+        .corner_radius(12).inner_margin(Margin::symmetric(10, 8))
+}
+
+fn artifact_details(ui: &mut egui::Ui, name: &str, detail: &str, p: &theme::Palette, reserved: f32) -> egui::Rect {
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
+    let icon = egui::Rect::from_min_size(row.min, egui::vec2(40.0, 40.0));
+    ui.painter().rect_filled(icon, 9.0, p.bubble);
+    crate::code::paint_file_icon_sized(ui.painter(), name, icon.center(), p, 34.0);
+    let x = icon.right() + 10.0;
+    let width = (row.right() - reserved - x).max(0.0);
+    if width > 0.0 {
+        let painter = ui.painter().with_clip_rect(egui::Rect::from_min_size(
+            egui::pos2(x, row.top()), egui::vec2(width, row.height()),
+        ));
+        for (text, size, offset, color) in [(name, 14.0, -9.0, p.text), (detail, 12.0, 10.0, p.weak)] {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), egui::FontId::proportional(size), color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            let galley = painter.layout_job(job);
+            let y = row.center().y + offset - galley.size().y / 2.0;
+            painter.galley(egui::pos2(x, y), galley, color);
+        }
+    }
+    row
+}
+
+/// A card for a file that is still being brought over, with a bar that runs while it does.
+fn fetching_card(ui: &mut egui::Ui, path: &std::path::Path, p: &theme::Palette) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    artifact_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(440.0));
+        artifact_details(ui, &name, tr("Fetching from the agent\u{2026}"), p, 0.0);
+        ui.add_space(6.0);
+        let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+        ui.painter().rect_filled(track, 2.0, p.line);
+        // a piece a third as long runs across and starts over
+        let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
+        let len = track.width() / 3.0;
+        let left = track.left() + (track.width() + len) * t - len;
+        let piece = egui::Rect::from_min_max(egui::pos2(left.max(track.left()), track.top()), egui::pos2((left + len).min(track.right()), track.bottom()));
+        if piece.width() > 0.0 {
+            ui.painter().rect_filled(piece, 2.0, p.link);
+        }
+    });
+    ui.ctx().request_repaint();
+}
+
+/// Files to open as soon as they are here (the user clicked their link before the copy arrived).
+static OPEN_AFTER: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// What a click on a link does: a web address opens in the browser; a file, or a name the agent gave
+/// for one, opens with the system's app, bringing it over from the agent's computer first.
+fn open_link(ctx: &egui::Context, url: &str) {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        ctx.open_url(egui::OpenUrl::new_tab(url.to_string()));
+        return;
+    }
+    let thread: String = ctx.data_mut(|d| d.get_temp(ui_key("cur-thread"))).unwrap_or_default();
+    let root: Option<std::path::PathBuf> = ctx.data_mut(|d| d.get_temp(ui_key(("root", thread.clone()))));
+    let Some(a) = artifacts(&format!("[link]({url})"), root.as_deref()).into_iter().next() else {
+        if url.starts_with("file://") {
+            ctx.open_url(egui::OpenUrl::new_tab(url.to_string()));
+        }
+        return;
+    };
+    if !a.remote {
+        crate::code::open_external(&a.path, false);
+        return;
+    }
+    let key = (thread, a.path.to_string_lossy().into_owned());
+    let mut all = FETCHES.lock().unwrap();
+    match all.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, Fetch::Ready(local))) => crate::code::open_external(local, false),
+        None if crate::runtime::fetched_copy(&key.0, &key.1).is_some_and(|c| c.is_file()) => {
+            let copy = crate::runtime::fetched_copy(&key.0, &key.1).unwrap();
+            crate::code::open_external(&copy, false);
+            all.push((key, Fetch::Ready(copy)));
+        }
+        slot => {
+            // on its way, or failed and tried again
+            match slot {
+                Some((_, state)) => *state = Fetch::Loading,
+                None => all.push((key.clone(), Fetch::Loading)),
+            }
+            FETCH_QUEUE.lock().unwrap().push(key.clone());
+            OPEN_AFTER.lock().unwrap().push(key);
+        }
+    }
+    ctx.request_repaint();
+}
+
+fn fetch_done(thread: &str, path: &str, result: &Result<String, String>) {
+    let key = (thread.to_string(), path.to_string());
+    let state = match result {
+        Ok(local) => Fetch::Ready(std::path::PathBuf::from(local)),
+        Err(_) => Fetch::Failed,
+    };
+    let wanted = {
+        let mut after = OPEN_AFTER.lock().unwrap();
+        let had = after.iter().any(|k| *k == key);
+        after.retain(|k| *k != key);
+        had
+    };
+    if let (true, Fetch::Ready(local)) = (wanted, &state) {
+        crate::code::open_external(local, false);
+    }
+    let mut all = FETCHES.lock().unwrap();
+    match all.iter_mut().find(|(k, _)| *k == key) {
+        Some(slot) => slot.1 = state,
+        None => all.push((key, state)),
+    }
+}
+
+fn is_image_path(path: &std::path::Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+}
+
+/// `%20` and friends in a `file://` address.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = if b[i] == b'%' { s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) } else { None };
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The local files linked from agent markdown, in order, each once. Addresses on the web and
+/// files that are not there are left out (they stay ordinary links).
+pub fn artifacts(text: &str, root: Option<&std::path::Path>) -> Vec<Artifact> {
+    let mut out: Vec<Artifact> = Vec::new();
+    for block in blocks(text) {
+        let cells: Vec<&str> = match &block {
+            Block::Para(t) | Block::Quote(t) | Block::Heading(_, t) | Block::Bullet(_, t) | Block::Numbered(_, _, t) => vec![t.as_str()],
+            Block::Table(rows, _) => rows.iter().flatten().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for cell in cells {
+            for (style, text, url) in inline_ex(cell) {
+                // a link, or a path written as `code` or plainly in the text
+                let mut found: Vec<String> = Vec::new();
+                match style {
+                    Style::Link => found.push(url),
+                    Style::Code => found.push(text),
+                    Style::Plain => found.extend(text.split(|c: char| c.is_whitespace() || "()（）[]，。：；、,;:\"'“”‘’<>".contains(c)).filter(|w| w.starts_with('/')).map(str::to_string)),
+                    _ => {}
+                }
+                for raw in found {
+                    let raw = raw.trim();
+                    if raw.starts_with("//") || raw.is_empty() {
+                        continue;
+                    }
+                    // `sandbox:/mnt/data/a.png` and `computer://…` name a file of the agent's own sandbox: look for it by name in the project
+                    let sandboxed = raw.starts_with("sandbox:") || raw.starts_with("computer:");
+                    let bare = raw.strip_prefix("sandbox:").or_else(|| raw.strip_prefix("computer:")).unwrap_or(raw).trim_start_matches("//");
+                    let (path, explicit) = if let Some(p) = raw.strip_prefix("file://") {
+                        (std::path::PathBuf::from(percent_decode(p)), true)
+                    } else if bare.starts_with('/') || bare.as_bytes().get(1) == Some(&b':') {
+                        (std::path::PathBuf::from(if sandboxed { format!("/{}", bare.trim_start_matches('/')) } else { bare.to_string() }), false)
+                    } else if root.is_some() && !bare.contains("://") && !bare.starts_with('#') && !bare.contains(':') && fetchable_kind(std::path::Path::new(bare)) && style != Style::Plain {
+                        // written relative to the project folder
+                        (root.unwrap().join(bare), true)
+                    } else {
+                        continue;
+                    };
+                    let path = if sandboxed && !path.is_file() { root.zip(path.file_name()).map(|(r, n)| r.join(n)).filter(|p| p.is_file()).unwrap_or(path) } else { path };
+                    if out.iter().any(|a| a.path == path) {
+                        continue;
+                    }
+                    if path.is_file() {
+                        out.push(Artifact { image: is_image_path(&path), path, remote: false });
+                    } else if !path.exists() && !explicit && fetchable_kind(&path) {
+                        out.push(Artifact { image: is_image_path(&path), path, remote: true });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `artifacts`, looked up on disk once per text instead of on every frame.
+fn artifacts_of(ctx: &egui::Context, text: &str, root: Option<&std::path::Path>) -> std::sync::Arc<Vec<Artifact>> {
+    use std::hash::{Hash, Hasher};
+    if !text.contains('/') {
+        return std::sync::Arc::new(Vec::new());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    root.hash(&mut h);
+    let key = ui_key(("artifacts", h.finish()));
+    if let Some(found) = ctx.data_mut(|d| d.get_temp::<std::sync::Arc<Vec<Artifact>>>(key)) {
+        return found;
+    }
+    let found = std::sync::Arc::new(artifacts(text, root));
+    ctx.data_mut(|d| d.insert_temp(key, found.clone()));
+    found
+}
+
+fn artifact_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    let key = ui_key(("artifact-pic", h.finish()));
+    if let Some(t) = ctx.data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
+        return t;
+    }
+    let t = attach::decode_file(path).ok().map(|img| ctx.load_texture("artifact-pic", img, egui::TextureOptions::LINEAR));
+    ctx.data_mut(|d| d.insert_temp(key, t.clone()));
+    t
+}
+
+fn file_size_text(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else if bytes >= 1 << 10 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// A file the agent made: a picture shows large (click to enlarge), and every file gets a card with
+/// its name and kind and an Open button; the arrow beside it offers showing it in the file manager.
+fn artifact_ui(ui: &mut egui::Ui, thread: &str, a: &Artifact, p: &theme::Palette, col: f32) {
+    // a file of the agent's computer shows once its copy is here
+    let local;
+    let a = if a.remote {
+        let Some(found) = fetched(thread, &a.path) else { return };
+        let Some(path) = found else {
+            ui.add_space(10.0);
+            fetching_card(ui, &a.path, p);
+            return;
+        };
+        local = Artifact { path, image: a.image, remote: false };
+        &local
+    } else {
+        a
+    };
+    ui.add_space(10.0);
+    let name = a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if a.image {
+        if let Some(tex) = artifact_texture(ui.ctx(), &a.path) {
+            let open_id = ui.make_persistent_id(("artifact-open", &a.path));
+            let [w, h] = tex.size();
+            let scale = ((col * 0.8) / w as f32).min(360.0 / h as f32).min(1.0);
+            let resp = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * scale, h as f32 * scale)).corner_radius(12).sense(egui::Sense::click()));
+            if resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
+            }
+            if ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) && lightbox(ui.ctx(), open_id.with("box"), &tex) {
+                ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+            }
+            ui.add_space(8.0);
+        }
+    }
+    let ext = a.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+    let size = std::fs::metadata(&a.path).map(|m| file_size_text(m.len())).unwrap_or_default();
+    let kind = if ext.is_empty() { size } else if size.is_empty() { ext } else { format!("{ext} · {size}") };
+    artifact_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(440.0));
+        let font = egui::FontId::proportional(13.0);
+        let galley = ui.painter().layout_no_wrap(tr("Open").to_string(), font, p.text);
+        let word_w = galley.size().x + 20.0;
+        let button_w = word_w + 28.0;
+        let row = artifact_details(ui, &name, &kind, p, button_w + 10.0);
+        let rect = egui::Rect::from_center_size(
+            egui::pos2(row.right() - button_w / 2.0, row.center().y),
+            egui::vec2(button_w, 32.0),
+        );
+        let word = egui::Rect::from_min_size(rect.min, egui::vec2(word_w, rect.height()));
+        let arrow = egui::Rect::from_min_max(egui::pos2(rect.left() + word_w, rect.top()), rect.max);
+        let word_resp = ui.interact(word, ui.make_persistent_id(("artifact-word", &a.path)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let arrow_resp = ui.interact(arrow, ui.make_persistent_id(("artifact-arrow", &a.path)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hot = word_resp.hovered() || arrow_resp.hovered();
+        ui.painter().rect(rect, 16.0, if hot { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        ui.painter().galley(egui::pos2(word.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+        icons::paint(ui.painter(), icons::Icon::ChevronDown, egui::Rect::from_center_size(arrow.center() + egui::vec2(-2.0, 0.0), egui::vec2(14.0, 14.0)), p.weak);
+        if word_resp.clicked() {
+            crate::code::open_external(&a.path, false);
+        }
+        egui::Popup::menu(&arrow_resp).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+            if ui.button(tr("Open with default app")).clicked() {
+                crate::code::open_external(&a.path, false);
+                ui.close();
+            }
+            let reveal = if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Reveal in file manager" };
+            if ui.button(tr(reveal)).clicked() {
+                crate::code::open_external(&a.path, true);
+                ui.close();
+            }
+        });
+    });
+}
+
 /// One picture of a sent message; decoded once and kept as a texture. Click to see it larger.
 fn pic_ui(ui: &mut egui::Ui, data: &str, col: f32) {
     use std::hash::{Hash, Hasher};
@@ -5759,7 +6713,8 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 ui.scope(|ui| {
                     ui.set_max_width((col * 0.82).max(80.0));
                     egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(t).color(p.text)).selectable(true));
+                        let text = RichText::new(t).color(p.text).line_height(Some(21.0));
+                        ui.add(egui::Label::new(text).halign(egui::Align::Min).selectable(true));
                     });
                 });
             });
@@ -5773,7 +6728,14 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 });
             });
         }
-        Item::Agent(t) => markdown(ui, t),
+        Item::Agent(t) => {
+            ui.ctx().data_mut(|d| d.insert_temp(ui_key("cur-thread"), thread.to_string()));
+            markdown(ui, t);
+            let root: Option<std::path::PathBuf> = ui.ctx().data_mut(|d| d.get_temp(ui_key(("root", thread.to_string()))));
+            for a in artifacts_of(ui.ctx(), t, root.as_deref()).iter() {
+                artifact_ui(ui, thread, a, p, col);
+            }
+        }
         Item::Thought(t) => {
             fold(ui, icons::header(RichText::new(tr("Thinking")).italics().color(p.weak)), |ui| {
                 ui.label(RichText::new(t).color(p.weak));
@@ -5833,22 +6795,24 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
             let more_id = ui.make_persistent_id(("changes_more", checkpoint));
             let mut expanded = ui.data_mut(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
             const FIRST: usize = 3;
-            // one file: a single row, the way Claude Code shows it
+            // Reserve the full action height before placing the icon and text.
+            let header_size = |ui: &egui::Ui| egui::vec2(ui.available_width(), CHANGE_ROW_HEIGHT);
+            let centered = egui::Layout::left_to_right(egui::Align::Center);
             if let [f] = files.as_slice() {
-                let row = egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                let row = egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(header_size(ui), centered, |ui| {
                         let (icon, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                         icons::paint(ui.painter(), Icon::Diff, icon, p.weak);
                         ui.add_space(2.0);
                         let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-                        ui.add(egui::Label::new(RichText::new(name).size(15.0).color(if gone { p.weak } else { p.text })).truncate());
+                        ui.add(egui::Label::new(RichText::new(name).size(CHANGE_FONT_SIZE).color(if gone { p.weak } else { p.text })).truncate());
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new(format!("+{adds}")).size(15.0).color(p.ok));
-                        ui.label(RichText::new(format!("\u{2212}{dels}")).size(15.0).color(p.bad));
+                        ui.label(RichText::new(format!("+{adds}")).size(CHANGE_FONT_SIZE).color(p.ok));
+                        ui.label(RichText::new(format!("\u{2212}{dels}")).size(CHANGE_FONT_SIZE).color(p.bad));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if gone {
-                                ui.label(RichText::new(tr("Undone")).color(p.weak));
+                                ui.label(RichText::new(tr("Undone")).size(CHANGE_FONT_SIZE).color(p.weak));
                             } else if quiet_button(ui, tr("Undo"), p.weak, p).clicked() {
                                 actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.clone(), label: tr("the start of this turn").into() });
                             }
@@ -5864,23 +6828,23 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // header: icon tile, the count with +/-, and the two actions
-                egui::Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                egui::Frame::new().inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(header_size(ui), centered, |ui| {
                         // one line: the icon as big as the text, then the count and +/-
                         let (icon, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                         icons::paint(ui.painter(), Icon::Diff, icon, p.weak);
                         ui.add_space(2.0);
-                        ui.label(RichText::new(trf(if files.len() == 1 { "Edited {} file" } else { "Edited {} files" }, &[&files.len().to_string()])).size(15.0));
+                        ui.label(RichText::new(trf(if files.len() == 1 { "Edited {} file" } else { "Edited {} files" }, &[&files.len().to_string()])).size(CHANGE_FONT_SIZE));
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new(format!("+{adds}")).size(15.0).color(p.ok));
-                        ui.label(RichText::new(format!("\u{2212}{dels}")).size(15.0).color(p.bad));
+                        ui.label(RichText::new(format!("+{adds}")).size(CHANGE_FONT_SIZE).color(p.ok));
+                        ui.label(RichText::new(format!("\u{2212}{dels}")).size(CHANGE_FONT_SIZE).color(p.bad));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if pill_button(ui, tr("View changes"), p).clicked() {
                                 actions.push(Action::ShowChanges(checkpoint.clone()));
                             }
                             if gone {
-                                ui.label(RichText::new(tr("Undone")).color(p.weak));
+                                ui.label(RichText::new(tr("Undone")).size(CHANGE_FONT_SIZE).color(p.weak));
                             } else if quiet_button(ui, &format!("{} \u{21b6}", tr("Undo")), p.text, p).clicked() {
                                 actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.clone(), label: tr("the start of this turn").into() });
                             }
@@ -5891,7 +6855,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                 for f in &files[..shown] {
                     let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
                     ui.painter().rect_filled(rule, 0.0, p.line);
-                    let row = egui::Frame::new().inner_margin(Margin::symmetric(14, 11)).show(ui, |ui| {
+                    let row = egui::Frame::new().inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (dir, name) = f.path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n)).unwrap_or((String::new(), &f.path));
@@ -5923,7 +6887,7 @@ fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Actio
                     let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
                     ui.painter().rect_filled(rule, 0.0, p.line);
                     let hidden = files.len() - FIRST;
-                    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+                    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
                     let label = if expanded { tr("Show fewer").to_string() } else { trf("Show {} more files", &[&hidden.to_string()]) };
                     let g = ui.painter().layout_no_wrap(label, egui::TextStyle::Body.resolve(ui.style()), p.text);
                     let w = g.size().x;
@@ -6236,6 +7200,36 @@ mod tests {
     }
 
     #[test]
+    fn local_files_in_replies_become_artifacts() {
+        let dir = std::env::temp_dir().join(format!("v9-art-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("a b.pdf");
+        std::fs::write(&pdf, b"x").unwrap();
+        let png = dir.join("pic.png");
+        std::fs::write(&png, b"x").unwrap();
+        let text = format!("Done.\n\n[doc](file://{}/a%20b.pdf)\n\n![pic]({})\n\n[web](https://x.com/a.pdf) [gone](/no/such.pdf)\n\nReport: `{}/c.pdf` (about)", dir.display(), png.display(), dir.display());
+        std::fs::write(dir.join("c.pdf"), b"x").unwrap();
+        assert_eq!(artifacts(&text, None), vec![Artifact { path: pdf, image: false, remote: false }, Artifact { path: png, image: true, remote: false }, Artifact { path: "/no/such.pdf".into(), image: false, remote: true }, Artifact { path: dir.join("c.pdf"), image: false, remote: false }]);
+        // the picture mark is not drawn as text
+        assert_eq!(inline("![a](/x)").iter().map(|(_, t)| t.as_str()).collect::<String>(), "a");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn relative_and_sandbox_names_are_found_in_the_project() {
+        let dir = std::env::temp_dir().join(format!("v9-rel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chat-bubble.png"), b"x").unwrap();
+        let text = "Saved `chat-bubble.png`.\n\n[download](sandbox:/mnt/data/chat-bubble.png) [other](icon.png) [page](#top)";
+        let found = artifacts(text, Some(&dir));
+        assert_eq!(found, vec![Artifact { path: dir.join("chat-bubble.png"), image: true, remote: false }]);
+        // a sandbox link to a file that is not in the project is a file of the agent's computer
+        let far = artifacts("[get](sandbox:/home/v9/.codex/generated_images/a/b.png)", Some(&dir));
+        assert_eq!(far, vec![Artifact { path: "/home/v9/.codex/generated_images/a/b.png".into(), image: true, remote: true }]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn markdown_blocks() {
         let text = "# Title\nfirst line\nsecond line\n\n- one\n* two\n```rust\nlet x = 1;\n\nlet y = 2;\n```\nafter";
         assert_eq!(
@@ -6336,5 +7330,62 @@ mod tests {
     fn hashes_without_a_space_are_text() {
         assert_eq!(blocks("#hashtag"), vec![Block::Para("#hashtag".into())]);
         assert_eq!(blocks("####### seven"), vec![Block::Para("####### seven".into())]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod about_menu {
+    use super::{egui, tr};
+    use objc2::{define_class, sel, ClassType, MainThreadMarker};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::{NSObject, NSString};
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static CONTEXT: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
+        static OPEN: Cell<bool> = const { Cell::new(false) };
+        static TITLE: Cell<&'static str> = const { Cell::new("") };
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "V9AboutMenu"]
+        struct AboutMenu;
+
+        impl AboutMenu {
+            #[unsafe(method(showV9About:))]
+            fn show_about(_sender: &objc2::runtime::AnyObject) {
+                OPEN.set(true);
+                CONTEXT.with_borrow(|ctx| {
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        }
+    );
+
+    pub fn requested(ctx: &egui::Context) -> bool {
+        let title = tr("About Us");
+        if TITLE.get() != title {
+            if let Some(mtm) = MainThreadMarker::new() {
+                if let Some(item) = NSApplication::sharedApplication(mtm).mainMenu()
+                    .and_then(|bar| bar.itemAtIndex(0))
+                    .and_then(|app| app.submenu())
+                    .and_then(|menu| menu.itemAtIndex(0))
+                    .filter(|item| matches!(item.action(), Some(s) if s == sel!(orderFrontStandardAboutPanel:) || s == sel!(showV9About:)))
+                {
+                    CONTEXT.set(Some(ctx.clone()));
+                    item.setTitle(&NSString::from_str(title));
+                    // The class lives for the process lifetime and implements this action.
+                    unsafe {
+                        item.setTarget(Some(AboutMenu::class().as_ref()));
+                        item.setAction(Some(sel!(showV9About:)));
+                    }
+                    TITLE.set(title);
+                }
+            }
+        }
+        OPEN.replace(false)
     }
 }
