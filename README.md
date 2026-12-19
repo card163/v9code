@@ -160,6 +160,8 @@ cargo test --workspace
 
 `v9-mock-agent` (in `v9-proxy`) is a scripted ACP agent the tests and demos use.
 
+Code layout, naming, performance and testing conventions are in [DEVELOPMENT.md](DEVELOPMENT.md).
+
 ## Language
 
 The client speaks English and Chinese. With no choice saved it follows the system language (any `zh` locale gives Chinese, everything else English); Settings > Language pins one. Strings are looked up by their English text in `crates/v9-client/src/i18n.rs`, so adding a language means adding a table there.

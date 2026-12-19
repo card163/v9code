@@ -123,7 +123,7 @@ impl AgentTerm {
 
     /// "panel", "panel 2", "panel-2" or "panel2" is a tab of the user's.
     fn panel_index(name: &str) -> Option<usize> {
-        let rest = name.trim().to_lowercase().strip_prefix("panel")?.trim_start_matches(|c: char| c == ' ' || c == '-' || c == '_').to_string();
+        let rest = name.trim().to_lowercase().strip_prefix("panel")?.trim_start_matches([' ', '-', '_']).to_string();
         if rest.is_empty() { Some(0) } else { rest.parse::<usize>().ok().filter(|n| *n >= 1).map(|n| n - 1) }
     }
 

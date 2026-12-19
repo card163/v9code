@@ -4307,7 +4307,6 @@ dependencies = [
 name = "v9-core"
 version = "0.0.10"
 dependencies = [
- "base64",
  "futures-util",
  "serde",
  "serde_json",

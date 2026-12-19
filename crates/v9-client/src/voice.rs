@@ -67,7 +67,7 @@ impl Voice {
         match p {
             Phase::Downloading(_) => {
                 let (d, t) = (self.s.done.load(Ordering::Relaxed), self.s.total.load(Ordering::Relaxed));
-                Phase::Downloading(if t == 0 { 0 } else { (d * 100 / t).min(100) as u8 })
+                Phase::Downloading((d * 100).checked_div(t).map_or(0, |percent| percent.min(100) as u8))
             }
             p => p,
         }

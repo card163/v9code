@@ -1,0 +1,585 @@
+//! The egui front end. Drawing code only collects [`Action`]s; they are applied after the
+//! frame so state is never mutated while it is being iterated.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Margin, Modifiers, RichText};
+
+use crate::attach;
+use crate::devices;
+use crate::i18n::{self, tr, trf};
+use v9_core::acp::{self, ChoiceKind};
+use crate::icons::{self, Icon};
+use crate::model::{new_id, Connection, Event, Item, Project, State};
+use crate::runtime::{Backend, Cmd, Out};
+use crate::store;
+use crate::terminal;
+use crate::theme;
+
+pub(crate) mod document;
+mod actions;
+mod artifact;
+mod chat;
+mod chat_layout;
+mod composer;
+mod composer_footer;
+mod demo;
+mod dialogs;
+mod diff;
+mod draft;
+mod events;
+mod items;
+mod markdown;
+mod menus;
+mod messages;
+mod panes;
+mod send;
+mod settings;
+mod settings_widgets;
+mod sidebar;
+mod style;
+mod tabs;
+mod target;
+mod topbar;
+mod usage;
+mod voice_ui;
+mod widgets;
+mod window;
+#[cfg(target_os = "macos")]
+mod about_menu;
+#[cfg(test)]
+mod tests;
+
+pub use self::artifact::*;
+pub use self::markdown::*;
+use self::settings_widgets::*;
+use self::{demo::*, draft::*, send::*, settings::*, widgets::*};
+pub use self::style::*;
+pub(crate) use self::{diff::diff_lines, widgets::primary_button};
+use self::{chat_layout::*, items::*, menus::*, messages::*, usage::*, voice_ui::*, window::*};
+
+/// The tabs of the right-hand pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pane {
+    Changes,
+    Terminal,
+    Browser,
+    Simulator,
+}
+
+enum Action {
+    NewThread,
+    NewThreadIn(Option<String>),
+    PinProject(String),
+    EditProject(String),
+    RevealProject(String),
+    RemoveProject(String),
+    Select(String),
+    Send(String),
+    Stop(String),
+    /// Changes the permission mode or the model of a thread's session.
+    SetChoice { thread: String, kind: v9_core::acp::ChoiceKind, via: v9_core::acp::Via, value: String },
+    Answer { thread: String, req: String, option: Option<String>, label: String },
+    DeleteThread(String),
+    ToggleChanges,
+    TogglePane,
+    OpenTab(Pane),
+    CloseTab(Pane),
+    /// Send from the start page: a new thread, then its first message.
+    StartThread,
+    ToggleTerminal,
+    ToggleBrowser,
+    TogglePaneMax,
+    TermInput { thread: String, id: String, data: Vec<u8> },
+    TermResize { thread: String, id: String, cols: u16, rows: u16 },
+    TermRestart(String, String),
+    /// Another shell, in a tab of its own.
+    NewTerminal(String),
+    SelectTerm(String, String),
+    CloseTerm(String, String),
+    RefreshDiff,
+    Compare(Compare),
+    /// Opens the Changes panel on what one turn changed.
+    ShowChanges(String),
+    /// One file of a turn's changes: the side pane shows just its diff.
+    ShowFile { checkpoint: String, path: String },
+    ClearFocus,
+    Checkpoint(String),
+    AskRestore { thread: String, id: String, label: String },
+    ConfirmRestore,
+    CancelRestore,
+    /// Starts a new thread from a message of this one.
+    Fork { thread: String, index: usize },
+    /// Takes a message and what follows out of the conversation.
+    Rewind { thread: String, index: usize },
+    /// Continue this thread with another configured agent.
+    SwitchAgent { thread: String, connection: String },
+    /// Quotes a message in the box.
+    AttachMessage(String),
+    /// Sends the edited text of an earlier message in its place.
+    EditSend { thread: String, index: usize, text: String, pics: Vec<String> },
+    /// Marks (or unmarks) a model as drawing on paid usage credits.
+    SetCreditModel { value: String, name: String, on: bool },
+}
+
+/// What the Changes panel compares the working tree against.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Compare {
+    /// The checkpoint taken before the latest prompt: "what the agent did this turn".
+    #[default]
+    Latest,
+    Head,
+    Checkpoint(String),
+}
+
+/// The right-click menu of one message.
+struct CtxMenu {
+    pos: egui::Pos2,
+    thread: String,
+    /// The item in the thread, and whether it is the user's own message.
+    index: usize,
+    user: bool,
+    /// The message without markup, and as written.
+    plain: String,
+    markdown: String,
+    /// Some of its text was selected when the menu opened (and went to the clipboard).
+    selection: bool,
+}
+
+// ACP delivers these prompts as ordinary streamed agent text.
+fn choice_prompt(text: &str) -> Option<(&str, Vec<&str>)> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let title = lines.next()?.trim_matches('*').trim();
+    if !title.ends_with(['?', '？']) || title.len() > 500 {
+        return None;
+    }
+    let mut options = Vec::new();
+    for line in lines {
+        let body = ["- ", "* ", "• ", "+ "].iter().find_map(|prefix| line.strip_prefix(prefix))
+            .or_else(|| {
+                let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                if rest == line { return None; }
+                rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")).or_else(|| rest.strip_prefix('、'))
+            })?.trim().trim_matches('*').trim();
+        if body.is_empty() || body.len() > 600 || options.len() >= 10 || options.contains(&body) {
+            return None;
+        }
+        options.push(body);
+    }
+    (options.len() >= 2).then_some((title, options))
+}
+
+struct LiveQuestion {
+    title: String,
+    options: Vec<String>,
+    reply: tokio::sync::oneshot::Sender<String>,
+}
+
+pub struct App {
+    /// A newer release on GitHub, once the background check finds one.
+    update: crate::update::Shared,
+    state: State,
+    backend: Backend,
+    path: PathBuf,
+    draft: Draft,
+    settings_open: bool,
+    /// Which page of the settings window is showing (index into `SETTINGS_PAGES`).
+    settings_page: usize,
+    settings_search: String,
+    probes: std::collections::HashMap<String, String>,
+    add_connection: Connection,
+    /// The connection the form is changing, when it is not adding one.
+    editing_connection: Option<String>,
+    /// What the form's address and token (the key) turned up when asked which agents the proxy has.
+    sniffed: Option<(String, Sniff)>,
+    /// The key last typed and when, so a request goes out once typing pauses.
+    sniff_due: Option<(String, Instant)>,
+    adding_project: bool,
+    /// The project the dialog is changing, when it is not creating one.
+    editing_project: Option<String>,
+    add_project: Project,
+    /// Folders picked in the add-project dialog (several can be added at once).
+    add_paths: Vec<String>,
+    dirty: bool,
+    last_save: Instant,
+    scroll_down: bool,
+    /// Set by the jump-to-latest button: scroll to the end on the next frame.
+    jump_bottom: bool,
+    /// When each running thread started its turn, for the elapsed-time line.
+    busy_since: HashMap<String, Instant>,
+    /// Why the last pasted image was refused, shown in the box until the next paste.
+    paste_error: Option<String>,
+    /// The message box shows more than one line (or pictures): it opens up (see `composer`).
+    composer_multi: bool,
+    voice: crate::voice::Voice,
+    /// Whisper language code for dictation; empty detects it.
+    voice_lang: String,
+    /// The waveform button was used: send when the text arrives.
+    voice_send: bool,
+    voice_error: Option<String>,
+    voice_fetching: bool,
+    /// Microphones found the last time the menu was opened.
+    voice_devices: Vec<String>,
+    /// The current recording was started by pressing the button (hold to record), so letting go ends it.
+    voice_held: bool,
+    /// The right-click menu of a message, while it is open.
+    ctx_menu: Option<CtxMenu>,
+    /// A sent message being edited: its thread, its item, the text so far.
+    editing: Option<(String, usize, String, Vec<String>)>,
+    /// Where the conversation is on screen, and a right-click in it that was kept from egui (so the
+    /// selected text stays selected) for the message menu.
+    chat_rect: Option<egui::Rect>,
+    /// The sidebar can be folded away from the top bar.
+    sidebar_open: bool,
+    /// Window layout rules: the sidebar's width last frame (and a counter that renews its saved
+    /// width when it is folded by dragging), the side pane's width, its slide-in progress (0..1),
+    /// how much the window was widened to make room for it, and the window width it grows from.
+    side_w: f32,
+    side_gen: u32,
+    pane_w: f32,
+    pane_t: f32,
+    prev_pane_open: bool,
+    last_screen_w: f32,
+    code_w: f32,
+    explorer_folded: bool,
+    side_auto_folded: bool,
+    last_min_w: f32,
+    /// Threads visited, for the back and forward buttons: the list, where we are in it, the thread
+    /// seen last frame, and whether the change came from the buttons themselves.
+    nav: Vec<String>,
+    nav_pos: usize,
+    nav_last: Option<String>,
+    nav_moving: bool,
+    secondary_pos: Option<egui::Pos2>,
+    /// Code mode: the explorer and the editor tabs.
+    code: crate::code::CodeView,
+    scm: crate::scm::Scm,
+    /// Where the composer box was drawn last frame: the + menu opens above it.
+    box_rect: Option<egui::Rect>,
+    /// Height of the floating message box with its status line (it covers the end of the conversation).
+    composer_h: f32,
+    /// Measured height of each laid-out message (keyed by thread, index, width and length), so
+    /// messages far off screen are skipped instead of laid out again every frame.
+    heights: HashMap<u64, (usize, f32, f32)>,
+    /// What the conversation showed last frame: whether it was at the end decides how unmeasured
+    /// messages far above are treated.
+    chat_view: Option<ChatView>,
+    /// Whether messages never laid out are given a guessed height while far off screen.
+    estimate_cold: bool,
+    chat_stats: ChatStats,
+    /// A picture from the message box shown large over the window.
+    viewing: Option<egui::TextureHandle>,
+    /// Threads whose agent the app has already tried to start by itself.
+    started: std::collections::HashSet<String>,
+    /// Threads whose connection dropped: the attempt about to be made and when.
+    reconnect: HashMap<String, (u32, Instant)>,
+    /// Threads whose reconnecting ran out of tries, and when: said above the box for a while.
+    gave_up: HashMap<String, Instant>,
+    /// The error line above the box as it was last seen, and since when (it goes away by itself).
+    notice_seen: Option<(String, Instant)>,
+    /// Put the cursor in the message box on the next frame.
+    focus_box: bool,
+    /// Messages typed while a thread is busy; each is sent when the turn ends.
+    queue: HashMap<String, Vec<Queued>>,
+    pending_notices: HashMap<String, (String, Instant)>,
+    notice_clicks: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+    questions: HashMap<String, (String, Instant)>,
+    live_questions: HashMap<String, std::collections::VecDeque<LiveQuestion>>,
+    demo: Option<Demo>,
+    /// The right-hand pane is shown (its tabs keep their state while it is hidden).
+    pane_open: bool,
+    /// The side pane fills the window, the session hidden.
+    pane_max: bool,
+    /// Which tabs are open, and which one is in front.
+    changes_open: bool,
+    terminal_open: bool,
+    browser_open: bool,
+    sim_open: bool,
+    /// The browser's address box while it is being edited, and the pictures the two device tabs show.
+    browser_url: String,
+    dev_tex: [Option<(u64, egui::TextureHandle)>; 2],
+    /// Where a drag on the simulator picture started.
+    sim_drag: Option<egui::Pos2>,
+    active: Pane,
+    compare: Compare,
+    /// The one file the Changes tab shows, when it was opened from a file row.
+    focus_file: Option<String>,
+    want_diff: bool,
+    confirm_restore: Option<(String, String, String)>,
+    /// Turns whose changes were undone from the conversation (checkpoint ids).
+    undone: std::collections::HashSet<String>,
+}
+
+impl App {
+    pub fn new(ctx: egui::Context, path: PathBuf) -> App {
+        let state = store::load(&path);
+        Self::from_state(ctx, path, state)
+    }
+
+    pub fn from_state(ctx: egui::Context, path: PathBuf, state: State) -> App {
+        let repaint = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        crate::local::set_agent_terminal(state.agent_terminal);
+        crate::local::set_agent_app(state.agent_app);
+        crate::local::set_agent_http(state.agent_http);
+        let voice_lang = state.voice_lang.clone();
+        i18n::apply(&state.language);
+        if !state.theme.is_empty() {
+            apply_theme(&ctx, &state.theme);
+        }
+        App {
+            update: crate::update::spawn(repaint.clone()),
+            settings_open: state.connections.is_empty(),
+            settings_page: 0,
+            settings_search: String::new(),
+            state,
+            backend: Backend::start(repaint),
+            path,
+            draft: Draft::default(),
+            probes: Default::default(),
+            add_connection: Connection::default(),
+            editing_connection: None,
+            sniffed: None,
+            sniff_due: None,
+            adding_project: false,
+            editing_project: None,
+            add_project: Project::default(),
+            add_paths: Vec::new(),
+            dirty: false,
+            last_save: Instant::now(),
+            scroll_down: false,
+            jump_bottom: false,
+            busy_since: HashMap::new(),
+            paste_error: None,
+            composer_multi: false,
+            voice: Default::default(),
+            voice_lang,
+            voice_send: false,
+            voice_error: None,
+            voice_fetching: false,
+            voice_devices: Vec::new(),
+            voice_held: false,
+            ctx_menu: None,
+            editing: None,
+            chat_rect: None,
+            sidebar_open: true,
+            side_w: 310.0,
+            side_gen: 0,
+            pane_w: 480.0,
+            pane_t: 0.0,
+            prev_pane_open: false,
+            last_screen_w: 0.0,
+            code_w: 300.0,
+            explorer_folded: false,
+            side_auto_folded: false,
+            last_min_w: 0.0,
+            nav: Vec::new(),
+            nav_pos: 0,
+            nav_last: None,
+            nav_moving: false,
+            secondary_pos: None,
+            scm: crate::scm::Scm::default(),
+            code: {
+                // developer aid: V9_DEMO_CODE=<file> starts in code mode with that file open
+                let mut v = crate::code::CodeView::default();
+                if let Some(f) = std::env::var_os("V9_DEMO_CODE") {
+                    v.open(std::path::Path::new(&f));
+                }
+                if let Ok(q) = std::env::var("V9_DEMO_FIND") {
+                    v.demo(&q, &[(5, 9), (62, 66)]);
+                }
+                v
+            },
+            box_rect: None,
+            composer_h: 90.0,
+            heights: HashMap::new(),
+            chat_view: None,
+            estimate_cold: true,
+            chat_stats: ChatStats::default(),
+            viewing: None,
+            started: Default::default(),
+            reconnect: HashMap::new(),
+            gave_up: HashMap::new(),
+            notice_seen: None,
+            focus_box: false,
+            queue: HashMap::new(),
+            pending_notices: HashMap::new(),
+            notice_clicks: std::sync::mpsc::channel(),
+            questions: HashMap::new(),
+            live_questions: HashMap::new(),
+            demo: Demo::from_env(),
+            pane_open: false,
+            pane_max: false,
+            changes_open: false,
+            terminal_open: false,
+            browser_open: false,
+            sim_open: false,
+            browser_url: String::new(),
+            dev_tex: [None, None],
+            sim_drag: None,
+            active: Pane::Changes,
+            compare: Compare::default(),
+            focus_file: None,
+            want_diff: false,
+            confirm_restore: None,
+            undone: Default::default(),
+        }
+    }
+
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // A right-click makes egui drop the text selection. Over the conversation, with something
+        // selected, the click is kept back and handled by the message menu alone.
+        let Some(rect) = self.chat_rect else { return };
+        if !ctx.plugin_opt::<egui::text_selection::LabelSelectionState>().is_some_and(|s| s.lock().has_selection()) {
+            return;
+        }
+        let mut pos = None;
+        raw.events.retain(|e| match e {
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, .. } if rect.contains(*at) => {
+                if *pressed {
+                    pos = Some(*at);
+                }
+                false
+            }
+            _ => true,
+        });
+        if pos.is_some() {
+            self.secondary_pos = pos;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
+        let zoom = ctx.zoom_factor();
+        let size = ctx.content_rect().size() * zoom;
+        self.dirty |= ctx.input(|input| {
+            let v = input.viewport();
+            if v.minimized == Some(true) || v.fullscreen == Some(true) || size.min_elem() <= 0.0 {
+                return false;
+            }
+            let maximized = v.maximized.unwrap_or(false);
+            let mut changed = self.state.window_maximized != maximized;
+            self.state.window_maximized = maximized;
+            if !maximized {
+                let logical = [size.x.round(), size.y.round()];
+                if self.state.window_size != Some(logical) {
+                    self.state.window_size = Some(logical);
+                    changed = true;
+                }
+            }
+            changed
+        });
+        #[cfg(target_os = "macos")]
+        crate::mac::place_window_buttons(frame, f64::from(BAR_HEIGHT));
+        #[cfg(target_os = "macos")]
+        if crate::mac::ZOOM_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            crate::mac::toggle_zoom(frame);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = frame;
+        self.chat_rect = None;
+        while let Ok(id) = self.notice_clicks.1.try_recv() {
+            self.open_notice(ctx, id);
+        }
+        self.drain(ctx, ui.input(|i| !i.focused || i.viewport().minimized == Some(true)));
+        self.pay_assist();
+        self.send_queued();
+        self.autostart();
+        self.reconnect_tick(ui.ctx());
+        self.run_demo(ui.ctx());
+        let mut actions = Vec::new();
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            actions.push(Action::NewThread);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.settings_open = !self.settings_open;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::D)) {
+            actions.push(Action::ToggleChanges);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) {
+            actions.push(Action::ToggleTerminal);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::B)) {
+            actions.push(Action::ToggleBrowser);
+        }
+        if self.want_diff && self.changes_open && self.pane_open {
+            self.request_diff();
+        }
+        self.track_nav();
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.sidebar_open = !self.sidebar_open;
+        }
+        if cfg!(windows) {
+            window_edges(ui.ctx());
+        }
+        self.layout_rules(ui.ctx());
+        self.sidebar(ui, &mut actions);
+        self.topbar(ui, &mut actions);
+        if self.state.scm_mode {
+            self.scm_panel(ui);
+        } else if self.state.code_mode {
+            self.code_explorer_panel(ui);
+            self.code_panel(ui, &mut actions);
+        } else {
+            self.side_pane(ui, &mut actions);
+            if !(self.pane_open && self.pane_max && self.state.selected.is_some()) {
+                self.main_panel(ui, &mut actions);
+            }
+        }
+        self.restore_dialog(ui.ctx(), &mut actions);
+        #[cfg(target_os = "macos")]
+        if about_menu::requested(ui.ctx()) {
+            self.settings_search.clear();
+            self.settings_page = SETTINGS_PAGES.iter().position(|p| p.title == "About Us").unwrap();
+            self.settings_open = true;
+        }
+        self.settings(ui.ctx());
+        self.add_project_dialog(ui.ctx());
+        if actions.iter().any(|a| matches!(a, Action::Select(_) | Action::NewThread)) {
+            // picking or starting a thread brings the conversation tab forward
+            self.code.file_front = false;
+        }
+        // the explorer follows the project of the thread picked
+        for a in &actions {
+            if let Action::Select(id) = a {
+                if let Some(pr) = self.state.thread(id).and_then(|t| t.project.clone()).filter(|p| self.state.project(p).is_some()) {
+                    self.code.project = Some(pr);
+                }
+            }
+        }
+        for a in actions {
+            match a {
+                Action::EditSend { thread, index, text, pics } => self.edit_send(ui.ctx(), &thread, index, text, pics),
+                a => self.apply(a),
+            }
+        }
+        self.save_soon(false);
+        if self.dirty {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.dirty = true;
+        self.save_soon(true);
+    }
+}
+
+
+/// Window layout limits: the least width the sidebar keeps before it folds away, the least the
+/// conversation keeps, the narrowest side pane, and the narrowest window.
+const BAR_HEIGHT: f32 = 44.0;
+const SIDE_MIN: f32 = 230.0;
+const CENTER_MIN: f32 = 440.0;
+const PANE_MIN: f32 = 320.0;
+const EXPLORER_MIN: f32 = 220.0;
+const MIN_WINDOW_W: f32 = 480.0;

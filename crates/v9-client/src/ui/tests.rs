@@ -1,0 +1,459 @@
+//! Tests for the `ui` module (they use its private items through `super`).
+
+use super::*;
+
+#[test]
+fn reconnect_waits_longer_each_time() {
+    let secs: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
+    assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+}
+
+#[test]
+fn pipe_tables_become_one_block() {
+    let md = "intro\n| a | b |\n|---|---|\n| 1 | `x` |\n| 2 | y |\nafter";
+    assert_eq!(blocks(md), vec![
+        Block::Para("intro".into()),
+        Block::Table(vec![vec!["a".into(), "b".into()], vec!["1".into(), "`x`".into()], vec!["2".into(), "y".into()]], true),
+        Block::Para("after".into()),
+    ]);
+}
+
+fn reply(n: usize) -> String {
+    format!(
+        "## Step {n}\n\nI looked at `src/module_{n}.rs` and found the cause: the **state** is rebuilt on every call, so the cache never hits. \
+         Here is what I changed and why it is safe, in a few sentences that wrap over several lines of the column.\n\n\
+         - first change in `fn load_{n}`\n- second change: keep the map between calls\n- third: add a test\n\n\
+         ```rust\nfn load_{n}(x: u32) -> u32 {{\n    let y = x + {n};\n    y * 2\n}}\n```\n\n**Result**: the test passes."
+    )
+}
+
+#[test]
+fn notification_opens_its_own_chat() {
+    let (mut app, ctx, id) = chat_app(1, false);
+    let other = app.state.new_thread("c", None);
+    assert_eq!(app.state.selected.as_ref(), Some(&other));
+    app.state.code_mode = true;
+    app.code.file_front = true;
+    app.pane_max = true;
+    app.open_notice(&ctx, id.clone());
+    assert_eq!(app.state.selected.as_ref(), Some(&id));
+    assert!(!app.state.code_mode && !app.code.file_front && !app.pane_max);
+}
+
+#[test]
+fn notification_for_missing_chat_preserves_selection() {
+    let (mut app, ctx, id) = chat_app(1, false);
+    app.state.scm_mode = true;
+    app.open_notice(&ctx, "deleted".into());
+    assert_eq!(app.state.selected.as_ref(), Some(&id));
+    assert!(app.state.scm_mode);
+}
+
+/// An app with one thread of `turns` question/answer pairs, selected, and the window to draw it in.
+fn chat_app(turns: usize, estimate: bool) -> (App, egui::Context, String) {
+    let ctx = egui::Context::default();
+    let path = std::env::temp_dir().join(format!("v9-chat-{}-{}.json", std::process::id(), crate::model::new_id()));
+    // the language is a setting of the whole process: say English in the saved state, so that
+    // opening the app does not switch to the system's language under the tests running beside
+    let saved = State { language: "en".into(), ..Default::default() };
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut app = App::new(ctx.clone(), path.clone());
+    let _ = std::fs::remove_file(&path);
+    app.estimate_cold = estimate;
+    app.state.connections.push(crate::model::Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+    let id = app.state.new_thread("c", None);
+    let t = app.state.thread_mut(&id).unwrap();
+    for n in 0..turns {
+        t.items.push(Item::User(format!("question {n}: can you look at module_{n} and fix the cache?")));
+        t.items.push(Item::Agent(reply(n)));
+        t.items.push(Item::Elapsed(5));
+    }
+    (app, ctx, id)
+}
+
+struct Window {
+    time: f64,
+}
+
+impl Window {
+    fn frame(&mut self, app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 0.05;
+        let input = egui::RawInput { events, time: Some(self.time), focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut actions = Vec::new();
+            app.main_panel(ui, &mut actions);
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    /// Frames until nothing is left to measure (at most `limit`); how many it took.
+    fn settle(&mut self, app: &mut App, ctx: &egui::Context, limit: usize) -> usize {
+        for n in 1..=limit {
+            self.frame(app, ctx, vec![]);
+            if app.chat_stats.estimated == 0 && n > 2 {
+                return n;
+            }
+        }
+        limit
+    }
+}
+
+fn at_end(app: &App) -> bool {
+    let v = app.chat_view.as_ref().unwrap();
+    v.offset + v.view >= v.content - 8.0
+}
+
+#[test]
+fn opening_a_long_thread_lays_out_only_what_is_near_its_end() {
+    let (mut app, ctx, _) = chat_app(600, true);
+    let mut w = Window { time: 0.0 };
+    w.frame(&mut app, &ctx, vec![]);
+    let first = app.chat_stats;
+    assert!(first.laid_out < 60, "{first:?} of 1800 items laid out in the first frame");
+    assert!(first.estimated > 1000 && first.measured <= MEASURE_PER_FRAME, "{first:?}");
+    // a few frames later the rest is measured, a few at a time
+    let frames = w.settle(&mut app, &ctx, 400);
+    assert!(frames < 400, "still estimating after {frames} frames: {:?}", app.chat_stats);
+    assert!(at_end(&app), "the view stays at the end of the conversation");
+}
+
+#[test]
+fn measured_heights_add_up_to_what_laying_everything_out_gives() {
+    let (mut lazy, ctx_a, _) = chat_app(150, true);
+    let (mut full, ctx_b, _) = chat_app(150, false);
+    let (mut a, mut b) = (Window { time: 0.0 }, Window { time: 0.0 });
+    a.settle(&mut lazy, &ctx_a, 200);
+    for _ in 0..4 {
+        b.frame(&mut full, &ctx_b, vec![]);
+    }
+    let (x, y) = (lazy.chat_view.as_ref().unwrap().content, full.chat_view.as_ref().unwrap().content);
+    println!("content height: measured ahead {x:.0}, laid out in full {y:.0}");
+    assert!((x - y).abs() / y < 0.005, "{x} against {y}");
+    assert!(at_end(&lazy) && at_end(&full));
+}
+
+#[test]
+fn scrolling_up_through_a_measured_thread_shows_real_messages() {
+    let (mut app, ctx, _) = chat_app(200, true);
+    let mut w = Window { time: 0.0 };
+    w.settle(&mut app, &ctx, 300);
+    let end = app.chat_view.as_ref().unwrap().content;
+    let at = egui::pos2(500.0, 400.0);
+    w.frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    w.frame(&mut app, &ctx, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 5000.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]);
+    w.frame(&mut app, &ctx, vec![]);
+    let v = app.chat_view.as_ref().unwrap();
+    assert!(!at_end(&app), "scrolled away from the end");
+    assert!(v.offset < end - 4000.0 - v.view, "offset {} of {end}", v.offset);
+    assert_eq!(app.chat_stats.estimated, 0, "nothing is guessed any more");
+    assert!((v.content - end).abs() < 1.0, "scrolling does not change the content height");
+    assert!(app.chat_stats.laid_out < 80, "{:?}: only what is near the view is laid out", app.chat_stats);
+}
+
+#[test]
+fn a_streaming_reply_keeps_the_view_at_the_end_and_the_cache_bounded() {
+    let (mut app, ctx, id) = chat_app(100, true);
+    let mut w = Window { time: 0.0 };
+    w.settle(&mut app, &ctx, 200);
+    let size = app.heights.len();
+    for n in 0..300 {
+        if let Some(Item::Agent(s)) = app.state.thread_mut(&id).unwrap().items.iter_mut().rev().find(|i| matches!(i, Item::Agent(_))) {
+            s.push_str(&format!("word{n} "));
+        }
+        w.frame(&mut app, &ctx, vec![]);
+    }
+    assert!(at_end(&app));
+    assert_eq!(app.heights.len(), size, "one entry per message, however long it streams");
+}
+
+/// `cargo test -p v9-client --release ui::tests::opening_cost -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn opening_cost() {
+    for (label, estimate) in [("laid out in full", false), ("guessed far from the end", true)] {
+        let (mut app, ctx, _) = chat_app(600, estimate);
+        let mut w = Window { time: 0.0 };
+        let mut times = Vec::new();
+        for _ in 0..8 {
+            let t = std::time::Instant::now();
+            w.frame(&mut app, &ctx, vec![]);
+            times.push(t.elapsed());
+        }
+        println!("1800 items, {label}: first frames {:.2?}", &times[..5]);
+    }
+}
+
+/// `cargo test -p v9-client --release ui::tests::conversation_layout_cost -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn conversation_layout_cost() {
+    let ctx = egui::Context::default();
+    let p = crate::theme::palette(true);
+    let items: Vec<Item> = (0..500).flat_map(|n| [Item::User(format!("question {n}: can you look at module_{n} and fix the cache?")), Item::Agent(reply(n))]).collect();
+    let undone = std::collections::HashSet::new();
+    let mut t = 0.0;
+    let mut frame = |range: std::ops::Range<usize>| {
+        t += 0.05;
+        let input = egui::RawInput { time: Some(t), screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() };
+        let start = std::time::Instant::now();
+        let mut actions = Vec::new();
+        let _ = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for n in range.clone() {
+                        ui.push_id(n, |ui| item_ui(ui, "t", &items[n], &mut actions, &p, 760.0, &undone));
+                    }
+                });
+            });
+        });
+        start.elapsed()
+    };
+    let cold = frame(0..items.len());
+    let warm = frame(0..items.len());
+    let visible = frame(990..1000);
+    println!("{} items: all laid out, first time {cold:.2?}; again {warm:.2?}; the 10 on screen {visible:.2?}", items.len());
+}
+
+#[test]
+fn only_the_thread_on_screen_and_first_turns_are_asked_for_help() {
+    assert!(assist_now(true, false), "the thread on screen");
+    assert!(assist_now(true, true));
+    assert!(assist_now(false, true), "a first turn needs its title");
+    assert!(!assist_now(false, false), "a suggestion nobody sees is not worth a request");
+}
+
+#[test]
+fn local_files_in_replies_become_artifacts() {
+    let dir = std::env::temp_dir().join(format!("v9-art-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("a b.pdf");
+    std::fs::write(&pdf, b"x").unwrap();
+    let png = dir.join("pic.png");
+    std::fs::write(&png, b"x").unwrap();
+    let text = format!("Done.\n\n[doc](file://{}/a%20b.pdf)\n\n![pic]({})\n\n[web](https://x.com/a.pdf) [gone](/no/such.pdf)\n\nReport: `{}/c.pdf` (about)", dir.display(), png.display(), dir.display());
+    std::fs::write(dir.join("c.pdf"), b"x").unwrap();
+    assert_eq!(artifacts(&text, None), vec![Artifact { path: pdf, image: false, remote: false }, Artifact { path: png, image: true, remote: false }, Artifact { path: "/no/such.pdf".into(), image: false, remote: true }, Artifact { path: dir.join("c.pdf"), image: false, remote: false }]);
+    // the picture mark is not drawn as text
+    assert_eq!(inline("![a](/x)").iter().map(|(_, t)| t.as_str()).collect::<String>(), "a");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn relative_and_sandbox_names_are_found_in_the_project() {
+    let dir = std::env::temp_dir().join(format!("v9-rel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chat-bubble.png"), b"x").unwrap();
+    let text = "Saved `chat-bubble.png`.\n\n[download](sandbox:/mnt/data/chat-bubble.png) [other](icon.png) [page](#top)";
+    let found = artifacts(text, Some(&dir));
+    assert_eq!(found, vec![Artifact { path: dir.join("chat-bubble.png"), image: true, remote: false }]);
+    // a sandbox link to a file that is not in the project is a file of the agent's computer
+    let far = artifacts("[get](sandbox:/home/v9/.codex/generated_images/a/b.png)", Some(&dir));
+    assert_eq!(far, vec![Artifact { path: "/home/v9/.codex/generated_images/a/b.png".into(), image: true, remote: true }]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn thinking_is_visible_only_until_execution_or_completion() {
+    let (mut app, ctx, id) = chat_app(0, true);
+    let t = app.state.thread_mut(&id).unwrap();
+    t.busy = true;
+    t.items.extend([Item::User("check".into()), Item::Thought("private detail".into())]);
+    let mut window = Window { time: 0.0 };
+    let mut rendered = |app: &mut App| {
+        window.settle(app, &ctx, 5);
+        window.frame(app, &ctx, vec![]).shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n")
+    };
+    let first = rendered(&mut app);
+    assert!(first.contains(tr("Thinking")) && !first.contains("private detail"), "{first}");
+    let tool = |title: &str| Item::Tool(crate::model::ToolItem {
+        context: Default::default(), id: title.into(), title: title.into(), status: "completed".into(), kind: "execute".into(), text: String::new(),
+    });
+    app.state.thread_mut(&id).unwrap().items.extend([
+        tool("git grep main"), Item::Thought("more".into()), tool("cargo test --offline"),
+    ]);
+    let work = rendered(&mut app);
+    assert!(!work.contains(tr("Thinking")));
+    assert!(work.contains(tr("Search code")) && work.contains(tr("Run tests")), "{work}");
+    let t = app.state.thread_mut(&id).unwrap();
+    t.items.push(Item::Thought("done".into()));
+    t.busy = false;
+    assert!(!rendered(&mut app).contains(tr("Thinking")));
+}
+
+#[test]
+fn clicking_a_live_choice_bypasses_the_prompt_queue() {
+    let (mut app, ctx, id) = chat_app(1, true);
+    app.settings_open = false;
+    app.state.thread_mut(&id).unwrap().busy = true;
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion {
+        title: "Which?".into(), options: vec!["First option".into(), "Second option".into()], reply,
+    });
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 5);
+    let out = window.frame(&mut app, &ctx, vec![]);
+    let pos = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Second option" => Some(t.pos + t.galley.size() * 0.5),
+        _ => None,
+    }).unwrap();
+    for pressed in [true, false] {
+        window.frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }]);
+    }
+    assert_eq!(answer.try_recv().unwrap(), "Second option");
+    assert!(app.state.thread(&id).unwrap().busy);
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn dismissing_a_choice_dialog_preserves_the_draft() {
+    let (mut app, ctx, id) = chat_app(1, true);
+    app.settings_open = false;
+    app.draft.text = "unfinished".into();
+    app.questions.insert(id.clone(), ("Which?\n- A\n- B".into(), Instant::now()));
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 5);
+    assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+    window.frame(&mut app, &ctx, vec![egui::Event::Key {
+        key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]);
+    assert!(!app.questions.contains_key(&id));
+    assert!(app.queue.is_empty());
+    assert_eq!(app.draft.text, "unfinished");
+}
+
+#[test]
+fn interactive_questions_require_a_complete_choice_list() {
+    let text = "截图中主要想调整哪一处？\n\n- 缩小左右边距\n- 短对话靠下\n- 两者都调整";
+    assert_eq!(choice_prompt(text).unwrap().1, ["缩小左右边距", "短对话靠下", "两者都调整"]);
+    assert_eq!(choice_prompt("Which one?\n1. A\n2. B").unwrap().1, ["A", "B"]);
+    for plain in ["Summary\n- A\n- B", "Which?\n- A", "Which?\n- A\n- B\nMore text", "Why?\nExplanation"] {
+        assert!(choice_prompt(plain).is_none());
+    }
+}
+
+#[test]
+fn markdown_blocks() {
+    let text = "# Title\nfirst line\nsecond line\n\n- one\n* two\n```rust\nlet x = 1;\n\nlet y = 2;\n```\nafter";
+    assert_eq!(
+        blocks(text),
+        vec![
+            Block::Heading(1, "Title".into()),
+            Block::Para("first line\nsecond line".into()),
+            Block::Bullet(0, "one".into()),
+            Block::Bullet(0, "two".into()),
+            Block::Code("let x = 1;\n\nlet y = 2;".into()),
+            Block::Para("after".into()),
+        ]
+    );
+}
+
+#[test]
+fn selectable_link_cursor() {
+    let ctx = egui::Context::default();
+    let cursor = |text: &str| {
+        let input = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(5.0, 10.0))], ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
+            inline_label(ui, text, &theme::pal(ui));
+        });
+        out.textures_delta.clear();
+        out.platform_output.cursor_icon
+    };
+    cursor("Release");
+    assert_eq!(cursor("[Release](https://github.com)"), egui::CursorIcon::PointingHand);
+    assert_eq!(cursor("Release"), egui::CursorIcon::Text);
+    assert_eq!(cursor("[Release]()"), egui::CursorIcon::Text);
+}
+
+#[test]
+fn nested_lists_quotes_rules_links_and_plain_text() {
+    let md = "- a\n  - b\n    1. c\n> quoted\n> more\n---\nsee [docs](http://x) and **bold**";
+    assert_eq!(
+        blocks(md),
+        vec![
+            Block::Bullet(0, "a".into()),
+            Block::Bullet(1, "b".into()),
+            Block::Numbered(2, "1".into(), "c".into()),
+            Block::Quote("quoted\nmore".into()),
+            Block::Rule,
+            Block::Para("see [docs](http://x) and **bold**".into()),
+        ]
+    );
+    assert_eq!(inline("[docs](http://x) now"), vec![(Style::Link, "docs".into()), (Style::Plain, " now".into())]);
+    // a bracket without a link stays literal
+    assert_eq!(inline("a [b] c"), vec![(Style::Plain, "a [b] c".into())]);
+    assert_eq!(plain_text("# T\nsee [docs](http://x) and **bold** `code`\n- one\n  - two"), "T\nsee docs and bold code\n• one\n  • two");
+}
+
+#[test]
+fn numbered_lists_and_inline_runs() {
+    assert_eq!(blocks("1. one\n12. twelve\n1.5 not a list"), vec![
+        Block::Numbered(0, "1".into(), "one".into()),
+        Block::Numbered(0, "12".into(), "twelve".into()),
+        Block::Para("1.5 not a list".into()),
+    ]);
+    let runs = inline("use `<=` or **both** and *soft*");
+    assert_eq!(runs, vec![
+        (Style::Plain, "use ".into()),
+        (Style::Code, "<=".into()),
+        (Style::Plain, " or ".into()),
+        (Style::Bold, "both".into()),
+        (Style::Plain, " and ".into()),
+        (Style::Italic, "soft".into()),
+    ]);
+}
+
+#[test]
+fn unpaired_markers_stay_literal() {
+    assert_eq!(inline("a * b * c"), vec![(Style::Plain, "a * b * c".into())]);
+    assert_eq!(inline("half `open"), vec![(Style::Plain, "half `open".into())]);
+    assert_eq!(inline("**bold"), vec![(Style::Plain, "**bold".into())]);
+    assert_eq!(inline("2 ** 3 ** 4"), vec![(Style::Plain, "2 ** 3 ** 4".into())]);
+    assert_eq!(inline(""), vec![]);
+    assert_eq!(inline("héllo `ü`"), vec![(Style::Plain, "héllo ".into()), (Style::Code, "ü".into())]);
+}
+
+#[test]
+fn elapsed_time() {
+    assert_eq!(elapsed(0), "0s");
+    assert_eq!(elapsed(47), "47s");
+    assert_eq!(elapsed(167), "2m 47s");
+    assert_eq!(elapsed(3700), "1h 1m");
+}
+
+#[test]
+fn lead_in_labels_in_lists() {
+    let b = blocks("- 失败原因: `a.rs` 里出现\n- 时间点:上一轮全部通过\n- 范围: `parallel` 测试\n1. 工作线程数: `x` 改为");
+    assert_eq!(b[0], Block::Bullet(0, "**失败原因:** `a.rs` 里出现".into()));
+    assert_eq!(b[1], Block::Bullet(0, "**时间点:**上一轮全部通过".into()));
+    assert_eq!(b[2], Block::Bullet(0, "**范围:** `parallel` 测试".into()));
+    assert_eq!(b[3], Block::Numbered(0, "1".into(), "**工作线程数:** `x` 改为".into()));
+}
+
+#[test]
+fn lead_in_labels_are_bold() {
+    assert_eq!(bold_label("原因：图标太矮"), Some("**原因：**图标太矮".into()));
+    assert_eq!(bold_label("Fix: use a margin"), Some("**Fix:**use a margin".replace("**use", "** use")));
+    assert_eq!(bold_label("改动在 ui.rs 的 `x`"), None);
+    assert_eq!(bold_label("时间 10:30 开始"), None);
+    assert_eq!(bold_label("see http://a.b"), None);
+    assert_eq!(bold_label("已经有 **粗体**：不动"), None);
+    assert_eq!(bold_label("没能做的："), None);
+}
+
+#[test]
+fn a_streaming_fence_renders_as_code() {
+    assert_eq!(blocks("text\n```\nopen"), vec![Block::Para("text".into()), Block::Code("open".into())]);
+}
+
+#[test]
+fn hashes_without_a_space_are_text() {
+    assert_eq!(blocks("#hashtag"), vec![Block::Para("#hashtag".into())]);
+    assert_eq!(blocks("####### seven"), vec![Block::Para("####### seven".into())]);
+}

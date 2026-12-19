@@ -1,0 +1,161 @@
+//! A conversation with an agent, and how threads are written to the state file.
+
+use super::*;
+
+/// The messages of a conversation as plain text, to give a fresh agent session the history.
+pub(super) fn transcript(items: &[Item]) -> Option<String> {
+    let mut out = String::new();
+    for i in items {
+        match i {
+            Item::User(t) => out.push_str(&format!("User: {t}\n\n")),
+            Item::Agent(t) => out.push_str(&format!("Assistant: {t}\n\n")),
+            _ => {}
+        }
+    }
+    // the latest part matters most: keep the tail of a very long one
+    let keep: String = out.chars().rev().take(30_000).collect::<Vec<_>>().into_iter().rev().collect();
+    (!keep.trim().is_empty()).then_some(keep.trim_end().to_string())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    pub project: Option<String>,
+    pub connection: String,
+    pub items: Vec<Item>,
+    /// The ACP session this thread talks to; used to pick the conversation up again after a restart.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// What the agent of a forked or rewound thread must be told, since its new session remembers
+    /// nothing: the earlier conversation, sent along with the next message.
+    #[serde(default)]
+    pub carry: Option<String>,
+    /// Not persisted: whether an ACP session is open, and whether a turn is running.
+    #[serde(skip)]
+    pub live: bool,
+    /// Not persisted: whether the connected agent takes images; unknown until it is connected.
+    #[serde(skip)]
+    pub takes_images: Option<bool>,
+    /// Not persisted: recent passing problems, newest last.
+    #[serde(skip)]
+    pub alerts: Vec<Alert>,
+    #[serde(skip)]
+    pub connecting: bool,
+    #[serde(skip)]
+    pub busy: bool,
+    /// Not persisted: when the running turn began.
+    #[serde(skip)]
+    pub turn_started: Option<std::time::Instant>,
+    /// Not persisted: the agent's guess at the user's next message, shown in the empty input box.
+    #[serde(skip)]
+    pub suggestion: Option<String>,
+    /// Not persisted: the proxy holds the checkpoints, per ACP session.
+    #[serde(skip)]
+    pub checkpoints: Vec<CheckpointRow>,
+    #[serde(skip)]
+    pub diff: Option<Result<DiffState, String>>,
+    #[serde(skip)]
+    pub restore_note: Option<String>,
+    /// The shells in the terminal panel, one tab each.
+    #[serde(skip)]
+    pub terminals: Vec<Terminal>,
+    /// The id of the terminal tab in front.
+    #[serde(skip)]
+    pub active_term: Option<String>,
+    #[serde(skip)]
+    pub terminal_error: Option<String>,
+    /// A first shell has been requested and has not answered yet: do not request another one.
+    #[serde(skip)]
+    pub term_starting: bool,
+    /// Not persisted: the modes and models the agent offers for this session.
+    #[serde(skip)]
+    pub choices: Choices,
+    /// Not persisted: the slash commands the agent offers (name, description).
+    #[serde(skip)]
+    pub commands: Vec<(String, String)>,
+    /// Not persisted: what the proxy attached to the session (name, description).
+    #[serde(skip)]
+    pub plugins: Vec<(String, String)>,
+    /// Not persisted: context window used and its size, as the agent last reported.
+    #[serde(skip)]
+    pub usage: Option<(u64, u64)>,
+    /// Tokens this conversation has taken in so far: the growth of its context window, summed.
+    #[serde(default)]
+    pub spent: u64,
+    /// Not persisted: the context size last reported, to tell how much a new report adds.
+    #[serde(skip)]
+    pub last_used: u64,
+    /// Not persisted: a turn ended while the thread was not on screen, so the agent was not asked
+    /// for a next-message suggestion; it is asked when the thread is opened.
+    #[serde(skip)]
+    pub assist_owed: bool,
+    /// Not persisted: this thread as JSON, kept so that saving only writes out again the threads
+    /// that changed. Cleared whenever the thread is borrowed for writing (see [`State::thread_mut`]).
+    #[serde(skip)]
+    pub(super) saved: Saved,
+}
+
+/// A thread's JSON for the state file, worked out once per change. Copies start empty, and two
+/// threads are equal whatever they have cached.
+#[derive(Default)]
+pub(super) struct Saved(std::sync::Mutex<Option<std::sync::Arc<Box<serde_json::value::RawValue>>>>);
+
+impl Thread {
+    /// Records a passing problem; the same one again only raises its count and restarts its timer.
+    pub fn alert(&mut self, text: &str) {
+        let now = std::time::Instant::now();
+        match self.alerts.iter_mut().find(|a| a.text == text) {
+            Some(a) => {
+                a.count += 1;
+                a.at = now;
+            }
+            None => self.alerts.push(Alert { text: text.into(), count: 1, at: now }),
+        }
+    }
+}
+
+impl Saved {
+    pub(super) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn get(&self, thread: &Thread) -> Result<std::sync::Arc<Box<serde_json::value::RawValue>>, serde_json::Error> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(json) = &*slot {
+            return Ok(json.clone());
+        }
+        let json = std::sync::Arc::new(serde_json::value::to_raw_value(thread)?);
+        *slot = Some(json.clone());
+        Ok(json)
+    }
+}
+
+impl Clone for Saved {
+    fn clone(&self) -> Saved {
+        Saved::default()
+    }
+}
+
+impl PartialEq for Saved {
+    fn eq(&self, _: &Saved) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Saved")
+    }
+}
+
+/// Writes the threads from their cached JSON; the result is the same as serialising them directly.
+pub(super) fn serialize_threads<S: serde::Serializer>(threads: &[Thread], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{Error, SerializeSeq};
+    let mut seq = s.serialize_seq(Some(threads.len()))?;
+    for t in threads {
+        let json = t.saved.get(t).map_err(S::Error::custom)?;
+        seq.serialize_element(&**json)?;
+    }
+    seq.end()
+}

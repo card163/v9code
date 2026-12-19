@@ -78,7 +78,7 @@ pub enum Icon {
     Sparkle,
     /// A speech bubble holding a character: language.
     Translate,
-    /// A tray with an arrow going down: download.
+    /// Download arrow above a baseline.
     Download,
 }
 
@@ -102,10 +102,9 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(-3.0, -4.0), at(0.0, -7.0), at(3.0, -4.0)], s);
         }
         Icon::Download => {
-            let at = |x: f32, y: f32| at(x * 0.625, y * 0.625);
-            line(p, &[at(-6.0, 1.5), at(-6.0, 6.0), at(6.0, 6.0), at(6.0, 1.5)], s);
-            line(p, &[at(0.0, -7.0), at(0.0, 3.0)], s);
-            line(p, &[at(-3.5, -0.5), at(0.0, 3.0), at(3.5, -0.5)], s);
+            line(p, &[at(0.0, -7.0), at(0.0, 2.5)], s);
+            line(p, &[at(-4.0, -1.5), at(0.0, 2.5), at(4.0, -1.5)], s);
+            line(p, &[at(-6.5, 6.5), at(6.5, 6.5)], s);
         }
         Icon::ChevronDown => line(p, &[at(-5.0, -2.5), at(0.0, 2.5), at(5.0, -2.5)], s),
         Icon::Mic => {
@@ -115,7 +114,8 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
         }
         Icon::Link => {
             // two rounded capsules, tilted 45 degrees, overlapping in the middle
-            let rot = |x: f32, y: f32| at((x - y) * 0.7071, (x + y) * 0.7071);
+            let diag = std::f32::consts::FRAC_1_SQRT_2;
+            let rot = |x: f32, y: f32| at((x - y) * diag, (x + y) * diag);
             for off in [-3.2f32, 3.2] {
                 let mut pts = Vec::new();
                 for k in 0..=8 {

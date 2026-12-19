@@ -44,7 +44,10 @@ pub struct Ready {
     pub size: [usize; 2],
 }
 
-pub struct Pending(std::sync::Arc<(std::sync::Mutex<Option<Result<Ready, String>>>, std::sync::Condvar)>);
+/// The outcome of the work (once there is one) and the signal that wakes whoever waits for it.
+type Outcome = (std::sync::Mutex<Option<Result<Ready, String>>>, std::sync::Condvar);
+
+pub struct Pending(std::sync::Arc<Outcome>);
 
 impl Pending {
     /// Runs `work` on its own thread; the UI polls `peek` and carries on meanwhile.

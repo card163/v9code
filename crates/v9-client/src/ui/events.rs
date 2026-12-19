@@ -1,0 +1,255 @@
+//! Results from the background (`drain`), turn notifications and saving.
+
+use super::*;
+
+impl App {
+    /// Tells the backend which terminal the user is looking at, so an agent reading "the terminal"
+    /// reads that one.
+    fn sync_panel_front(&self) {
+        let Some(id) = self.state.selected.as_deref() else { return };
+        let front = self.state.thread(id).filter(|_| self.pane_open && self.terminal_open && self.active == Pane::Terminal).and_then(|t| {
+            t.active_term.clone().filter(|a| t.terminals.iter().any(|x| x.id == *a)).or_else(|| t.terminals.last().map(|x| x.id.clone()))
+        });
+        crate::local::set_panel_front(id, front);
+    }
+
+    pub(super) fn drain(&mut self, ctx: &egui::Context, background: bool) {
+        if !background {
+            self.pending_notices.clear();
+        }
+        self.sync_panel_front();
+        for (thread, path) in std::mem::take(&mut *FETCH_QUEUE.lock().unwrap()) {
+            self.backend.send(Cmd::Fetch { thread, path });
+        }
+        self.backend.set_focus(self.state.selected.as_deref());
+        while let Ok(out) = self.backend.out.try_recv() {
+            self.dirty = true;
+            // only what happens in the thread on screen moves its scroll position
+            self.scroll_down |= match &out {
+                Out::Event(e) => self.state.selected.as_deref() == Some(e.thread()),
+                _ => true,
+            };
+            match out {
+                Out::Question { thread, question, options, reply } => {
+                    if self.state.thread(&thread).is_some_and(|t| t.busy) {
+                        self.questions.remove(&thread);
+                        self.live_questions.entry(thread).or_default().push_back(LiveQuestion { title: question, options, reply });
+                    }
+                }
+                Out::Event(e) => {
+                    if let Event::Done { thread, .. } | Event::Closed { thread } = &e {
+                        self.live_questions.remove(thread);
+                    }
+                    let refresh = match &e {
+                        Event::Done { thread, .. } | Event::CheckpointCreated { thread, .. } | Event::Restored { thread, .. } => {
+                            self.state.selected.as_deref() == Some(thread.as_str())
+                        }
+                        _ => false,
+                    };
+                    self.want_diff |= refresh && self.changes_open;
+                    match &e {
+                        Event::Fetched { thread, path, result } => fetch_done(thread, path, result),
+                        Event::AgentUi { thread, id, op, args } => {
+                            let result = self.run_agent_op(thread, op, args);
+                            crate::appctl::reply(*id, result);
+                        }
+                        // an agent uses the terminal: open the panel so the user sees it
+                        Event::TermReveal { thread } if self.state.selected.as_deref() == Some(thread.as_str()) => {
+                            self.show_tab(Pane::Terminal);
+                        }
+                        // a live connection that ends by itself is brought back
+                        Event::Closed { thread } if self.state.thread(thread).is_some_and(|t| t.live || t.connecting) => {
+                            self.reconnect.insert(thread.clone(), (1, Instant::now() + backoff(1)));
+                        }
+                        Event::OpenFailed { thread, .. } => {
+                            if let Some(&(n, _)) = self.reconnect.get(thread) {
+                                if n >= RECONNECT_TRIES {
+                                    // say so, but keep trying slowly: a proxy that restarts or a laptop
+                                    // that wakes without network comes back after more than a minute
+                                    self.gave_up.insert(thread.clone(), Instant::now());
+                                    self.reconnect.insert(thread.clone(), (n, Instant::now() + backoff(n + 1)));
+                                } else {
+                                    self.reconnect.insert(thread.clone(), (n + 1, Instant::now() + backoff(n + 1)));
+                                }
+                            }
+                        }
+                        Event::Opened { thread, .. } => {
+                            self.reconnect.remove(thread);
+                            self.gave_up.remove(thread);
+                        }
+                        _ => {}
+                    }
+                    let finished = match &e {
+                        Event::Done { thread, result: Ok(reason) } if reason != "cancelled" => Some(thread.clone()),
+                        _ => None,
+                    };
+                    if let Event::Completion { id, text, .. } = &e {
+                        self.code.completion_arrived(*id, text.clone());
+                    }
+                    let incoming = match &e {
+                        Event::Update { thread, update: acp::Update::AgentText(_) } => Some(thread.clone()),
+                        Event::Closed { thread } | Event::Done { thread, result: Err(_) } => {
+                            self.questions.remove(thread);
+                            None
+                        }
+                        Event::Done { thread, result: Ok(reason) } if reason == "cancelled" => {
+                            self.questions.remove(thread);
+                            None
+                        }
+                        _ => None,
+                    };
+                    let suggestion = match &e {
+                        Event::Assist { notice: Some(key), next, .. } => self.pending_notices.remove(key)
+                            .map(|(id, _)| (id, next.clone())),
+                        _ => None,
+                    };
+                    self.state.apply(e);
+                    if let Some((id, next)) = suggestion {
+                        self.notify_turn_finished(ctx, &id, next.as_deref());
+                    }
+                    if let Some(id) = incoming {
+                        if let Some(Item::Agent(text)) = self.state.thread(&id).and_then(|t| t.items.last()) {
+                            if text.len() <= 7000 && choice_prompt(text).is_some() {
+                                self.questions.insert(id, (text.clone(), Instant::now()));
+                            } else if self.questions.get(&id).is_some_and(|(old, _)| text.starts_with(old)) {
+                                self.questions.remove(&id);
+                            }
+                        }
+                    }
+                    if let Some(id) = finished {
+                        let notice = background.then(new_id);
+                        if let Some(key) = &notice {
+                            self.pending_notices.insert(key.clone(), (id.clone(), Instant::now() + Duration::from_secs(8)));
+                        }
+                        self.assist(&id, notice);
+                    }
+                }
+                Out::Agents { key, result } => {
+                    if self.sniffed.as_ref().is_some_and(|(k, _)| *k == key) {
+                        self.sniffed = Some((key, match result {
+                            Ok((names, default)) => Sniff::Found(names, default),
+                            Err(e) => Sniff::Failed(e),
+                        }));
+                    }
+                }
+                Out::Probe { connection, result } => {
+                    self.probes.insert(connection, result.map(|r| format!("Connected: {r}")).unwrap_or_else(|e| format!("Failed: {e}")));
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        self.pending_notices.retain(|_, (id, deadline)| {
+            if *deadline <= now {
+                expired.push(id.clone());
+                return false;
+            }
+            ctx.request_repaint_after(*deadline - now);
+            true
+        });
+        for id in expired {
+            self.notify_turn_finished(ctx, &id, None);
+        }
+    }
+
+    pub(super) fn open_notice(&mut self, ctx: &egui::Context, id: String) {
+        let Some(thread) = self.state.thread(&id) else { return };
+        if let Some(project) = thread.project.clone().filter(|p| self.state.project(p).is_some()) {
+            self.code.project = Some(project);
+        }
+        self.code.file_front = false;
+        self.state.code_mode = false;
+        self.state.scm_mode = false;
+        self.settings_open = false;
+        self.pane_max = false;
+        self.apply(Action::Select(id));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn notify_turn_finished(&self, ctx: &egui::Context, id: &str, next: Option<&str>) {
+        let Some(thread) = self.state.thread(id) else { return };
+        let title: String = thread.title.lines().next().unwrap_or_default().chars().take(80).collect();
+        let summary = if title.is_empty() { format!("V9 Code · {}", tr("Response ready")) } else { title };
+        let body = match next.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => trf("Next step: {}", &[&text.chars().take(120).collect::<String>()]),
+            None => tr("Response ready. Click to view.").to_owned(),
+        };
+        let (ctx, clicks, id) = (ctx.clone(), self.notice_clicks.0.clone(), id.to_owned());
+        // Desktop notification services can block while connecting.
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                static INIT: std::sync::Once = std::sync::Once::new();
+                INIT.call_once(|| {
+                    if std::env::current_exe().is_ok_and(|path| path.ends_with("Contents/MacOS/V9 Code")) {
+                        let _ = notify_rust::set_application("dev.v9code.client");
+                    }
+                });
+            }
+            let mut notification = notify_rust::Notification::new();
+            notification.summary(&summary).body(&body);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            notification.action("default", "Open");
+            match notification.show() {
+                Ok(handle) => handle.wait_for_action(move |action| {
+                    if action == "default" && clicks.send(id).is_ok() {
+                        ctx.request_repaint();
+                    }
+                }),
+                Err(err) => eprintln!("Desktop notification failed: {err}"),
+            }
+        });
+    }
+
+    /// After a turn: asks the agent for the next-message suggestion, and on the very first turn
+    /// also for a title that fits what the thread is about. The title is made once, never again.
+    /// Hidden threads defer suggestions unless a background notification needs one.
+    fn assist(&mut self, id: &str, notice: Option<String>) {
+        let Some(t) = self.state.thread(id).filter(|t| t.live) else { return };
+        let users = t.items.iter().filter(|i| matches!(i, Item::User(_))).count();
+        let user = t.items.iter().rev().find_map(|i| if let Item::User(u) = i { Some(u.clone()) } else { None }).unwrap_or_default();
+        let from = t.items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |i| i + 1);
+        let agent = t.items[from..].iter().filter_map(|i| if let Item::Agent(a) = i { Some(a.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
+        if user.is_empty() || agent.is_empty() {
+            return;
+        }
+        let on_screen = notice.is_some() || self.state.selected.as_deref() == Some(id);
+        let want_title = users == 1;
+        if let Some(t) = self.state.thread_mut(id) {
+            t.assist_owed = !assist_now(on_screen, want_title);
+        }
+        if assist_now(on_screen, want_title) {
+            self.backend.send(Cmd::Assist { thread: id.to_string(), user, agent, want_title, notice });
+        }
+    }
+
+    /// Asks for the suggestion a thread was owed while it was out of sight, now that it is open.
+    pub(super) fn pay_assist(&mut self) {
+        let Some(id) = self.state.selected.clone() else { return };
+        if self.state.thread(&id).is_some_and(|t| t.assist_owed && !t.busy) {
+            if let Some(t) = self.state.thread_mut(&id) {
+                t.assist_owed = false;
+            }
+            self.assist(&id, None);
+        }
+    }
+
+    pub(super) fn save_soon(&mut self, force: bool) {
+        if self.dirty && (force || self.last_save.elapsed() > Duration::from_secs(1)) {
+            if let Err(e) = if force { store::save(&self.path, &self.state) } else { store::save_async(&self.path, &self.state) } {
+                eprintln!("cannot save {}: {e}", self.path.display());
+            }
+            self.dirty = false;
+            self.last_save = Instant::now();
+        }
+    }
+
+    pub(super) fn connection_for_new(&self) -> Option<String> {
+        self.draft
+            .new_connection
+            .clone()
+            .filter(|c| self.state.connection(c).is_some())
+            .or_else(|| self.state.connections.first().map(|c| c.id.clone()))
+    }
+}

@@ -1,0 +1,304 @@
+//! Tests for the model.
+
+use super::apply::apply_update;
+use super::*;
+use v9_core::acp::{PlanEntry, ToolCall};
+
+fn state() -> (State, String) {
+    let mut s = State::default();
+    s.connections.push(Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: "A".into() });
+    let id = s.new_thread("c", None);
+    (s, id)
+}
+
+#[test]
+fn fork_and_rewind_carry_the_history() {
+    let mut st = State::default();
+    let id = st.new_thread("c", None);
+    st.push_user(&id, "first");
+    st.thread_mut(&id).unwrap().busy = false;
+    st.thread_mut(&id).unwrap().items.push(Item::Agent("answer".into()));
+    st.push_user(&id, "second");
+    st.thread_mut(&id).unwrap().busy = false;
+    let fork = st.fork_at(&id, 1).unwrap();
+    let f = st.thread(&fork).unwrap();
+    assert_eq!(f.items.len(), 2);
+    assert!(f.carry.as_deref().unwrap().contains("User: first") && f.session.is_none());
+    let text = st.rewind_to(&id, 2).unwrap();
+    assert_eq!(text, "second");
+    let t = st.thread(&id).unwrap();
+    assert_eq!(t.items.len(), 2);
+    assert!(!t.carry.as_deref().unwrap().contains("second"));
+}
+
+#[test]
+fn tool_purpose_survives_updates_and_old_records_still_load() {
+    let mut items = Vec::new();
+    let purpose = "查看 ui.rs，定位停止按钮的绘制位置";
+    for update in [
+        serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"1","title":"read_file","kind":"read",
+            "rawInput":{"arguments":{"path":"/project/src/ui.rs","purpose":purpose}}}),
+        serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed"}),
+    ] {
+        let (_, event) = v9_core::acp::parse_update(&serde_json::json!({"sessionId":"s","update":update})).unwrap();
+        apply_update(&mut items, event);
+    }
+    let Item::Tool(tool) = &items[0] else { panic!() };
+    assert_eq!(tool.explanation(), purpose);
+    assert_eq!(tool.context.target.as_deref(), Some("ui.rs"));
+    assert_eq!(tool_summary(&[tool]), purpose);
+    let old: ToolItem = serde_json::from_str(r#"{"id":"2","title":"cargo test","kind":"execute","status":"completed","text":""}"#).unwrap();
+    assert_eq!(old.explanation(), crate::i18n::tr("Run tests to check for regressions"));
+}
+
+#[test]
+fn a_turn_that_only_worked_gets_a_summary() {
+    let tool = |kind: &str, status: &str| Item::Tool(ToolItem { context: Default::default(), id: "t".into(), title: "x".into(), kind: kind.into(), status: status.into(), text: String::new() });
+    let items = vec![Item::User("go".into()), tool("edit", "completed"), tool("execute", "failed")];
+    let s = turn_summary(&items).unwrap();
+    assert!(s.contains('1') && s.contains("failed") || s.contains('1'));
+    let mut with_reply = items.clone();
+    with_reply.push(Item::Agent("done".into()));
+    assert_eq!(turn_summary(&with_reply), None);
+    assert_eq!(turn_summary(&[Item::User("hi".into()), Item::Agent("hello".into())]), None);
+}
+
+#[test]
+fn streamed_text_merges_into_one_message() {
+    let (mut s, id) = state();
+    s.push_user(&id, "hello there");
+    for t in ["a", "b"] {
+        s.apply(Event::Update { thread: id.clone(), update: Update::AgentText(t.into()) });
+    }
+    let t = s.thread(&id).unwrap();
+    assert_eq!(t.title, "hello there");
+    assert!(t.busy);
+    assert_eq!(t.items, vec![Item::User("hello there".into()), Item::Agent("ab".into())]);
+    s.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
+    assert!(!s.thread(&id).unwrap().busy);
+}
+
+#[test]
+fn context_growth_is_counted_per_thread_and_per_day() {
+    let mut s = State::default();
+    let id = s.new_thread("c", None);
+    let report = |s: &mut State, used| s.apply(Event::Update { thread: id.clone(), update: Update::Usage { used, size: 200_000, limits: vec![] } });
+    report(&mut s, 1000);
+    report(&mut s, 3000);
+    report(&mut s, 500); // compaction adds nothing
+    report(&mut s, 900);
+    assert_eq!(s.thread(&id).unwrap().spent, 3400);
+    assert_eq!(s.today_tokens(), 3400);
+}
+
+#[test]
+fn the_user_can_mark_models_that_need_credits() {
+    use v9_core::acp::{parse_choices, ChoiceOption};
+    let (mut s, id) = state();
+    let opt = |v: &str, n: &str, credits| ChoiceOption { value: v.into(), name: n.into(), description: String::new(), credits };
+    assert!(!s.needs_credits(&opt("fable", "Fable 5.2", false)));
+    s.set_credit_model("fable", "Fable 5.2", true);
+    s.set_credit_model("fable", "Fable 5.2", true);
+    assert_eq!(s.credit_models, vec!["fable"]);
+    assert!(s.needs_credits(&opt("fable", "Fable 5.2", false)));
+    assert!(s.needs_credits(&opt("FABLE", "x", false)), "matches the id in any case");
+    s.set_credit_model("Haiku 5.5", "Haiku 5.5", true);
+    assert!(s.needs_credits(&opt("haiku", "haiku 5.5", false)), "a name typed by hand matches the name in any case");
+    assert!(s.needs_credits(&opt("x", "X", true)), "the agent's own mark counts");
+    s.set_credit_model("fable", "Fable 5.2", false);
+    assert_eq!(s.credit_models, vec!["Haiku 5.5"]);
+    let offered = parse_choices(&serde_json::json!({"configOptions": [{"id": "model", "category": "model", "currentValue": "a", "options": [{"value": "a", "name": "A"}]}]}));
+    s.apply(Event::Choices { thread: id.clone(), choices: offered.clone() });
+    s.apply(Event::Choices { thread: id, choices: offered });
+    assert_eq!(s.seen_models, vec![("a".to_string(), "A".to_string())]);
+}
+
+#[test]
+fn choices_follow_the_agent() {
+    use v9_core::acp::{parse_choices, Update};
+    let (mut s, id) = state();
+    let offered = parse_choices(&serde_json::json!({"modes": {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "Ask"}, {"id": "code", "name": "Code"}]}}));
+    s.apply(Event::Choices { thread: id.clone(), choices: offered });
+    s.apply(Event::ChoiceSet { thread: id.clone(), kind: ChoiceKind::Mode, value: "code".into() });
+    assert_eq!(s.thread(&id).unwrap().choices.mode.as_ref().unwrap().current, "code");
+    s.apply(Event::Update { thread: id.clone(), update: Update::CurrentMode("ask".into()) });
+    assert_eq!(s.thread(&id).unwrap().choices.mode.as_ref().unwrap().current, "ask");
+    assert!(s.thread(&id).unwrap().items.is_empty(), "a mode switch is not a message");
+    s.apply(Event::ChoiceFailed { thread: id.clone(), error: "nope".into() });
+    assert!(s.thread(&id).unwrap().items.is_empty());
+    assert_eq!(s.thread(&id).unwrap().alerts[0].text, "nope");
+}
+
+#[test]
+fn tool_calls_update_in_place() {
+    let (mut s, id) = state();
+    let call = ToolCall { context: Default::default(), id: "t1".into(), title: "Read".into(), kind: "read".into(), status: "in_progress".into(), text: String::new() };
+    s.apply(Event::Update { thread: id.clone(), update: Update::ToolCall(call) });
+    s.apply(Event::Update { thread: id.clone(), update: Update::AgentText("between".into()) });
+    s.apply(Event::Update { thread: id.clone(), update: Update::ToolCallUpdate { context: Default::default(), id: "t1".into(), title: None, status: Some("completed".into()), text: Some("ok".into()) } });
+    let items = &s.thread(&id).unwrap().items;
+    assert_eq!(items.len(), 2);
+    let Item::Tool(t) = &items[0] else { panic!() };
+    assert_eq!((t.status.as_str(), t.text.as_str(), t.title.as_str()), ("completed", "ok", "Read"));
+}
+
+#[test]
+fn switching_agent_hands_over_the_conversation() {
+    let mut s = State::default();
+    let id = s.new_thread("a", None);
+    s.push_user(&id, "hello");
+    assert!(!s.switch_connection(&id, "b"), "not while the agent is working");
+    s.thread_mut(&id).unwrap().busy = false;
+    assert!(s.switch_connection(&id, "b"));
+    let t = s.thread(&id).unwrap();
+    assert_eq!(t.connection, "b");
+    assert!(t.carry.as_deref().is_some_and(|c| c.contains("hello")));
+    assert!(!s.switch_connection(&id, "b"));
+}
+
+#[test]
+fn plans_replace_each_other() {
+    let (mut s, id) = state();
+    for status in ["pending", "completed"] {
+        let p = Update::Plan(vec![PlanEntry { content: "x".into(), status: status.into() }]);
+        s.apply(Event::Update { thread: id.clone(), update: p });
+    }
+    let plans: Vec<_> = s.thread(&id).unwrap().items.iter().filter(|i| matches!(i, Item::Plan(_))).collect();
+    assert_eq!(plans.len(), 1);
+}
+
+#[test]
+fn a_new_turn_gets_its_own_plan() {
+    let (mut s, id) = state();
+    let plan = |status: &str| Update::Plan(vec![PlanEntry { content: "x".into(), status: status.into() }]);
+    s.apply(Event::Update { thread: id.clone(), update: plan("completed") });
+    s.thread_mut(&id).unwrap().items.push(Item::User("next".into()));
+    s.apply(Event::Update { thread: id.clone(), update: plan("pending") });
+    let n = s.thread(&id).unwrap().items.iter().filter(|i| matches!(i, Item::Plan(_))).count();
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn failures_and_closes_leave_a_notice() {
+    let (mut s, id) = state();
+    s.thread_mut(&id).unwrap().connecting = true;
+    s.apply(Event::OpenFailed { thread: id.clone(), error: "401".into() });
+    assert_eq!(s.thread(&id).unwrap().alerts[0].text, "401");
+    s.apply(Event::Closed { thread: id.clone() });
+    assert_eq!(s.thread(&id).unwrap().alerts.len(), 1, "a thread that was never live reports nothing");
+    s.apply(Event::Opened { thread: id.clone(), session: "s".into(), restored: None });
+    s.apply(Event::Closed { thread: id.clone() });
+    let t = s.thread(&id).unwrap();
+    assert!(t.items.is_empty(), "a closed connection is an alert, not a line in the conversation");
+    assert_eq!((t.alerts[1].text.as_str(), t.alerts[1].count), ("The connection closed.", 1));
+    s.apply(Event::Opened { thread: id.clone(), session: "s".into(), restored: None });
+    s.apply(Event::Closed { thread: id.clone() });
+    assert_eq!(s.thread(&id).unwrap().alerts[1].count, 2, "the same problem again is counted");
+}
+
+#[test]
+fn deleting_things_cleans_up() {
+    let (mut s, id) = state();
+    let other = s.new_thread("c", None);
+    s.delete_thread(&other);
+    assert_eq!(s.selected.as_deref(), Some(id.as_str()));
+    s.delete_connection("c");
+    assert!(s.threads.is_empty() && s.selected.is_none());
+}
+
+#[test]
+fn checkpoints_dedupe_and_diffs_replace() {
+    let (mut s, id) = state();
+    let cp = CheckpointRow { id: "a".into(), label: "x".into(), time: 1 };
+    for _ in 0..2 {
+        s.apply(Event::CheckpointCreated { thread: id.clone(), checkpoint: cp.clone() });
+    }
+    assert_eq!(s.thread(&id).unwrap().checkpoints.len(), 1);
+    s.apply(Event::Diff { thread: id.clone(), result: Err("not a git repository".into()) });
+    assert!(matches!(s.thread(&id).unwrap().diff, Some(Err(_))));
+    s.apply(Event::Restored { thread: id.clone(), result: Ok("Restored 1 file.".into()) });
+    let t = s.thread(&id).unwrap();
+    assert!(t.diff.is_none());
+    assert_eq!(t.restore_note.as_deref(), Some("Restored 1 file."));
+}
+
+#[test]
+fn terminal_output_is_emulated_and_stale_ids_are_ignored() {
+    let (mut s, id) = state();
+    s.apply(Event::TermOpened { thread: id.clone(), id: "t1".into(), rows: 4, cols: 20, name: None });
+    s.apply(Event::TermOutput { thread: id.clone(), id: "t1".into(), data: b"hello\r\n\x1b[31mred\x1b[0m".to_vec() });
+    s.apply(Event::TermOutput { thread: id.clone(), id: "old".into(), data: b"ignored".to_vec() });
+    let term = &s.thread(&id).unwrap().terminals[0];
+    assert_eq!(term.parser.lock().unwrap().screen().contents(), "hello\nred");
+    s.apply(Event::TermExit { thread: id.clone(), id: "t1".into(), code: 2 });
+    assert_eq!(s.thread(&id).unwrap().terminals[0].exit, Some(2));
+    // a second shell is a second tab, and the newest is in front
+    s.apply(Event::TermOpened { thread: id.clone(), id: "t2".into(), rows: 4, cols: 20, name: None });
+    s.apply(Event::TermOutput { thread: id.clone(), id: "t2".into(), data: b"two".to_vec() });
+    let t = s.thread(&id).unwrap();
+    assert_eq!((t.terminals.len(), t.active_term.as_deref()), (2, Some("t2")));
+    assert_eq!(t.terminals[0].parser.lock().unwrap().screen().contents(), "hello\nred");
+    assert_eq!(t.terminals[1].parser.lock().unwrap().screen().contents(), "two");
+    s.apply(Event::TermFailed { thread: id.clone(), error: "no".into() });
+    assert_eq!(s.thread(&id).unwrap().terminal_error.as_deref(), Some("no"));
+}
+
+#[test]
+fn long_titles_are_cut() {
+    assert_eq!(title_from("   "), "New thread");
+    assert!(title_from(&"x".repeat(100)).ends_with('…'));
+}
+
+#[test]
+fn saving_rewrites_only_the_threads_that_changed() {
+    let (mut s, a) = state();
+    let b = s.new_thread("c", None);
+    s.push_user(&a, "first");
+    s.push_user(&b, "second");
+    let plain = |s: &State| serde_json::to_string(&s.clone()).unwrap(); // a copy has no cache: the reference
+    assert_eq!(serde_json::to_string(&s).unwrap(), plain(&s));
+    let cached = |s: &State, id: &str| s.thread(id).unwrap().saved.get(s.thread(id).unwrap()).unwrap();
+    let (a1, b1) = (cached(&s, &a), cached(&s, &b));
+
+    // nothing changed: the same JSON is reused, not made again
+    serde_json::to_string(&s).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a1, &cached(&s, &a)));
+
+    // a change to one thread is saved, and the other is left alone
+    s.push_user(&a, "third");
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.contains("third") && json.contains("second"));
+    assert_eq!(json, plain(&s));
+    assert!(!std::sync::Arc::ptr_eq(&a1, &cached(&s, &a)));
+    assert!(std::sync::Arc::ptr_eq(&b1, &cached(&s, &b)));
+
+    // events and removing a project change threads the same way
+    s.apply(Event::Update { thread: b.clone(), update: Update::AgentText("streamed".into()) });
+    assert!(serde_json::to_string(&s).unwrap().contains("streamed"));
+    s.projects.push(Project { id: "p".into(), name: "p".into(), ..Default::default() });
+    s.thread_mut(&a).unwrap().project = Some("p".into());
+    serde_json::to_string(&s).unwrap();
+    s.delete_project("p");
+    let json = serde_json::to_string(&s).unwrap();
+    assert_eq!(json, plain(&s));
+    assert!(!json.contains("\"project\":\"p\""));
+
+    // what is read back is what was written
+    let back: State = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.threads.len(), 2);
+    assert_eq!(back.thread(&b).unwrap().items, s.thread(&b).unwrap().items);
+}
+
+#[test]
+fn a_resized_terminal_gets_its_cut_lines_back() {
+    let t = Terminal::new("t1".into(), 5, 80);
+    t.feed(format!("{}\r\nend\r\n", "x".repeat(60)).as_bytes());
+    let mut p = t.parser.lock().unwrap();
+    t.reflow(&mut p, 5, 20);
+    // the long line wraps over three rows of 20, and is still one line
+    assert_eq!(p.screen().size().1.get(), 20);
+    assert!(p.screen().row_wrapped(0) && p.screen().row_wrapped(1) && !p.screen().row_wrapped(2));
+    assert_eq!(p.screen().contents(), format!("{}\nend", "x".repeat(60)));
+    t.reflow(&mut p, 5, 80);
+    assert_eq!(p.screen().contents(), format!("{}\nend", "x".repeat(60)));
+}

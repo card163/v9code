@@ -26,7 +26,7 @@ impl Lang {
 /// Anything that is not Chinese is English.
 pub fn from_locale(tag: &str) -> Lang {
     let lower = tag.trim().to_ascii_lowercase();
-    let primary = lower.split(|c| c == '-' || c == '_' || c == '.' || c == '@').next().unwrap_or("");
+    let primary = lower.split(['-', '_', '.', '@']).next().unwrap_or("");
     if primary == "zh" { Lang::Zh } else { Lang::En }
 }
 

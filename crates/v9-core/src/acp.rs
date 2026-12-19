@@ -147,7 +147,7 @@ fn parse_limits(meta: &Value) -> Vec<Limit> {
         .as_object()
         .map(|m| m.iter().filter_map(|(k, w)| Some(Limit { window: k.clone(), used: w["utilization"].as_f64()?, resets_at: w["resetsAt"].as_u64().unwrap_or(0) })).collect())
         .unwrap_or_default();
-    out.sort_by(|a, b| a.resets_at.cmp(&b.resets_at));
+    out.sort_by_key(|a| a.resets_at);
     out
 }
 
@@ -222,7 +222,7 @@ pub fn parse_update(params: &Value) -> Option<(String, Update)> {
             id: str_field(u, "toolCallId"),
             title: opt_str(u, "title"),
             status: opt_str(u, "status"),
-            text: u.get("content").map(|c| content_text(c)).filter(|t| !t.is_empty()),
+            text: u.get("content").map(content_text).filter(|t| !t.is_empty()),
         },
         "plan" => Update::Plan(
             u.get("entries")

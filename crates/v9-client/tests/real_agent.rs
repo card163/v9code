@@ -160,7 +160,7 @@ fn a_remote_proxy_opens_a_session_switches_choices_and_runs_a_shell() {
     backend.send(Cmd::TermInput { thread: thread.clone(), id, data: b"echo remote-$(hostname)-ok\n".to_vec() });
     pump(&backend, &mut state, |s| s.thread(&thread).unwrap().terminals.first().unwrap().parser.lock().unwrap().screen().contents().contains("-ok\n"));
     let screen = state.thread(&thread).unwrap().terminals.first().unwrap().parser.lock().unwrap().screen().contents();
-    println!("shell: {}", screen.lines().filter(|l| l.contains("remote-")).last().unwrap_or(""));
+    println!("shell: {}", screen.lines().rfind(|l| l.contains("remote-")).unwrap_or(""));
 
     backend.send(Cmd::Checkpoints { thread: thread.clone() });
     for i in &state.thread(&thread).unwrap().items {

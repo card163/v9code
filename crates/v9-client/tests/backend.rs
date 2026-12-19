@@ -320,7 +320,7 @@ fn an_agent_that_offers_no_choices_shows_none() {
     let (backend, mut state, thread, link) = setup(addr, TOKEN);
     state.thread_mut(&thread).unwrap().connecting = true;
     backend.send(Cmd::Open { thread: thread.clone(), link, cwd: "/tmp".into(), prompt: Some("echo:x".into()), images: vec![], resume: None });
-    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live && !s.thread(&thread).unwrap().busy && s.thread(&thread).unwrap().items.len() > 0);
+    pump(&backend, &mut state, |s| s.thread(&thread).unwrap().live && !s.thread(&thread).unwrap().busy && !s.thread(&thread).unwrap().items.is_empty());
     assert!(state.thread(&thread).unwrap().choices.is_empty());
 }
 

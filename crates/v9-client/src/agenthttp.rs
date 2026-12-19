@@ -279,9 +279,8 @@ mod tests {
         assert!(rt.block_on(http.handle(&json!({"url": "file:///etc/passwd"}))).is_err());
         let job = { let h = http.clone(); let u = url.clone(); rt.spawn(async move { h.handle(&json!({"url": u})).await }) };
         let asked = loop {
-            match rx.recv_timeout(Duration::from_secs(10)).expect("the user is asked first") {
-                Out::Event(Event::Permission { req, title, options, .. }) => break (req, title, options),
-                _ => {}
+            if let Out::Event(Event::Permission { req, title, options, .. }) = rx.recv_timeout(Duration::from_secs(10)).expect("the user is asked first") {
+                break (req, title, options);
             }
         };
         assert!(asked.1.starts_with("GET http://127.0.0.1") && asked.1.contains("your own machine"), "{}", asked.1);

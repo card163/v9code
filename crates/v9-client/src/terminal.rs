@@ -179,7 +179,7 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
     }
     let focused = resp.has_focus();
     ui.painter().rect_filled(rect, 0.0, bg);
-    let selection = accent.gamma_multiply(0.35);
+    let look = Look { bg, fg, selection: accent.gamma_multiply(0.35), dark, font };
 
     let mut parser = term.parser.lock().unwrap();
     let (cur_rows, cur_cols) = parser.screen().size();
@@ -188,57 +188,153 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         out.push(Out::Resize { cols, rows });
         view.anchor = None;
     }
-    let origin = rect.min + PAD;
-    let cell_at = |p: Pos2| -> Cell {
-        let v = p - origin;
-        (((v.y / cell.y).floor().max(0.0) as u16).min(rows - 1), ((v.x / cell.x).floor().max(0.0) as u16).min(cols - 1))
+    let grid = Grid { rect, origin: rect.min + PAD, cell, cols, rows };
+    let modes = Modes {
+        mode: parser.screen().mouse_protocol_mode(),
+        enc: parser.screen().mouse_protocol_encoding(),
+        bracketed: parser.screen().bracketed_paste(),
+        app_cursor: parser.screen().application_cursor(),
+        alt_screen: parser.screen().alternate_screen(),
     };
-    // line numbers of the visible rows, counted from the oldest line kept
-    let base = |parser: &vt100::Parser| parser.screen().scrollback_len() as i64 - parser.screen().scrollback() as i64;
-    let mode = parser.screen().mouse_protocol_mode();
-    let enc = parser.screen().mouse_protocol_encoding();
-    let bracketed = parser.screen().bracketed_paste();
-    let app_cursor = parser.screen().application_cursor();
-    let alt_screen = parser.screen().alternate_screen();
     let mods = ui.input(|i| i.modifiers);
-    let reporting = mode != MouseProtocolMode::None && !mods.shift;
-    let mut typed = false;
-
-    // ---- wheel: scrollback, arrows on the alternate screen, or reports for the program
-    if resp.hovered() {
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        view.wheel += dy / cell.y;
+    let reporting = modes.mode != MouseProtocolMode::None && !mods.shift;
+    let mut fr = Frame { term, resp, grid, modes, mods, reporting, focused, out, typed: false };
+    fr.wheel(ui, &mut view, &mut parser);
+    fr.pointer(ui, &mut view, &mut parser);
+    fr.keyboard(ui, &mut view, &mut parser);
+    if fr.typed {
+        view.anchor = None;
+        view.wheel = 0.0;
+        parser.screen_mut().set_scrollback(0);
     }
-    let steps = view.wheel.trunc() as i32;
-    if steps != 0 {
-        view.wheel -= steps as f32;
-        let n = steps.unsigned_abs() as usize;
-        let up = steps > 0;
-        if reporting {
-            let at = ui.input(|i| i.pointer.hover_pos()).map(&cell_at).unwrap_or((0, 0));
-            for _ in 0..n.min(10) {
-                if let Some(b) = mouse_bytes(enc, if up { 64 } else { 65 }, at, mods, false) {
-                    out.push(Out::Input(b));
+    paint(ui, &fr, &view, parser.screen(), &look);
+    drop(parser);
+    fr.exit_note(ui, fg);
+    ui.data_mut(|d| d.insert_temp(state_id, view));
+    fr.out
+}
+
+/// Where the grid is on screen and how to find a cell in it.
+#[derive(Clone, Copy)]
+struct Grid {
+    rect: Rect,
+    /// The top left of the first cell.
+    origin: Pos2,
+    /// The size of one cell.
+    cell: Vec2,
+    cols: u16,
+    rows: u16,
+}
+
+impl Grid {
+    fn cell_at(&self, p: Pos2) -> Cell {
+        let v = p - self.origin;
+        (((v.y / self.cell.y).floor().max(0.0) as u16).min(self.rows - 1), ((v.x / self.cell.x).floor().max(0.0) as u16).min(self.cols - 1))
+    }
+}
+
+/// What the program in the shell has asked for.
+#[derive(Clone, Copy)]
+struct Modes {
+    mode: MouseProtocolMode,
+    enc: MouseProtocolEncoding,
+    bracketed: bool,
+    app_cursor: bool,
+    alt_screen: bool,
+}
+
+/// The colours and the font of the view.
+struct Look {
+    bg: Color32,
+    fg: Color32,
+    selection: Color32,
+    dark: bool,
+    font: egui::FontId,
+}
+
+/// What the parts of one frame of the view share, and what they have found out so far.
+struct Frame<'a> {
+    term: &'a Terminal,
+    resp: egui::Response,
+    grid: Grid,
+    modes: Modes,
+    mods: egui::Modifiers,
+    /// The program wants mouse reports (and Shift is not held to select anyway).
+    reporting: bool,
+    focused: bool,
+    /// What goes to the shell.
+    out: Vec<Out>,
+    /// Something was typed or pasted: the view goes back to the bottom.
+    typed: bool,
+}
+
+/// Line numbers of the visible rows are counted from the oldest line kept.
+fn base_line(parser: &vt100::Parser) -> i64 {
+    parser.screen().scrollback_len() as i64 - parser.screen().scrollback() as i64
+}
+
+/// A place in the grid as a place in the text.
+fn abs_cell(parser: &vt100::Parser, c: Cell) -> Abs {
+    (base_line(parser) + c.0 as i64, c.1)
+}
+
+impl Frame<'_> {
+    /// The wheel: scrollback, arrows on the alternate screen, or reports for the program.
+    fn wheel(&mut self, ui: &mut egui::Ui, view: &mut View, parser: &mut vt100::Parser) {
+        let (grid, resp, mods, reporting) = (self.grid, &self.resp, self.mods, self.reporting);
+        let Modes { enc, app_cursor, alt_screen, .. } = self.modes;
+        let cell = grid.cell;
+        let cell_at = |p: Pos2| grid.cell_at(p);
+        if resp.hovered() {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            view.wheel += dy / cell.y;
+        }
+        let steps = view.wheel.trunc() as i32;
+        if steps != 0 {
+            view.wheel -= steps as f32;
+            let n = steps.unsigned_abs() as usize;
+            let up = steps > 0;
+            if reporting {
+                let at = ui.input(|i| i.pointer.hover_pos()).map(&cell_at).unwrap_or((0, 0));
+                for _ in 0..n.min(10) {
+                    if let Some(b) = mouse_bytes(enc, if up { 64 } else { 65 }, at, mods, false) {
+                        self.out.push(Out::Input(b));
+                    }
                 }
+            } else if alt_screen {
+                let key: &[u8] = match (up, app_cursor) {
+                    (true, true) => b"\x1bOA",
+                    (true, false) => b"\x1b[A",
+                    (false, true) => b"\x1bOB",
+                    (false, false) => b"\x1b[B",
+                };
+                self.out.push(Out::Input(key.repeat(n.min(10))));
+            } else {
+                let cur = parser.screen().scrollback();
+                let next = if up { cur + n } else { cur.saturating_sub(n) };
+                parser.screen_mut().set_scrollback(next);
             }
-        } else if alt_screen {
-            let key: &[u8] = match (up, app_cursor) {
-                (true, true) => b"\x1bOA",
-                (true, false) => b"\x1b[A",
-                (false, true) => b"\x1bOB",
-                (false, false) => b"\x1b[B",
-            };
-            out.push(Out::Input(key.repeat(n.min(10))));
-        } else {
-            let cur = parser.screen().scrollback();
-            let next = if up { cur + n } else { cur.saturating_sub(n) };
-            parser.screen_mut().set_scrollback(next);
         }
     }
 
-    // ---- pointer: reports for the program, or selection
-    let pointer = ui.input(|i| i.pointer.interact_pos());
-    if reporting {
+    /// The pointer: reports for the program, or a selection and its menu.
+    fn pointer(&mut self, ui: &mut egui::Ui, view: &mut View, parser: &mut vt100::Parser) {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if self.reporting {
+            self.report_mouse(ui, view, pointer);
+        } else {
+            view.held = None;
+            self.select_with_mouse(ui, view, parser, pointer);
+            self.context_menu(ui, view, parser);
+        }
+    }
+
+    /// The buttons and the motion of the mouse as reports for a full-screen program.
+    fn report_mouse(&mut self, ui: &mut egui::Ui, view: &mut View, pointer: Option<Pos2>) {
+        let (grid, resp, mods) = (self.grid, &self.resp, self.mods);
+        let Modes { mode, enc, .. } = self.modes;
+        let rect = grid.rect;
+        let cell_at = |p: Pos2| grid.cell_at(p);
         let events = ui.input(|i| i.events.clone());
         for e in events {
             if let Event::PointerButton { pos, button, pressed, modifiers, .. } = e {
@@ -251,11 +347,11 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
                 if pressed && rect.contains(pos) {
                     resp.request_focus();
                     view.held = Some((b, cell_at(pos)));
-                    out.extend(mouse_bytes(enc, b, cell_at(pos), modifiers, false).map(Out::Input));
+                    self.out.extend(mouse_bytes(enc, b, cell_at(pos), modifiers, false).map(Out::Input));
                 } else if !pressed && view.held.is_some_and(|(hb, _)| hb == b) {
                     view.held = None;
                     if mode != MouseProtocolMode::Press {
-                        out.extend(mouse_bytes(enc, b, cell_at(pos), modifiers, true).map(Out::Input));
+                        self.out.extend(mouse_bytes(enc, b, cell_at(pos), modifiers, true).map(Out::Input));
                     }
                 }
             }
@@ -264,16 +360,22 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
             let now = cell_at(p);
             if now != last && matches!(mode, MouseProtocolMode::ButtonMotion | MouseProtocolMode::AnyMotion) {
                 view.held = Some((b, now));
-                out.extend(mouse_bytes(enc, b + 32, now, mods, false).map(Out::Input));
+                self.out.extend(mouse_bytes(enc, b + 32, now, mods, false).map(Out::Input));
             }
         }
-    } else {
+    }
+
+    /// Drag, double click (a word) and triple click (a line) select; a click lets go.
+    fn select_with_mouse(&mut self, ui: &mut egui::Ui, view: &mut View, parser: &mut vt100::Parser, pointer: Option<Pos2>) {
+        let (grid, resp) = (self.grid, &self.resp);
+        let (rect, cell, cols) = (grid.rect, grid.cell, grid.cols);
+        let cell_at = |p: Pos2| grid.cell_at(p);
+        let abs = abs_cell;
         view.held = None;
-        let abs = |parser: &vt100::Parser, c: Cell| -> Abs { (base(parser) + c.0 as i64, c.1) };
         if resp.drag_started_by(PointerButton::Primary) {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-                view.anchor = Some(abs(&parser, cell_at(p)));
-                view.head = abs(&parser, cell_at(p));
+                view.anchor = Some(abs(parser, cell_at(p)));
+                view.head = abs(parser, cell_at(p));
             }
         } else if resp.dragged_by(PointerButton::Primary) {
             if let Some(p) = pointer {
@@ -285,23 +387,30 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
                     parser.screen_mut().set_scrollback(if over_top > 0.0 { cur + n } else { cur.saturating_sub(n) });
                     ui.ctx().request_repaint();
                 }
-                view.head = abs(&parser, cell_at(p));
+                view.head = abs(parser, cell_at(p));
             }
         } else if resp.triple_clicked() {
             if let Some(p) = pointer {
-                let r = abs(&parser, cell_at(p)).0;
+                let r = abs(parser, cell_at(p)).0;
                 view.anchor = Some((r, 0));
                 view.head = (r, cols - 1);
             }
         } else if resp.double_clicked() {
             if let Some(p) = pointer {
                 let (a, b) = word_at(parser.screen(), cell_at(p));
-                view.anchor = Some(abs(&parser, a));
-                view.head = abs(&parser, b);
+                view.anchor = Some(abs(parser, a));
+                view.head = abs(parser, b);
             }
         } else if resp.clicked() {
             view.anchor = None;
         }
+    }
+
+    /// The right-click menu: copy, paste, select all, clear.
+    fn context_menu(&mut self, ui: &mut egui::Ui, view: &mut View, parser: &mut vt100::Parser) {
+        let (resp, term) = (&self.resp, self.term);
+        let (rows, cols) = (self.grid.rows, self.grid.cols);
+        let bracketed = self.modes.bracketed;
         // the right-click menu
         let mut menu = None;
         resp.context_menu(|ui| {
@@ -326,13 +435,13 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
         match menu {
             Some("copy") => {
                 if let Some(sel) = view.selection() {
-                    ui.ctx().copy_text(history_text(&mut parser, sel));
+                    ui.ctx().copy_text(history_text(parser, sel));
                 }
             }
             Some("paste") => {
                 if let Some(t) = clipboard_text() {
-                    out.push(Out::Input(paste_bytes(&t, bracketed)));
-                    typed = true;
+                    self.out.push(Out::Input(paste_bytes(&t, bracketed)));
+                    self.typed = true;
                 }
             }
             Some("all") => {
@@ -340,269 +449,327 @@ pub fn show(ui: &mut egui::Ui, term: &Terminal, bg: Color32, fg: Color32, accent
                 view.head = (parser.screen().scrollback_len() as i64 + rows as i64 - 1, cols - 1);
             }
             Some("clear") => {
-                out.push(Out::Input(vec![0x0c]));
-                typed = true;
+                self.out.push(Out::Input(vec![0x0c]));
+                self.typed = true;
             }
             _ => {}
         }
     }
 
-    // ---- keyboard, text, IME and clipboard
-    if term.exit.is_none() && focused {
-        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
-        let events = ui.input_mut(|i| std::mem::take(&mut i.events));
-        let mut keep = Vec::new();
-        let mut copy_now = false;
-        // Option+letter is Meta (ESC letter) for the shell: the character macOS composes (Option+B is a
-        // "∫") must not be typed as well
-        let meta_letter = cfg!(target_os = "macos")
-            && events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if modifiers.alt && !modifiers.ctrl && !modifiers.mac_cmd && termview::is_letter(*key)));
-        for e in events {
-            match &e {
-                Event::Text(_) if meta_letter => {}
-                Event::Text(s) => {
-                    out.push(Out::Input(s.clone().into_bytes()));
-                    typed = true;
-                }
-                Event::Ime(egui::ImeEvent::Commit(s)) => {
-                    view.preedit.clear();
-                    out.push(Out::Input(s.clone().into_bytes()));
-                    typed = true;
-                }
-                Event::Ime(egui::ImeEvent::Preedit { text, .. }) => view.preedit = text.clone(),
-                Event::Paste(s) => {
-                    out.push(Out::Input(paste_bytes(s, bracketed)));
-                    typed = true;
-                }
-                // egui-winit turns Cmd+C / Ctrl+C / Ctrl+X into these and sends no key event for them
-                Event::Copy => {
-                    if view.anchor.is_some() {
-                        copy_now = true;
-                    } else if !cfg!(target_os = "macos") {
-                        // nothing selected: Ctrl+C is the interrupt
-                        out.push(Out::Input(vec![0x03]));
-                        typed = true;
+    /// Keyboard, text, IME and clipboard: bytes for the shell, and the copying and selecting the
+    /// platform expects.
+    fn keyboard(&mut self, ui: &mut egui::Ui, view: &mut View, parser: &mut vt100::Parser) {
+        let (term, resp, focused) = (self.term, &self.resp, self.focused);
+        let (grid, bracketed, app_cursor) = (self.grid, self.modes.bracketed, self.modes.app_cursor);
+        let (rect, origin, cell, rows, cols) = (grid.rect, grid.origin, grid.cell, grid.rows, grid.cols);
+        if term.exit.is_none() && focused {
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+            let events = ui.input_mut(|i| std::mem::take(&mut i.events));
+            let mut keep = Vec::new();
+            let mut copy_now = false;
+            // Option+letter is Meta (ESC letter) for the shell: the character macOS composes (Option+B is a
+            // "∫") must not be typed as well
+            let meta_letter = cfg!(target_os = "macos")
+                && events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if modifiers.alt && !modifiers.ctrl && !modifiers.mac_cmd && termview::is_letter(*key)));
+            for e in events {
+                match &e {
+                    Event::Text(_) if meta_letter => {}
+                    Event::Text(s) => {
+                        self.out.push(Out::Input(s.clone().into_bytes()));
+                        self.typed = true;
                     }
-                }
-                Event::Cut => {
-                    if !cfg!(target_os = "macos") {
-                        out.push(Out::Input(vec![0x18]));
-                        typed = true;
+                    Event::Ime(egui::ImeEvent::Commit(s)) => {
+                        view.preedit.clear();
+                        self.out.push(Out::Input(s.clone().into_bytes()));
+                        self.typed = true;
                     }
-                }
-                Event::Key { key, pressed: true, modifiers, .. } => {
-                    let has_sel = view.anchor.is_some();
-                    let is_mac = cfg!(target_os = "macos");
-                    if *key == Key::C && modifiers.command && (is_mac || modifiers.shift || has_sel) {
-                        copy_now = true;
-                    } else if is_mac && modifiers.mac_cmd && *key == Key::A {
-                        view.anchor = Some((0, 0));
-                        view.head = (parser.screen().scrollback_len() as i64 + rows as i64 - 1, cols - 1);
-                    } else if is_mac && modifiers.mac_cmd && *key == Key::K {
-                        // clear: the shell redraws its prompt at the top
-                        out.push(Out::Input(vec![0x0c]));
-                        typed = true;
-                    } else if (*key == Key::V && modifiers.command) || (*key == Key::Insert && modifiers.shift) {
-                        // the Paste event that comes with it does the work; ^V would paste twice
-                    } else if modifiers.ctrl && modifiers.alt && !is_mac {
-                        // AltGr: the character comes as Text
-                    } else {
-                        match termview::key_bytes(*key, *modifiers, app_cursor) {
-                            Some(b) => {
-                                out.push(Out::Input(b));
-                                typed = true;
+                    Event::Ime(egui::ImeEvent::Preedit { text, .. }) => view.preedit = text.clone(),
+                    Event::Paste(s) => {
+                        self.out.push(Out::Input(paste_bytes(s, bracketed)));
+                        self.typed = true;
+                    }
+                    // egui-winit turns Cmd+C / Ctrl+C / Ctrl+X into these and sends no key event for them
+                    Event::Copy => {
+                        if view.anchor.is_some() {
+                            copy_now = true;
+                        } else if !cfg!(target_os = "macos") {
+                            // nothing selected: Ctrl+C is the interrupt
+                            self.out.push(Out::Input(vec![0x03]));
+                            self.typed = true;
+                        }
+                    }
+                    Event::Cut => {
+                        if !cfg!(target_os = "macos") {
+                            self.out.push(Out::Input(vec![0x18]));
+                            self.typed = true;
+                        }
+                    }
+                    Event::Key { key, pressed: true, modifiers, .. } => {
+                        let has_sel = view.anchor.is_some();
+                        let is_mac = cfg!(target_os = "macos");
+                        if *key == Key::C && modifiers.command && (is_mac || modifiers.shift || has_sel) {
+                            copy_now = true;
+                        } else if is_mac && modifiers.mac_cmd && *key == Key::A {
+                            view.anchor = Some((0, 0));
+                            view.head = (parser.screen().scrollback_len() as i64 + rows as i64 - 1, cols - 1);
+                        } else if is_mac && modifiers.mac_cmd && *key == Key::K {
+                            // clear: the shell redraws its prompt at the top
+                            self.out.push(Out::Input(vec![0x0c]));
+                            self.typed = true;
+                        } else if (*key == Key::V && modifiers.command) || (*key == Key::Insert && modifiers.shift) {
+                            // the Paste event that comes with it does the work; ^V would paste twice
+                        } else if modifiers.ctrl && modifiers.alt && !is_mac {
+                            // AltGr: the character comes as Text
+                        } else {
+                            match termview::key_bytes(*key, *modifiers, app_cursor) {
+                                Some(b) => {
+                                    self.out.push(Out::Input(b));
+                                    self.typed = true;
+                                }
+                                None => keep.push(e.clone()),
                             }
-                            None => keep.push(e.clone()),
+                        }
+                    }
+                    Event::Key { pressed: false, .. } => {}
+                    _ => keep.push(e.clone()),
+                }
+            }
+            ui.input_mut(|i| i.events = keep);
+            if copy_now {
+                if let Some(sel) = view.selection() {
+                    ui.ctx().copy_text(history_text(parser, sel));
+                }
+            }
+            // where the IME candidate window goes
+            let (cr, cc) = parser.screen().cursor_position();
+            let caret = Rect::from_min_size(origin + egui::vec2(cc as f32 * cell.x, cr as f32 * cell.y), cell);
+            ui.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput { purpose: egui::IMEPurpose::Terminal, rect, cursor_rect: caret, should_interrupt_composition: false })
+            });
+        }
+    }
+
+    /// "exited (code)" and a Restart button in the corner of a shell that has ended.
+    fn exit_note(&mut self, ui: &mut egui::Ui, fg: Color32) {
+        if let Some(code) = self.term.exit {
+            let note = Rect::from_min_size(self.grid.rect.right_top() + egui::vec2(-230.0, 6.0), Vec2::new(224.0, 26.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(note), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("exited ({code})")).color(fg.gamma_multiply(0.6)));
+                    if ui.small_button(crate::i18n::tr("Restart")).clicked() {
+                        self.out.push(Out::Restart);
+                    }
+                });
+            });
+        }
+    }
+}
+
+/// One frame of the screen, to paint: the painter, where things are, and what is selected.
+struct Scene<'a> {
+    painter: egui::Painter,
+    grid: Grid,
+    screen: &'a vt100::Screen,
+    look: &'a Look,
+    focused: bool,
+    /// The line number (from the oldest kept) of the first visible row.
+    first_line: i64,
+    sel: Option<(Abs, Abs)>,
+    /// Where the cursor is drawn, when it is drawn at all.
+    cursor: Option<Cell>,
+    /// The cursor is a block (not an underline or a bar).
+    block: bool,
+    pixels_per_point: f32,
+}
+
+/// Paints the screen: the cells, the cursor (with the IME's text at it), the scrollbar.
+fn paint(ui: &egui::Ui, fr: &Frame, view: &View, screen: &vt100::Screen, look: &Look) {
+    let scrolled = screen.scrollback();
+    let scene = Scene {
+        painter: ui.painter_at(fr.grid.rect),
+        grid: fr.grid,
+        screen,
+        look,
+        focused: fr.focused,
+        first_line: screen.scrollback_len() as i64 - scrolled as i64,
+        sel: view.selection(),
+        cursor: (scrolled == 0 && !screen.hide_cursor() && fr.term.exit.is_none()).then(|| screen.cursor_position()),
+        block: !matches!(
+            screen.cursor_style(),
+            vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline | vt100::CursorStyle::BlinkVerticalBar | vt100::CursorStyle::SteadyVerticalBar
+        ),
+        pixels_per_point: ui.ctx().pixels_per_point(),
+    };
+    scene.cells();
+    scene.cursor_mark(&view.preedit);
+    scene.scrollbar();
+}
+
+impl Scene<'_> {
+    /// The cells row by row, in runs rather than one by one so a full screen stays cheap, with the
+    /// selection over them.
+    fn cells(&self) {
+        let Scene { painter, grid, screen, focused, first_line, sel, cursor, block, .. } = self;
+        let (focused, first_line, sel, cursor, block) = (*focused, *first_line, *sel, *cursor, *block);
+        let Grid { origin, cell, cols, rows, .. } = *grid;
+        let (bg, fg, selection, dark) = (self.look.bg, self.look.fg, self.look.selection, self.look.dark);
+        let font = &self.look.font;
+        let color_of = |c: vt100::Color, default: Color32| match c {
+            vt100::Color::Default => default,
+            vt100::Color::Idx(n) => termview::indexed(n, dark),
+            vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+        };
+        // glyphs and fills sit on whole physical pixels: fractional offsets blur the text and leave seams
+        let ppp = self.pixels_per_point;
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        for row in 0..rows.min(screen.size().0.get()) {
+            let y = snap(origin.y + row as f32 * cell.y);
+            let row_h = snap(origin.y + (row + 1) as f32 * cell.y) - y;
+            // background runs and the text runs of this row
+            let mut bg_run: Option<(u16, u16, Color32)> = None;
+            let mut text_run: Option<(u16, String, Color32, bool, bool)> = None;
+            let flush_bg = |run: &mut Option<(u16, u16, Color32)>| {
+                if let Some((a, b, c)) = run.take() {
+                    let (x0, x1) = (snap(origin.x + a as f32 * cell.x), snap(origin.x + b as f32 * cell.x));
+                    painter.rect_filled(Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, row_h)), 0.0, c);
+                }
+            };
+            let flush_text = |run: &mut Option<(u16, String, Color32, bool, bool)>| {
+                if let Some((a, s, c, underline, bold)) = run.take() {
+                    let pos = Pos2::new(snap(origin.x + a as f32 * cell.x), y);
+                    painter.text(pos, egui::Align2::LEFT_TOP, &s, font.clone(), c);
+                    if bold {
+                        // the font has one weight: a second pass a hair to the right thickens it
+                        painter.text(pos + egui::vec2(0.6, 0.0), egui::Align2::LEFT_TOP, &s, font.clone(), c);
+                    }
+                    if underline {
+                        let w = s.chars().count() as f32 * cell.x;
+                        painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(w, cell.y - 1.0)], (1.0, c));
+                    }
+                }
+            };
+            let mut col = 0u16;
+            while col < cols.min(screen.size().1.get()) {
+                let Some(c) = screen.cell(row, col) else {
+                    col += 1;
+                    continue;
+                };
+                if c.is_wide_continuation() {
+                    col += 1;
+                    continue;
+                }
+                let width = if c.is_wide() { 2 } else { 1 };
+                let (mut f, mut b) = (color_of(c.fgcolor(), fg), color_of(c.bgcolor(), bg));
+                if c.bold() {
+                    if let vt100::Color::Idx(n @ 0..=7) = c.fgcolor() {
+                        f = termview::indexed(n + 8, dark);
+                    }
+                }
+                if c.inverse() {
+                    std::mem::swap(&mut f, &mut b);
+                }
+                if c.dim() {
+                    f = f.lerp_to_gamma(b, 0.45);
+                }
+                let is_cursor = focused && block && cursor == Some((row, col));
+                if is_cursor {
+                    (f, b) = (bg, fg);
+                }
+                if b != bg {
+                    match &mut bg_run {
+                        Some((_, end, color)) if *color == b && *end == col => *end = col + width,
+                        _ => {
+                            flush_bg(&mut bg_run);
+                            bg_run = Some((col, col + width, b));
+                        }
+                    }
+                } else {
+                    flush_bg(&mut bg_run);
+                }
+                let ch = if c.has_contents() { c.contents() } else { " " };
+                let simple = !c.is_wide() && ch.len() == 1 && !is_cursor;
+                if simple {
+                    match &mut text_run {
+                        Some((start, s, color, ul, bd)) if *color == f && *ul == c.underline() && *bd == c.bold() && *start as usize + s.chars().count() == col as usize => s.push_str(ch),
+                        _ => {
+                            flush_text(&mut text_run);
+                            text_run = Some((col, ch.to_string(), f, c.underline(), c.bold()));
+                        }
+                    }
+                } else {
+                    flush_text(&mut text_run);
+                    if ch != " " {
+                        let pos = Pos2::new(snap(origin.x + col as f32 * cell.x), y);
+                        painter.text(pos, egui::Align2::LEFT_TOP, ch, font.clone(), f);
+                        if c.bold() {
+                            painter.text(pos + egui::vec2(0.6, 0.0), egui::Align2::LEFT_TOP, ch, font.clone(), f);
+                        }
+                        if c.underline() {
+                            painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(cell.x * width as f32, cell.y - 1.0)], (1.0, f));
                         }
                     }
                 }
-                Event::Key { pressed: false, .. } => {}
-                _ => keep.push(e.clone()),
+                col += width;
+            }
+            flush_bg(&mut bg_run);
+            flush_text(&mut text_run);
+            // selection over the row
+            if let Some((a, b)) = sel {
+                let line = first_line + row as i64;
+                if line >= a.0 && line <= b.0 {
+                    let from = if line == a.0 { a.1 } else { 0 };
+                    let to = if line == b.0 { b.1 } else { cols - 1 };
+                    painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(origin.x + from as f32 * cell.x, y), Vec2::new((to + 1 - from.min(to + 1)) as f32 * cell.x, cell.y)),
+                        0.0,
+                        selection,
+                    );
+                }
             }
         }
-        ui.input_mut(|i| i.events = keep);
-        if copy_now {
-            if let Some(sel) = view.selection() {
-                ui.ctx().copy_text(history_text(&mut parser, sel));
-            }
-        }
-        // where the IME candidate window goes
-        let (cr, cc) = parser.screen().cursor_position();
-        let caret = Rect::from_min_size(origin + egui::vec2(cc as f32 * cell.x, cr as f32 * cell.y), cell);
-        ui.output_mut(|o| {
-            o.ime = Some(egui::output::IMEOutput { purpose: egui::IMEPurpose::Terminal, rect, cursor_rect: caret, should_interrupt_composition: false })
-        });
-    }
-    if typed {
-        view.anchor = None;
-        view.wheel = 0.0;
-        parser.screen_mut().set_scrollback(0);
     }
 
-    // ---- paint
-    let screen = parser.screen();
-    let painter = ui.painter_at(rect);
-    let scrolled = screen.scrollback();
-    let first_line = screen.scrollback_len() as i64 - scrolled as i64;
-    let sel = view.selection();
-    let cursor = (scrolled == 0 && !screen.hide_cursor() && term.exit.is_none()).then(|| screen.cursor_position());
-    let block = !matches!(
-        screen.cursor_style(),
-        vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline | vt100::CursorStyle::BlinkVerticalBar | vt100::CursorStyle::SteadyVerticalBar
-    );
-    let color_of = |c: vt100::Color, default: Color32| match c {
-        vt100::Color::Default => default,
-        vt100::Color::Idx(n) => termview::indexed(n, dark),
-        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
-    };
-    // glyphs and fills sit on whole physical pixels: fractional offsets blur the text and leave seams
-    let ppp = ui.ctx().pixels_per_point();
-    let snap = |v: f32| (v * ppp).round() / ppp;
-    for row in 0..rows.min(screen.size().0.get()) {
-        let y = snap(origin.y + row as f32 * cell.y);
-        let row_h = snap(origin.y + (row + 1) as f32 * cell.y) - y;
-        // background runs and the text runs of this row
-        let mut bg_run: Option<(u16, u16, Color32)> = None;
-        let mut text_run: Option<(u16, String, Color32, bool, bool)> = None;
-        let flush_bg = |run: &mut Option<(u16, u16, Color32)>| {
-            if let Some((a, b, c)) = run.take() {
-                let (x0, x1) = (snap(origin.x + a as f32 * cell.x), snap(origin.x + b as f32 * cell.x));
-                painter.rect_filled(Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, row_h)), 0.0, c);
+    /// The cursor as a block (outlined when the view has no focus), an underline or a bar, and
+    /// the text the IME is composing at it.
+    fn cursor_mark(&self, preedit: &str) {
+        let Scene { painter, grid, screen, focused, cursor, block, .. } = self;
+        let (focused, cursor, block) = (*focused, *cursor, *block);
+        let Grid { origin, cell, .. } = *grid;
+        let (bg, fg) = (self.look.bg, self.look.fg);
+        let font = &self.look.font;
+        if let Some((cr, cc)) = cursor {
+            let pos = origin + egui::vec2(cc as f32 * cell.x, cr as f32 * cell.y);
+            let c = fg;
+            if !focused && block {
+                painter.rect_stroke(Rect::from_min_size(pos, cell), 0.0, (1.0, c), egui::StrokeKind::Inside);
+            } else if !block {
+                let underline = matches!(screen.cursor_style(), vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline);
+                let r = if underline { Rect::from_min_size(pos + egui::vec2(0.0, cell.y - 2.0), Vec2::new(cell.x, 2.0)) } else { Rect::from_min_size(pos, Vec2::new(2.0, cell.y)) };
+                painter.rect_filled(r, 0.0, c);
             }
-        };
-        let flush_text = |run: &mut Option<(u16, String, Color32, bool, bool)>| {
-            if let Some((a, s, c, underline, bold)) = run.take() {
-                let pos = Pos2::new(snap(origin.x + a as f32 * cell.x), y);
-                painter.text(pos, egui::Align2::LEFT_TOP, &s, font.clone(), c);
-                if bold {
-                    // the font has one weight: a second pass a hair to the right thickens it
-                    painter.text(pos + egui::vec2(0.6, 0.0), egui::Align2::LEFT_TOP, &s, font.clone(), c);
-                }
-                if underline {
-                    let w = s.chars().count() as f32 * cell.x;
-                    painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(w, cell.y - 1.0)], (1.0, c));
-                }
-            }
-        };
-        let mut col = 0u16;
-        while col < cols.min(screen.size().1.get()) {
-            let Some(c) = screen.cell(row, col) else {
-                col += 1;
-                continue;
-            };
-            if c.is_wide_continuation() {
-                col += 1;
-                continue;
-            }
-            let width = if c.is_wide() { 2 } else { 1 };
-            let (mut f, mut b) = (color_of(c.fgcolor(), fg), color_of(c.bgcolor(), bg));
-            if c.bold() {
-                if let vt100::Color::Idx(n @ 0..=7) = c.fgcolor() {
-                    f = termview::indexed(n + 8, dark);
-                }
-            }
-            if c.inverse() {
-                std::mem::swap(&mut f, &mut b);
-            }
-            if c.dim() {
-                f = f.lerp_to_gamma(b, 0.45);
-            }
-            let is_cursor = focused && block && cursor == Some((row, col));
-            if is_cursor {
-                (f, b) = (bg, fg);
-            }
-            if b != bg {
-                match &mut bg_run {
-                    Some((_, end, color)) if *color == b && *end == col => *end = col + width,
-                    _ => {
-                        flush_bg(&mut bg_run);
-                        bg_run = Some((col, col + width, b));
-                    }
-                }
-            } else {
-                flush_bg(&mut bg_run);
-            }
-            let ch = if c.has_contents() { c.contents() } else { " " };
-            let simple = !c.is_wide() && ch.len() == 1 && !is_cursor;
-            if simple {
-                match &mut text_run {
-                    Some((start, s, color, ul, bd)) if *color == f && *ul == c.underline() && *bd == c.bold() && *start as usize + s.chars().count() == col as usize => s.push_str(ch),
-                    _ => {
-                        flush_text(&mut text_run);
-                        text_run = Some((col, ch.to_string(), f, c.underline(), c.bold()));
-                    }
-                }
-            } else {
-                flush_text(&mut text_run);
-                if ch != " " {
-                    let pos = Pos2::new(snap(origin.x + col as f32 * cell.x), y);
-                    painter.text(pos, egui::Align2::LEFT_TOP, ch, font.clone(), f);
-                    if c.bold() {
-                        painter.text(pos + egui::vec2(0.6, 0.0), egui::Align2::LEFT_TOP, ch, font.clone(), f);
-                    }
-                    if c.underline() {
-                        painter.line_segment([pos + egui::vec2(0.0, cell.y - 1.0), pos + egui::vec2(cell.x * width as f32, cell.y - 1.0)], (1.0, f));
-                    }
-                }
-            }
-            col += width;
-        }
-        flush_bg(&mut bg_run);
-        flush_text(&mut text_run);
-        // selection over the row
-        if let Some((a, b)) = sel {
-            let line = first_line + row as i64;
-            if line >= a.0 && line <= b.0 {
-                let from = if line == a.0 { a.1 } else { 0 };
-                let to = if line == b.0 { b.1 } else { cols - 1 };
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(origin.x + from as f32 * cell.x, y), Vec2::new((to + 1 - from.min(to + 1)) as f32 * cell.x, cell.y)),
-                    0.0,
-                    selection,
-                );
+            if !preedit.is_empty() {
+                let galley = painter.layout_no_wrap(preedit.to_string(), font.clone(), fg);
+                let r = Rect::from_min_size(pos, galley.size());
+                painter.rect_filled(r, 0.0, bg.lerp_to_gamma(fg, 0.12));
+                painter.galley(pos, galley, fg);
+                painter.line_segment([r.left_bottom(), r.right_bottom()], (1.0, fg));
             }
         }
     }
-    if let Some((cr, cc)) = cursor {
-        let pos = origin + egui::vec2(cc as f32 * cell.x, cr as f32 * cell.y);
-        let c = fg;
-        if !focused && block {
-            painter.rect_stroke(Rect::from_min_size(pos, cell), 0.0, (1.0, c), egui::StrokeKind::Inside);
-        } else if !block {
-            let underline = matches!(screen.cursor_style(), vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline);
-            let r = if underline { Rect::from_min_size(pos + egui::vec2(0.0, cell.y - 2.0), Vec2::new(cell.x, 2.0)) } else { Rect::from_min_size(pos, Vec2::new(2.0, cell.y)) };
-            painter.rect_filled(r, 0.0, c);
-        }
-        if !view.preedit.is_empty() {
-            let galley = painter.layout_no_wrap(view.preedit.clone(), font.clone(), fg);
-            let r = Rect::from_min_size(pos, galley.size());
-            painter.rect_filled(r, 0.0, bg.lerp_to_gamma(fg, 0.12));
-            painter.galley(pos, galley, fg);
-            painter.line_segment([r.left_bottom(), r.right_bottom()], (1.0, fg));
-        }
-    }
-    // a thin scrollbar while looking at history
-    if scrolled > 0 {
-        let total = (screen.scrollback_len() + rows as usize) as f32;
-        let h = (rect.height() * rows as f32 / total).max(18.0);
-        let top = rect.top() + (rect.height() - h) * (1.0 - scrolled as f32 / screen.scrollback_len().max(1) as f32);
-        painter.rect_filled(Rect::from_min_size(Pos2::new(rect.right() - 6.0, top), Vec2::new(3.0, h)), 1.5, fg.gamma_multiply(0.3));
-    }
-    drop(parser);
 
-    if let Some(code) = term.exit {
-        let note = Rect::from_min_size(rect.right_top() + egui::vec2(-230.0, 6.0), Vec2::new(224.0, 26.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(note), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("exited ({code})")).color(fg.gamma_multiply(0.6)));
-                if ui.small_button(crate::i18n::tr("Restart")).clicked() {
-                    out.push(Out::Restart);
-                }
-            });
-        });
+    /// A thin scrollbar while looking at history.
+    fn scrollbar(&self) {
+        let (painter, screen) = (&self.painter, self.screen);
+        let Grid { rect, rows, .. } = self.grid;
+        let fg = self.look.fg;
+        let scrolled = screen.scrollback();
+        if scrolled > 0 {
+            let total = (screen.scrollback_len() + rows as usize) as f32;
+            let h = (rect.height() * rows as f32 / total).max(18.0);
+            let top = rect.top() + (rect.height() - h) * (1.0 - scrolled as f32 / screen.scrollback_len().max(1) as f32);
+            painter.rect_filled(Rect::from_min_size(Pos2::new(rect.right() - 6.0, top), Vec2::new(3.0, h)), 1.5, fg.gamma_multiply(0.3));
+        }
     }
-    ui.data_mut(|d| d.insert_temp(state_id, view));
-    out
 }
 
 #[cfg(test)]

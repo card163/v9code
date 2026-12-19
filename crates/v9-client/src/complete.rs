@@ -93,11 +93,11 @@ pub fn fuzzy(pattern: &str, word: &str) -> Option<(i32, Vec<usize>)> {
             } else {
                 let mut top = NO;
                 let mut arg = usize::MAX;
-                for k in (i - 1)..j {
-                    if best[i - 1][k] == NO {
+                for (k, &before) in best[i - 1].iter().enumerate().take(j).skip(i - 1) {
+                    if before == NO {
                         continue;
                     }
-                    let s = best[i - 1][k] + if k + 1 == j { 5 } else { -((j - k - 1).min(4) as i32) };
+                    let s = before + if k + 1 == j { 5 } else { -((j - k - 1).min(4) as i32) };
                     if s > top {
                         top = s;
                         arg = k;

@@ -180,9 +180,12 @@ pub async fn handle(method: &str, params: Value) -> Result<Value, RpcError> {
 
 // ---------------------------------------------------------------- the browser (DevTools protocol)
 
+/// The requests sent to the browser that wait for their answer, by message id.
+type CdpPending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
 struct Cdp {
     tx: mpsc::UnboundedSender<String>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    pending: CdpPending,
     next: AtomicU64,
     session: String,
     _child: tokio::process::Child,
@@ -278,7 +281,7 @@ async fn launch() -> Result<Arc<Cdp>, String> {
     let (socket, _) = tokio_tungstenite::connect_async(ws.as_str()).await.map_err(|e| format!("cannot connect to the browser: {e}"))?;
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> = Arc::default();
+    let pending: CdpPending = Arc::default();
     tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             if sink.send(Message::text(line)).await.is_err() {

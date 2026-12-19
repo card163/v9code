@@ -1,0 +1,404 @@
+//! One message item: text, tool calls, plans, thinking and their small controls.
+
+use super::*;
+
+/// The round mark in front of a plan step: a filled disc with a check (done), a turning ring
+/// (working), a dashed ring (waiting).
+fn plan_mark(ui: &mut egui::Ui, status: &str, p: &theme::Palette) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+    let c = r.center();
+    let rad = 8.5;
+    let arc = |from: f32, to: f32, stroke: egui::Stroke| {
+        let n = 12;
+        let pts: Vec<egui::Pos2> = (0..=n).map(|i| {
+            let a = from + (to - from) * i as f32 / n as f32;
+            c + egui::vec2(a.cos(), a.sin()) * (rad - 1.0)
+        }).collect();
+        ui.painter().add(egui::Shape::line(pts, stroke));
+    };
+    match status {
+        "completed" => {
+            ui.painter().circle_filled(c, rad, p.weak);
+            let st = egui::Stroke::new(1.6, Color32::WHITE);
+            ui.painter().add(egui::Shape::line(vec![c + egui::vec2(-3.5, 0.2), c + egui::vec2(-1.0, 2.8), c + egui::vec2(3.5, -2.6)], st));
+        }
+        "in_progress" => {
+            let t = ui.input(|i| i.time) as f32;
+            arc(0.0, std::f32::consts::TAU, egui::Stroke::new(1.5, p.line));
+            let start = t * 4.0;
+            arc(start, start + std::f32::consts::PI * 1.3, egui::Stroke::new(1.5, p.weak));
+            ui.ctx().request_repaint();
+        }
+        _ => {
+            let n = 10;
+            let step = std::f32::consts::TAU / n as f32;
+            for i in 0..n {
+                let a = i as f32 * step;
+                arc(a + step * 0.15, a + step * 0.65, egui::Stroke::new(1.3, p.weak));
+            }
+        }
+    }
+}
+
+pub(super) fn thinking_row(ui: &mut egui::Ui, p: &theme::Palette) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(FOLD_ICON, 20.0), egui::Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let phase = ui.input(|i| (i.time % 1.2) as f32) * std::f32::consts::TAU / 1.2;
+            for i in 0..3 {
+                let wave = 0.5 + 0.5 * (phase - i as f32 * 1.15).sin();
+                let pos = rect.center() + egui::vec2((i as f32 - 1.0) * 6.0, 1.5 - 3.0 * wave);
+                ui.painter().circle_filled(pos, 1.6 + 0.6 * wave, p.weak.lerp_to_gamma(p.accent, wave));
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(32));
+        }
+        ui.label(RichText::new(tr("Thinking")).color(p.weak));
+    });
+}
+
+fn tool_row(ui: &mut egui::Ui, t: &crate::model::ToolItem, p: &theme::Palette) {
+    let label = t.explanation();
+    let show_title = label != t.title && !t.title.is_empty();
+    if t.text.is_empty() && !show_title {
+        // nothing to unfold: the disc sits where an arrow would
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(FOLD_ICON, 18.0), egui::Sense::hover());
+            icons::status_disc(ui, rect.center(), &t.status, p, false, resp.hovered());
+            ui.add(egui::Label::new(RichText::new(&label).color(p.weak)).wrap());
+        });
+        return;
+    }
+    fold(ui, icons::status_header(RichText::new(label).color(p.weak), &t.status, p).id_salt(&t.id), |ui| {
+        egui::Frame::new().fill(p.code).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if show_title {
+                ui.label(RichText::new(&t.title).monospace().color(p.weak));
+            }
+            if !t.text.is_empty() {
+                ui.label(RichText::new(&t.text).monospace());
+            }
+        });
+    });
+}
+
+const CHANGE_FONT_SIZE: f32 = 14.0;
+const CHANGE_ROW_HEIGHT: f32 = 26.0;
+
+/// An outlined pill button of a fixed size: hovering only tints it. egui's own button grows and
+/// shrinks its frame under the pointer, which made the rows around it jump.
+fn pill_button(ui: &mut egui::Ui, text: &str, p: &theme::Palette) -> egui::Response {
+    let font = egui::FontId::proportional(CHANGE_FONT_SIZE);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 24.0, CHANGE_ROW_HEIGHT), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if resp.is_pointer_button_down_on() { p.line } else if resp.hovered() { p.bubble } else { p.card };
+    ui.painter().rect(rect, CHANGE_ROW_HEIGHT / 2.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text);
+    resp
+}
+
+/// A text-only button of a fixed size: hovering tints a soft pill behind it and changes nothing
+/// about its size, so the row it sits in never moves.
+fn quiet_button(ui: &mut egui::Ui, text: &str, ink: Color32, p: &theme::Palette) -> egui::Response {
+    let font = egui::FontId::proportional(CHANGE_FONT_SIZE);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, ink);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 16.0, CHANGE_ROW_HEIGHT), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CHANGE_ROW_HEIGHT / 2.0, if resp.is_pointer_button_down_on() { p.line } else { p.bubble });
+    }
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+    resp
+}
+
+/// Width of the arrow / status slot of a folding row: the disc is centred in it, the text starts
+/// right after it, so there is about 7pt between the two.
+const FOLD_ICON: f32 = 30.0;
+
+/// A folding row of the conversation (tool call, group, thought), its arrow slot `FOLD_ICON` wide
+/// so the text of all of them starts at the same place.
+pub(super) fn fold<R>(ui: &mut egui::Ui, header: egui::CollapsingHeader, body: impl FnOnce(&mut egui::Ui) -> R) {
+    ui.scope(|ui| {
+        // the arrow is centred at half the indent and the text starts at the indent
+        ui.spacing_mut().indent = FOLD_ICON;
+        header.show(ui, body);
+    });
+}
+
+/// Group related work while keeping the original commands and output expandable.
+pub(super) fn tool_group(ui: &mut egui::Ui, tools: &[&crate::model::ToolItem], changes: Option<&[crate::model::FileRow]>, p: &theme::Palette) {
+    if let [one] = tools {
+        return tool_row(ui, one, p);
+    }
+    let running = tools.iter().any(|t| matches!(t.status.as_str(), "pending" | "in_progress"));
+    let failed = tools.iter().filter(|t| t.status == "failed").count();
+    let title = crate::model::tool_summary(tools);
+    let totals = changes.map(|fs| fs.iter().fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions)));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&title, 0.0, egui::TextFormat::simple(font.clone(), p.weak));
+    if let Some((a, d)) = totals.filter(|(a, d)| a + d > 0) {
+        job.append(&format!("+{a}"), 10.0, egui::TextFormat::simple(font.clone(), p.ok));
+        job.append(&format!("\u{2212}{d}"), 6.0, egui::TextFormat::simple(font, p.bad));
+    }
+    // as in the reference: a finished group is just its grey summary and an arrow; a running or
+    // failed one swaps the arrow for the status disc
+    let header = if running || failed > 0 { icons::status_header(job, if running { "in_progress" } else { "failed" }, p) } else { icons::header(job) };
+    fold(ui, header.id_salt(("group", &tools[0].id)).default_open(false), |ui| {
+        for t in tools {
+            tool_row(ui, t, p);
+        }
+    });
+}
+
+/// "2m 6s", "45s", "1h 3m".
+pub(super) fn format_elapsed(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// One item of the conversation.
+pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32, undone: &std::collections::HashSet<String>) {
+    match item {
+        Item::User(t) => user_bubble(ui, t, p, col),
+        Item::Pics(pics) => {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for data in pics {
+                        pic_ui(ui, data, col);
+                    }
+                });
+            });
+        }
+        Item::Agent(t) => agent_text(ui, thread, t, p, col),
+        Item::Thought(_) | Item::Tool(_) | Item::Elapsed(_) => {}
+        Item::Permission { req, title, options, answer } => {
+            egui::Frame::new().fill(p.warn_fill).stroke(egui::Stroke::new(1.0, p.warn_line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(tr("Permission requested")).small().color(p.weak));
+                ui.label(RichText::new(title).bold());
+                match answer {
+                    Some(a) => {
+                        ui.label(RichText::new(trf("Answered: {}", &[tr(a)])).color(p.weak));
+                    }
+                    None => {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for o in options {
+                                let allow = o.name.to_lowercase().contains("allow");
+                                let b = if allow { egui::Button::new(RichText::new(&o.name).color(Color32::WHITE)).fill(p.accent) } else { egui::Button::new(&o.name) };
+                                if ui.add(b).clicked() {
+                                    actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: Some(o.id.clone()), label: o.name.clone() });
+                                }
+                            }
+                            if ui.button(tr("Cancel")).clicked() {
+                                actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: None, label: "Cancelled".into() });
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        Item::Plan(rows) => plan_card(ui, rows, p),
+        Item::Notice(t) => {
+            ui.label(RichText::new(tr(t)).small().color(p.bad));
+        }
+        Item::Changes { checkpoint, files } => changes_card(ui, thread, checkpoint, files, undone.contains(checkpoint), actions, p),
+    }
+}
+
+/// The user's message: a bubble that hugs its text at the right edge. The pictures are shown
+/// above it; the "[Image #n]" marks stay in the text but are not drawn.
+fn user_bubble(ui: &mut egui::Ui, text: &str, p: &theme::Palette, col: f32) {
+    let shown = text.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
+    let t = &shown;
+    if t.trim().is_empty() {
+        return;
+    }
+    // the bubble hugs its text and sits at the right edge; the text is a label, so it can be selected
+    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+        ui.scope(|ui| {
+            ui.set_max_width((col * 0.82).max(80.0));
+            egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                let text = RichText::new(t).color(p.text).line_height(Some(21.0));
+                ui.add(egui::Label::new(text).halign(egui::Align::Min).selectable(true));
+            });
+        });
+    });
+}
+
+/// The agent's text, then the files and pictures it mentions.
+fn agent_text(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, col: f32) {
+    ui.ctx().data_mut(|d| d.insert_temp(ui_key("cur-thread"), thread.to_string()));
+    markdown(ui, text);
+    let root: Option<std::path::PathBuf> = ui.ctx().data_mut(|d| d.get_temp(ui_key(("root", thread.to_string()))));
+    for a in artifacts_of(ui.ctx(), text, root.as_deref()).iter() {
+        artifact_ui(ui, thread, a, p, col);
+    }
+}
+
+/// The agent's plan: a card with one row per step.
+fn plan_card(ui: &mut egui::Ui, rows: &[crate::model::PlanRow], p: &theme::Palette) {
+    egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        for r in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                plan_mark(ui, &r.status, p);
+                let text = RichText::new(&r.content).size(15.0);
+                ui.add(egui::Label::new(match r.status.as_str() {
+                    "in_progress" => text.color(p.text),
+                    _ => text.color(p.weak),
+                }));
+            });
+        }
+    });
+}
+
+/// How many changed files the card of a turn lists before "Show more".
+const CHANGES_SHOWN: usize = 3;
+
+/// The full height of the action row of a changes card, reserved before placing its icon and text.
+fn change_header_size(ui: &egui::Ui) -> egui::Vec2 {
+    egui::vec2(ui.available_width(), CHANGE_ROW_HEIGHT)
+}
+
+fn change_header_layout() -> egui::Layout {
+    egui::Layout::left_to_right(egui::Align::Center)
+}
+
+/// What a turn did to the files: one row for a single file, a card with a header and the files
+/// otherwise. `gone` is whether the turn was undone.
+fn changes_card(ui: &mut egui::Ui, thread: &str, checkpoint: &str, files: &[crate::model::FileRow], gone: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
+    if let [f] = files {
+        changes_one_file(ui, thread, checkpoint, f, gone, actions, p);
+    } else {
+        changes_many_files(ui, thread, checkpoint, files, gone, actions, p);
+    }
+}
+
+/// A turn that changed a single file: one rounded row, clicking it shows the file.
+fn changes_one_file(ui: &mut egui::Ui, thread: &str, checkpoint: &str, f: &crate::model::FileRow, gone: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
+    let (adds, dels) = (f.additions, f.deletions);
+    let row = egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.allocate_ui_with_layout(change_header_size(ui), change_header_layout(), |ui| {
+            let (icon, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            icons::paint(ui.painter(), Icon::Diff, icon, p.weak);
+            ui.add_space(2.0);
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+            ui.add(egui::Label::new(RichText::new(name).size(CHANGE_FONT_SIZE).color(if gone { p.weak } else { p.text })).truncate());
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new(format!("+{adds}")).size(CHANGE_FONT_SIZE).color(p.ok));
+            ui.label(RichText::new(format!("\u{2212}{dels}")).size(CHANGE_FONT_SIZE).color(p.bad));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if gone {
+                    ui.label(RichText::new(tr("Undone")).size(CHANGE_FONT_SIZE).color(p.weak));
+                } else if quiet_button(ui, tr("Undo"), p.weak, p).clicked() {
+                    actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.to_string(), label: tr("the start of this turn").into() });
+                }
+            });
+        });
+    });
+    if ui.interact(row.response.rect, ui.make_persistent_id(("one_file", checkpoint)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        actions.push(Action::ShowFile { checkpoint: checkpoint.to_string(), path: f.path.clone() });
+    }
+}
+
+/// A turn that changed several files: a header (count, +/-, view and undo) over the first few
+/// files, and a row to show the rest.
+fn changes_many_files(ui: &mut egui::Ui, thread: &str, checkpoint: &str, files: &[crate::model::FileRow], gone: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
+    let more_id = ui.make_persistent_id(("changes_more", checkpoint));
+    let mut expanded = ui.data_mut(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
+    egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(14).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        changes_header(ui, thread, checkpoint, files, gone, actions, p);
+        let shown = if expanded { files.len() } else { files.len().min(CHANGES_SHOWN) };
+        for f in &files[..shown] {
+            changed_file_row(ui, checkpoint, f, gone, actions, p);
+        }
+        if files.len() > CHANGES_SHOWN {
+            let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
+            ui.painter().rect_filled(rule, 0.0, p.line);
+            let hidden = files.len() - CHANGES_SHOWN;
+            let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+            let label = if expanded { tr("Show fewer").to_string() } else { trf("Show {} more files", &[&hidden.to_string()]) };
+            let g = ui.painter().layout_no_wrap(label, egui::TextStyle::Body.resolve(ui.style()), p.text);
+            let w = g.size().x;
+            ui.painter().galley(egui::pos2(row.left() + 14.0, row.center().y - g.size().y / 2.0), g, p.text);
+            icons::chevron_icon(ui, if expanded { 1.0 } else { 0.0 }, &resp.clone().with_new_rect(egui::Rect::from_center_size(egui::pos2(row.left() + 14.0 + w + 14.0, row.center().y), egui::vec2(14.0, 14.0))));
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                expanded = !expanded;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(more_id, expanded));
+}
+
+/// The header of the card of several files: icon, the count with +/-, and the two actions.
+fn changes_header(ui: &mut egui::Ui, thread: &str, checkpoint: &str, files: &[crate::model::FileRow], gone: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
+    let (adds, dels) = files.iter().fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
+    let count = files.len();
+    egui::Frame::new().inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.allocate_ui_with_layout(change_header_size(ui), change_header_layout(), |ui| {
+            // one line: the icon as big as the text, then the count and +/-
+            let (icon, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            icons::paint(ui.painter(), Icon::Diff, icon, p.weak);
+            ui.add_space(2.0);
+            ui.label(RichText::new(trf(if count == 1 { "Edited {} file" } else { "Edited {} files" }, &[&count.to_string()])).size(CHANGE_FONT_SIZE));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new(format!("+{adds}")).size(CHANGE_FONT_SIZE).color(p.ok));
+            ui.label(RichText::new(format!("\u{2212}{dels}")).size(CHANGE_FONT_SIZE).color(p.bad));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_button(ui, tr("View changes"), p).clicked() {
+                    actions.push(Action::ShowChanges(checkpoint.to_string()));
+                }
+                if gone {
+                    ui.label(RichText::new(tr("Undone")).size(CHANGE_FONT_SIZE).color(p.weak));
+                } else if quiet_button(ui, &format!("{} \u{21b6}", tr("Undo")), p.text, p).clicked() {
+                    actions.push(Action::AskRestore { thread: thread.into(), id: checkpoint.to_string(), label: tr("the start of this turn").into() });
+                }
+            });
+        });
+    });
+}
+
+/// One changed file under the header: the folder greyed, the name, and -/+ at the right.
+fn changed_file_row(ui: &mut egui::Ui, checkpoint: &str, f: &crate::model::FileRow, gone: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
+    let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
+    ui.painter().rect_filled(rule, 0.0, p.line);
+    let row = egui::Frame::new().inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (dir, name) = f.path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n)).unwrap_or((String::new(), &f.path));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(format!("\u{2212}{}", f.deletions)).color(p.bad));
+                ui.label(RichText::new(format!("+{}", f.additions)).color(p.ok));
+                // long paths are cut from the left of the folder part, the file name stays
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&dir, 0.0, egui::TextFormat::simple(font.clone(), p.weak));
+                    job.append(name, 0.0, egui::TextFormat::simple(font, if gone { p.weak } else { p.text }));
+                    ui.add(egui::Label::new(job).truncate());
+                });
+            });
+        });
+    });
+    let resp = ui.interact(row.response.rect, ui.make_persistent_id(("changed_file", checkpoint, &f.path)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(resp.rect, 0.0, p.text.gamma_multiply(0.05));
+    }
+    if resp.clicked() {
+        actions.push(Action::ShowFile { checkpoint: checkpoint.to_string(), path: f.path.clone() });
+    }
+}
