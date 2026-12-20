@@ -280,6 +280,9 @@ impl CodeView {
     /// while there are several, typing, Backspace, Delete, Enter and Tab go to every caret.
     fn multi_carets(&mut self, ui: &mut egui::Ui, fr: &mut EditorFrame) {
         let focused = fr.focused;
+        if focused {
+            crate::ui::multiline_shortcuts(ui);
+        }
         let file = &mut self.tabs[self.active];
         let mut prim = fr.prim;
         let mut multi_changed = false;

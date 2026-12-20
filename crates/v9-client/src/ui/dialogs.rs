@@ -1,4 +1,4 @@
-//! Modal dialogs and menus around projects: add project, restore, agent questions.
+//! Modal dialogs and menus around projects: add project, restore.
 
 use super::*;
 
@@ -281,57 +281,6 @@ impl App {
         });
     }
 
-    pub(super) fn question_dialog(&mut self, ctx: &egui::Context, id: &str) {
-        let Some(thread) = self.state.thread(id) else { return };
-        let live = self.live_questions.get(id).and_then(|q| q.front());
-        let (title, options) = if let Some(q) = live {
-            (q.title.as_str(), q.options.iter().map(String::as_str).collect())
-        } else {
-            let Some((text, updated)) = self.questions.get(id) else { return };
-            if thread.busy && updated.elapsed() < Duration::from_millis(650) {
-                ctx.request_repaint_after(Duration::from_millis(650).saturating_sub(updated.elapsed()));
-                return;
-            }
-            let Some(prompt) = choice_prompt(text) else { return };
-            prompt
-        };
-        let mut answer = None;
-        let mut cancel = false;
-        let dialog = egui::Modal::new(ui_key(("question", id))).show(ctx, |ui| {
-            let p = theme::pal(ui);
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(120.0, 420.0));
-            ui.spacing_mut().item_spacing.y = 8.0;
-            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.65).show(ui, |ui| {
-                ui.label(RichText::new(title).strong().size(17.0).color(p.text));
-                if thread.busy && live.is_none() {
-                    ui.label(RichText::new(tr("Your choice will be sent after this turn.")).color(p.weak));
-                }
-                for option in options {
-                    let button = egui::Button::new(RichText::new(option).color(p.text)).wrap()
-                        .fill(p.bubble).corner_radius(9).min_size(egui::vec2(ui.available_width(), 40.0));
-                    if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        answer = Some(option.to_owned());
-                    }
-                }
-            });
-            cancel = ui.button(tr("Cancel")).clicked();
-        });
-        if !cancel && !dialog.should_close() && answer.is_none() {
-            return;
-        }
-        if let Some(q) = self.live_questions.get_mut(id).and_then(|q| q.pop_front()) {
-            if let Some(text) = answer {
-                let _ = q.reply.send(text);
-            }
-            ctx.request_repaint();
-            return;
-        }
-        self.questions.remove(id);
-        if let Some(text) = answer {
-            self.queue.entry(id.to_owned()).or_default().insert(0, (text, Vec::new()));
-            ctx.request_repaint();
-        }
-    }
 }
 
 const DIALOG_ROW_H: f32 = 38.0;

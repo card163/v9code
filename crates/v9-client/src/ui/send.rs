@@ -138,6 +138,7 @@ impl App {
         // the thread shows "[Image #1]" where an image went, as Claude Code does
         let marks: Vec<String> = (1..=images.len()).map(|n| format!("[Image #{n}]")).collect();
         let shown = [marks.join(" "), shown_text].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        self.clear_completion_notice(thread);
         self.questions.remove(thread);
         self.state.push_user(thread, &shown);
         if live {

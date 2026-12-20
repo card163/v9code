@@ -98,7 +98,7 @@ impl App {
         let dictated = self.take_box_inputs(ui, focused, no_images);
         let dragging = !no_images && ui.input(|i| !i.raw.hovered_files.is_empty());
         let stroke = if dragging { egui::Stroke::new(2.0, p.accent) } else { stroke };
-        let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Ctrl+Enter for a new line.") };
+        let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter or Ctrl+Enter for a new line.") };
         let hint = match &keys.suggestion {
             Some(sug) if !dragging => format!("{sug}   Tab"),
             _ => hint.to_string(),
@@ -180,22 +180,11 @@ impl App {
         }
     }
 
-    /// The keys of the box: Ctrl+Enter breaks the line, Enter sends, Tab takes the agent's
+    /// Shift+Enter or Ctrl+Enter breaks the line, Enter sends, Tab takes the agent's
     /// suggestion, Cmd+U picks files.
     fn composer_keys(&mut self, ui: &mut egui::Ui, id: &str, box_id: egui::Id, focused: bool, busy: bool) -> BoxKeys {
-        // Ctrl+Enter breaks the line where the cursor is (Shift+Enter does too); Enter alone sends
-        if focused && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
-            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), box_id) {
-                let at = st.cursor.char_range().map_or(self.draft.text.chars().count(), |r| r.primary.index.0.min(r.secondary.index.0)).min(self.draft.text.chars().count());
-                let to = st.cursor.char_range().map_or(at, |r| r.primary.index.0.max(r.secondary.index.0)).min(self.draft.text.chars().count());
-                let byte = |n: usize| self.draft.text.char_indices().nth(n).map_or(self.draft.text.len(), |(b, _)| b);
-                let (a, b) = (byte(at), byte(to));
-                self.draft.text.replace_range(a..b, "\n");
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at + 1))));
-                st.store(ui.ctx(), box_id);
-            } else {
-                self.draft.text.push('\n');
-            }
+        if focused {
+            multiline_shortcuts(ui);
         }
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         // the agent's guess at the next message shows in the empty box; Tab takes it

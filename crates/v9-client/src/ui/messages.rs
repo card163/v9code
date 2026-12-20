@@ -330,8 +330,11 @@ fn edit_box(ui: &mut egui::Ui, edit: &mut Editing, item: &Item, col: f32, p: &th
                     }
                     // a fixed id: the box keeps its focus and cursor as it grows a line
                     let edit_id = egui::Id::NULL.with(("edit-message", id, n));
-                    // Enter saves, Shift+Enter starts a new line
-                    let enter = ui.memory(|m| m.has_focus(edit_id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
+                    let focused = ui.memory(|m| m.has_focus(edit_id));
+                    if focused {
+                        multiline_shortcuts(ui);
+                    }
+                    let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                     let text = ui.add(egui::TextEdit::multiline(buf).id(edit_id).desired_width(f32::INFINITY).desired_rows(1).frame(egui::Frame::NONE));
                     // focus it once, when editing starts; asking again every frame fights the text input
                     let started = edit_id.with("focused");

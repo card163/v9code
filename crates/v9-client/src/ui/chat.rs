@@ -17,9 +17,6 @@ impl App {
             return;
         };
 
-        if !self.settings_open {
-            self.question_dialog(ui.ctx(), &id);
-        }
         // the box floats over the bottom of the conversation, which scrolls behind it
         let avail = ui.available_rect_before_wrap();
         let col = (avail.width() - 2.0 * f32::from(gutter)).clamp(200.0, COLUMN);
@@ -142,9 +139,91 @@ impl App {
             .fixed_pos(egui::pos2(avail.center().x - col / 2.0, avail.bottom() - 10.0))
             .show(ui.ctx(), |ui| {
                 ui.set_width(col);
+                // Include the question in composer_h so the message list reserves its space.
+                if !self.settings_open {
+                    self.question_card(ui, id, p, (avail.height() * 0.4).max(48.0));
+                }
                 self.composer(ui, id, actions, p);
             });
         self.composer_h = floating.response.rect.height() + 10.0;
+    }
+
+    pub(super) fn question_card(&mut self, ui: &mut egui::Ui, id: &str, p: &theme::Palette, max_height: f32) {
+        let Some(thread) = self.state.thread(id) else { return };
+        let live = self.live_questions.get_mut(id).and_then(|q| q.front_mut());
+        let is_live = live.is_some();
+        let (title, options, draft) = if let Some(q) = live {
+            (q.title.as_str(), q.options.iter().map(String::as_str).collect::<Vec<_>>(), &mut q.draft)
+        } else {
+            let Some(StreamedQuestion { text, updated, draft, .. }) = self.questions.get_mut(id) else { return };
+            if thread.busy && updated.elapsed() < CHOICE_DELAY {
+                ui.ctx().request_repaint_after(CHOICE_DELAY.saturating_sub(updated.elapsed()));
+                return;
+            }
+            let Some(prompt) = choice_prompt(text) else { return };
+            (prompt.0, prompt.1, draft)
+        };
+        let mut answer = None;
+        let mut cancel = false;
+        egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line))
+            .corner_radius(14).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                egui::ScrollArea::vertical().id_salt(("question", id, title))
+                    .min_scrolled_height(48.0).max_height(max_height).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(title).bold().size(15.0).line_height(Some(22.0)).color(p.text));
+                        ui.add_space(2.0);
+                        ui.spacing_mut().button_padding = egui::vec2(12.0, 7.0);
+                        for option in options {
+                            let text = RichText::new(option).size(14.0).line_height(Some(20.0)).color(p.text);
+                            let button = egui::Button::new(text).wrap().corner_radius(8)
+                                .min_size(egui::vec2(ui.available_width(), 36.0));
+                            if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                answer = Some(option.to_owned());
+                            }
+                        }
+                    });
+                let input_id = ui_key(("question-answer", id, title));
+                let focused = ui.memory(|m| m.has_focus(input_id));
+                if focused {
+                    multiline_shortcuts(ui);
+                }
+                let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                egui::ScrollArea::vertical().id_salt(input_id).max_height(90.0).min_scrolled_height(24.0).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(draft).id(input_id).desired_rows(1)
+                        .desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8))
+                        .hint_text(tr("Custom answer · Shift+Enter or Ctrl+Enter for a new line")));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = !draft.trim().is_empty();
+                    let send = ui.add_enabled(ready, egui::Button::new(tr("Send"))).clicked();
+                    if ready && (send || enter) {
+                        answer = Some(draft.clone());
+                    }
+                    cancel = ui.add(egui::Button::new(RichText::new(tr("Cancel")).size(13.0).color(p.weak)).frame(false)).clicked();
+                    if thread.busy && !is_live {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.label(RichText::new(tr("Your choice will be sent after this turn.")).size(13.0).color(p.weak));
+                        });
+                    }
+                });
+            });
+        ui.add_space(4.0);
+        if !cancel && answer.is_none() && !ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            return;
+        }
+        ui.ctx().request_repaint();
+        if let Some(q) = self.live_questions.get_mut(id).and_then(|q| q.pop_front()) {
+            if let Some(text) = answer {
+                let _ = q.reply.send(text);
+            }
+            return;
+        }
+        self.questions.remove(id);
+        if let Some(text) = answer {
+            self.queue.entry(id.to_owned()).or_default().insert(0, (text, Vec::new()));
+        }
     }
 
     /// Whether the view follows the end of the conversation, and, if so, which message is the

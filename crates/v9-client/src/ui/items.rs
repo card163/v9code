@@ -177,16 +177,20 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
         Item::Agent(t) => agent_text(ui, thread, t, p, col),
         Item::Thought(_) | Item::Tool(_) | Item::Elapsed(_) => {}
         Item::Permission { req, title, options, answer } => {
-            egui::Frame::new().fill(p.warn_fill).stroke(egui::Stroke::new(1.0, p.warn_line)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
+            let border = if answer.is_some() { p.line } else { p.warn_line };
+            let fill = if ui.visuals().dark_mode { Color32::from_rgb(25, 29, 37) } else { p.card };
+            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, border)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(tr("Permission requested")).small().color(p.weak));
-                ui.label(RichText::new(title).bold());
+                ui.label(RichText::new(tr("Permission requested")).small().bold().color(p.text));
+                ui.add_space(2.0);
+                let request = RichText::new(title).color(p.text).line_height(Some(20.0));
+                ui.add(egui::Label::new(request).wrap().selectable(true));
+                ui.add_space(2.0);
                 match answer {
                     Some(a) => {
                         ui.label(RichText::new(trf("Answered: {}", &[tr(a)])).color(p.weak));
                     }
                     None => {
-                        ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
                             for o in options {
                                 let allow = o.name.to_lowercase().contains("allow");

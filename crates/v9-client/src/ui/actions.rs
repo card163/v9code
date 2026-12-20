@@ -27,6 +27,7 @@ impl App {
             Action::Stop(thread) => {
                 self.backend.send(Cmd::Cancel { thread: thread.clone() });
                 self.live_questions.remove(&thread);
+                self.permission_notices.remove(&thread);
             }
             Action::Fork { thread, index } => self.on_fork(&thread, index),
             Action::SwitchAgent { thread, connection } => self.on_switch_agent(thread, &connection),
@@ -144,7 +145,9 @@ impl App {
     }
 
     fn on_delete_thread(&mut self, id: String) {
+        self.clear_completion_notice(&id);
         self.live_questions.remove(&id);
+        self.permission_notices.remove(&id);
         self.questions.remove(&id);
         self.backend.send(Cmd::Close { thread: id.clone() });
         crate::local::drop_shells(&id);
@@ -193,6 +196,9 @@ impl App {
 
     /// The user answered a permission request: the card shows the answer, the agent gets it.
     fn on_answer(&mut self, thread: String, req: String, option: Option<String>, label: String) {
+        if let Some(ids) = self.permission_notices.get_mut(&thread) {
+            ids.retain(|id| id != &req);
+        }
         if let Some(t) = self.state.thread_mut(&thread) {
             for i in &mut t.items {
                 if let Item::Permission { req: r, answer, .. } = i {

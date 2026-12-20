@@ -149,6 +149,20 @@ struct CtxMenu {
     selection: bool,
 }
 
+/// Call before handling Enter shortcuts in a focused multiline editor.
+/// Paste uses TextEdit's native selection and undo handling without reading the clipboard.
+pub(crate) fn multiline_shortcuts(ui: &egui::Ui) {
+    ui.input_mut(|input| {
+        for event in &mut input.events {
+            if let egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } = event {
+                if (modifiers.shift || modifiers.ctrl) && !modifiers.alt && !modifiers.mac_cmd {
+                    *event = egui::Event::Paste("\n".into());
+                }
+            }
+        }
+    });
+}
+
 // ACP delivers these prompts as ordinary streamed agent text.
 fn choice_prompt(text: &str) -> Option<(&str, Vec<&str>)> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -172,7 +186,18 @@ fn choice_prompt(text: &str) -> Option<(&str, Vec<&str>)> {
     (options.len() >= 2).then_some((title, options))
 }
 
+const CHOICE_DELAY: Duration = Duration::from_millis(650);
+
+struct StreamedQuestion {
+    draft: String,
+    text: String,
+    updated: Instant,
+    notified: bool,
+}
+
 struct LiveQuestion {
+    draft: String,
+    notified: bool,
     title: String,
     options: Vec<String>,
     reply: tokio::sync::oneshot::Sender<String>,
@@ -284,9 +309,12 @@ pub struct App {
     focus_box: bool,
     /// Messages typed while a thread is busy; each is sent when the turn ends.
     queue: HashMap<String, Vec<Queued>>,
+    /// Successful turns awaiting the next switch away from the app.
+    completed_threads: std::collections::HashSet<String>,
     pending_notices: HashMap<String, (String, Instant)>,
     notice_clicks: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
-    questions: HashMap<String, (String, Instant)>,
+    questions: HashMap<String, StreamedQuestion>,
+    permission_notices: HashMap<String, Vec<String>>,
     live_questions: HashMap<String, std::collections::VecDeque<LiveQuestion>>,
     demo: Option<Demo>,
     /// The right-hand pane is shown (its tabs keep their state while it is hidden).
@@ -408,9 +436,11 @@ impl App {
             notice_seen: None,
             focus_box: false,
             queue: HashMap::new(),
+            completed_threads: Default::default(),
             pending_notices: HashMap::new(),
             notice_clicks: std::sync::mpsc::channel(),
             questions: HashMap::new(),
+            permission_notices: HashMap::new(),
             live_questions: HashMap::new(),
             demo: Demo::from_env(),
             pane_open: false,

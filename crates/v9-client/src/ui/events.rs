@@ -15,7 +15,8 @@ impl App {
 
     pub(super) fn drain(&mut self, ctx: &egui::Context, background: bool) {
         if !background {
-            self.pending_notices.clear();
+            // A quick return before the suggestion arrived must not lose the reminder.
+            self.completed_threads.extend(self.pending_notices.drain().map(|(_, (id, _))| id));
         }
         self.sync_panel_front();
         for (thread, path) in std::mem::take(&mut *FETCH_QUEUE.lock().unwrap()) {
@@ -33,12 +34,16 @@ impl App {
                 Out::Question { thread, question, options, reply } => {
                     if self.state.thread(&thread).is_some_and(|t| t.busy) {
                         self.questions.remove(&thread);
-                        self.live_questions.entry(thread).or_default().push_back(LiveQuestion { title: question, options, reply });
+                        self.live_questions.entry(thread).or_default().push_back(LiveQuestion { draft: String::new(), notified: false, title: question, options, reply });
                     }
                 }
                 Out::Event(e) => {
                     if let Event::Done { thread, .. } | Event::Closed { thread } = &e {
                         self.live_questions.remove(thread);
+                        self.permission_notices.remove(thread);
+                    }
+                    if let Event::Permission { thread, req, .. } = &e {
+                        self.permission_notices.entry(thread.clone()).or_default().push(req.clone());
                     }
                     let refresh = match &e {
                         Event::Done { thread, .. } | Event::CheckpointCreated { thread, .. } | Event::Restored { thread, .. } => {
@@ -110,14 +115,20 @@ impl App {
                     if let Some(id) = incoming {
                         if let Some(Item::Agent(text)) = self.state.thread(&id).and_then(|t| t.items.last()) {
                             if text.len() <= 7000 && choice_prompt(text).is_some() {
-                                self.questions.insert(id, (text.clone(), Instant::now()));
-                            } else if self.questions.get(&id).is_some_and(|(old, _)| text.starts_with(old)) {
+                                let notified = self.questions.get(&id).is_some_and(|q| q.notified && text.starts_with(&q.text));
+                                let draft = self.questions.remove(&id).filter(|q| text.starts_with(&q.text)).map(|q| q.draft).unwrap_or_default();
+                                self.questions.insert(id, StreamedQuestion { draft, text: text.clone(), updated: Instant::now(), notified });
+                            } else if self.questions.get(&id).is_some_and(|q| text.starts_with(&q.text)) {
                                 self.questions.remove(&id);
                             }
                         }
                     }
                     if let Some(id) = finished {
-                        let notice = background.then(new_id);
+                        let needs_notice = !self.questions.contains_key(&id);
+                        if needs_notice && !background {
+                            self.completed_threads.insert(id.clone());
+                        }
+                        let notice = (background && needs_notice).then(new_id);
                         if let Some(key) = &notice {
                             self.pending_notices.insert(key.clone(), (id.clone(), Instant::now() + Duration::from_secs(8)));
                         }
@@ -138,6 +149,15 @@ impl App {
             }
         }
         let now = Instant::now();
+        if background {
+            for id in self.take_completed_threads() {
+                let next = self.state.thread(&id).and_then(|t| t.suggestion.as_deref());
+                self.notify_turn_finished(ctx, &id, next);
+            }
+            for (id, message) in self.take_interaction_notices(ctx, now) {
+                self.desktop_notice(ctx, &id, message.to_owned());
+            }
+        }
         let mut expired = Vec::new();
         self.pending_notices.retain(|_, (id, deadline)| {
             if *deadline <= now {
@@ -150,6 +170,49 @@ impl App {
         for id in expired {
             self.notify_turn_finished(ctx, &id, None);
         }
+    }
+
+    pub(super) fn take_completed_threads(&mut self) -> Vec<String> {
+        self.completed_threads.drain().filter(|id| {
+            self.state.thread(id).is_some_and(|t| !t.busy)
+                && !self.questions.contains_key(id)
+                && !self.queue.get(id).is_some_and(|q| !q.is_empty())
+        }).collect()
+    }
+
+    pub(super) fn clear_completion_notice(&mut self, id: &str) {
+        self.completed_threads.remove(id);
+        self.pending_notices.retain(|_, (thread, _)| thread != id);
+    }
+
+    // Check on focus loss too, including questions that arrived while the user was reading.
+    pub(super) fn take_interaction_notices(&mut self, ctx: &egui::Context, now: Instant) -> Vec<(String, &'static str)> {
+        let mut notices = Vec::new();
+        for (id, requests) in self.permission_notices.drain() {
+            if !requests.is_empty() {
+                notices.push((id, tr("A permission request needs your approval.")));
+            }
+        }
+        for (id, queue) in &mut self.live_questions {
+            if let Some(q) = queue.front_mut().filter(|q| !q.notified) {
+                q.notified = true;
+                notices.push((id.clone(), tr("A question needs your reply.")));
+            }
+        }
+        for (id, q) in &mut self.questions {
+            if q.notified || self.live_questions.get(id).is_some_and(|queue| !queue.is_empty()) {
+                continue;
+            }
+            let Some(thread) = self.state.thread(id) else { continue };
+            let remaining = CHOICE_DELAY.saturating_sub(now.saturating_duration_since(q.updated));
+            if thread.busy && !remaining.is_zero() {
+                ctx.request_repaint_after(remaining);
+                continue;
+            }
+            q.notified = true;
+            notices.push((id.clone(), tr("A question needs your reply.")));
+        }
+        notices
     }
 
     pub(super) fn open_notice(&mut self, ctx: &egui::Context, id: String) {
@@ -168,13 +231,17 @@ impl App {
     }
 
     fn notify_turn_finished(&self, ctx: &egui::Context, id: &str, next: Option<&str>) {
-        let Some(thread) = self.state.thread(id) else { return };
-        let title: String = thread.title.lines().next().unwrap_or_default().chars().take(80).collect();
-        let summary = if title.is_empty() { format!("V9 Code · {}", tr("Response ready")) } else { title };
         let body = match next.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(text) => trf("Next step: {}", &[&text.chars().take(120).collect::<String>()]),
+            Some(text) => trf("Response ready. Next step: {}", &[&text.chars().take(120).collect::<String>()]),
             None => tr("Response ready. Click to view.").to_owned(),
         };
+        self.desktop_notice(ctx, id, body);
+    }
+
+    fn desktop_notice(&self, ctx: &egui::Context, id: &str, body: String) {
+        let Some(thread) = self.state.thread(id) else { return };
+        let title: String = thread.title.lines().next().unwrap_or_default().chars().take(80).collect();
+        let summary = if title.is_empty() { "V9 Code".to_owned() } else { title };
         let (ctx, clicks, id) = (ctx.clone(), self.notice_clicks.0.clone(), id.to_owned());
         // Desktop notification services can block while connecting.
         std::thread::spawn(move || {

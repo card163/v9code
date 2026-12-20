@@ -290,8 +290,8 @@ fn clicking_a_live_choice_bypasses_the_prompt_queue() {
     app.settings_open = false;
     app.state.thread_mut(&id).unwrap().busy = true;
     let (reply, mut answer) = tokio::sync::oneshot::channel();
-    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion {
-        title: "Which?".into(), options: vec!["First option".into(), "Second option".into()], reply,
+    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { draft: String::new(),
+        notified: false, title: "Which?".into(), options: vec!["First option".into(), "Second option".into()], reply,
     });
     let mut window = Window { time: 0.0 };
     window.settle(&mut app, &ctx, 5);
@@ -311,14 +311,17 @@ fn clicking_a_live_choice_bypasses_the_prompt_queue() {
 }
 
 #[test]
-fn dismissing_a_choice_dialog_preserves_the_draft() {
+fn inline_choices_reserve_space_and_preserve_the_draft() {
     let (mut app, ctx, id) = chat_app(1, true);
     app.settings_open = false;
     app.draft.text = "unfinished".into();
-    app.questions.insert(id.clone(), ("Which?\n- A\n- B".into(), Instant::now()));
     let mut window = Window { time: 0.0 };
     window.settle(&mut app, &ctx, 5);
-    assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+    let initial_height = app.composer_h;
+    app.questions.insert(id.clone(), StreamedQuestion { draft: String::new(), text: "Which?\n- A\n- B".into(), updated: Instant::now(), notified: false });
+    window.settle(&mut app, &ctx, 5);
+    assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+    assert!(app.composer_h > initial_height + 70.0);
     window.frame(&mut app, &ctx, vec![egui::Event::Key {
         key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
     }]);
@@ -456,4 +459,106 @@ fn a_streaming_fence_renders_as_code() {
 fn hashes_without_a_space_are_text() {
     assert_eq!(blocks("#hashtag"), vec![Block::Para("#hashtag".into())]);
     assert_eq!(blocks("####### seven"), vec![Block::Para("####### seven".into())]);
+}
+
+#[test]
+fn background_notifications_wait_for_stable_choices_and_fire_once() {
+    let (mut app, ctx, id) = chat_app(1, true);
+    app.state.thread_mut(&id).unwrap().busy = true;
+    let now = Instant::now();
+    app.questions.insert(id.clone(), StreamedQuestion { draft: String::new(),
+        text: "Which?\n- A\n- B".into(), updated: now, notified: false,
+    });
+    app.drain(&ctx, false);
+    assert!(app.take_interaction_notices(&ctx, now).is_empty());
+    let ready = now + CHOICE_DELAY;
+    assert_eq!(app.take_interaction_notices(&ctx, ready), vec![(id.clone(), tr("A question needs your reply."))]);
+    app.drain(&ctx, false);
+    assert!(app.take_interaction_notices(&ctx, ready).is_empty());
+
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { draft: String::new(),
+        notified: false, title: "Next?".into(), options: vec!["A".into(), "B".into()], reply,
+    });
+    app.drain(&ctx, false);
+    assert_eq!(app.take_interaction_notices(&ctx, ready).len(), 1);
+    assert!(app.take_interaction_notices(&ctx, ready).is_empty());
+}
+
+#[test]
+fn background_notifications_skip_answered_permissions() {
+    let (mut app, ctx, id) = chat_app(1, true);
+    app.permission_notices.insert(id.clone(), vec!["first".into()]);
+    app.apply(Action::Answer { thread: id.clone(), req: "first".into(), option: None, label: "Cancelled".into() });
+    assert!(app.take_interaction_notices(&ctx, Instant::now()).is_empty());
+    app.permission_notices.insert(id.clone(), vec!["second".into()]);
+    assert_eq!(app.take_interaction_notices(&ctx, Instant::now()), vec![(id, tr("A permission request needs your approval."))]);
+    assert!(app.take_interaction_notices(&ctx, Instant::now()).is_empty());
+}
+
+#[test]
+fn completed_turn_is_remembered_until_backgrounded_once() {
+    let (mut app, ctx, id) = chat_app(1, true);
+    app.state.thread_mut(&id).unwrap().busy = false;
+    app.pending_notices.insert("waiting".into(), (id.clone(), Instant::now()));
+    app.drain(&ctx, false);
+    app.drain(&ctx, false);
+    assert!(app.pending_notices.is_empty());
+    assert_eq!(app.take_completed_threads(), vec![id.clone()]);
+    assert!(app.take_completed_threads().is_empty());
+
+    app.completed_threads.insert(id.clone());
+    app.clear_completion_notice(&id);
+    assert!(app.take_completed_threads().is_empty());
+    app.completed_threads.insert(id.clone());
+    app.questions.insert(id, StreamedQuestion { draft: String::new(),
+        text: "Which?\n- A\n- B".into(), updated: Instant::now(), notified: false,
+    });
+    assert!(app.take_completed_threads().is_empty());
+}
+
+#[test]
+fn shift_and_ctrl_enter_insert_newlines_without_sending() {
+    let (mut app, ctx, _) = chat_app(1, true);
+    app.settings_open = false;
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 5);
+    app.focus_box = true;
+    window.frame(&mut app, &ctx, vec![]);
+    window.frame(&mut app, &ctx, vec![egui::Event::Text("第一行".into())]);
+    assert_eq!(app.draft.text, "第一行");
+    for modifiers in [Modifiers::SHIFT, Modifiers::CTRL] {
+        for pressed in [true, false] {
+            window.frame(&mut app, &ctx, vec![egui::Event::Key {
+                key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers,
+            }]);
+        }
+    }
+    assert_eq!(app.draft.text, "第一行\n\n");
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn custom_question_answer_keeps_both_newlines_until_enter() {
+    let (mut app, ctx, id) = chat_app(1, true);
+    app.settings_open = false;
+    app.draft.text = "unfinished".into();
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion {
+        draft: String::new(), notified: false, title: "Which?".into(), options: vec!["A".into(), "B".into()], reply,
+    });
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 5);
+    ctx.memory_mut(|m| m.request_focus(ui_key(("question-answer", id.as_str(), "Which?"))));
+    for (line, modifiers) in [("第一行", Modifiers::SHIFT), ("第二行", Modifiers::CTRL), ("第三行", Modifiers::NONE)] {
+        window.frame(&mut app, &ctx, vec![egui::Event::Text(line.into())]);
+        assert!(answer.try_recv().is_err());
+        for pressed in [true, false] {
+            window.frame(&mut app, &ctx, vec![egui::Event::Key {
+                key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers,
+            }]);
+        }
+    }
+    assert_eq!(answer.try_recv().unwrap(), "第一行\n第二行\n第三行");
+    assert_eq!(app.draft.text, "unfinished");
 }

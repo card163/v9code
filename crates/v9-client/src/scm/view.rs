@@ -158,7 +158,11 @@ impl RepoView {
             });
         }
         // the message and the commit button
-        let edit = ui.add(egui::TextEdit::multiline(&mut self.message).desired_rows(3).desired_width(f32::INFINITY).hint_text(tr("Message (Cmd+Enter to commit)")));
+        let message_id = ui.make_persistent_id("commit-message");
+        if ui.memory(|m| m.has_focus(message_id)) {
+            crate::ui::multiline_shortcuts(ui);
+        }
+        let edit = ui.add(egui::TextEdit::multiline(&mut self.message).id(message_id).desired_rows(3).desired_width(f32::INFINITY).hint_text(tr("Message (Cmd+Enter to commit)")));
         let can = !self.message.trim().is_empty() && !info.changes.is_empty() && self.job.is_none();
         let quick = edit.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         if (crate::ui::primary_button(ui, tr("Commit"), can, p) || quick) && can {
