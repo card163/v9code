@@ -167,7 +167,14 @@ impl App {
         } else {
             self.busy_since.remove(id);
         }
-        if busy {
+        if self.state.thread(id).is_some_and(|t| t.live && t.recovering) {
+            ui.horizontal(|ui| {
+                ui.add_space(16.);
+                ui.add(icons::spinner(p.accent));
+                ui.label(RichText::new(tr("Connection lost. Reconnecting to the same session…")).size(13.).color(p.weak));
+            });
+            ui.add_space(6.);
+        } else if busy {
             self.activity_line(ui, id, p);
         } else if let Some(&(n, _)) = self.reconnect.get(id) {
             // the connection dropped and is being brought back

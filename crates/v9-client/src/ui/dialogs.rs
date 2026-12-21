@@ -126,7 +126,7 @@ impl App {
                 self.pick_project_folders();
             }
             ui.add_space(18.0);
-            self.project_buttons(ui, &p, heading, &editing, &mut close);
+            self.project_buttons(ui, heading, &editing, &mut close);
         });
         if close {
             self.adding_project = false;
@@ -167,16 +167,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(tr("Add folders on this computer")).color(p.weak));
                     ui.add_space(10.0);
-                    let label = tr("Add");
-                    let font = egui::TextStyle::Button.resolve(ui.style());
-                    let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0 + 6.0 + galley.size().x + 28.0, 32.0), egui::Sense::click());
-                    let fill = if resp.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { p.bubble };
-                    ui.painter().rect_filled(r, 8.0, fill);
-                    let left = r.left() + 14.0;
-                    icons::paint(ui.painter(), Icon::FolderPlus, egui::Rect::from_center_size(egui::pos2(left + 9.0, r.center().y), egui::vec2(18.0, 18.0)), p.text);
-                    ui.painter().galley(egui::pos2(left + 24.0, r.center().y - galley.size().y / 2.0), galley, p.text);
-                    add = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                    add = dialog_button(ui, tr("Add"), true).clicked();
                 });
                 ui.add_space(14.0);
             } else {
@@ -230,14 +221,10 @@ impl App {
     }
 
     /// Create (or Save) and Cancel.
-    fn project_buttons(&mut self, ui: &mut egui::Ui, p: &theme::Palette, heading: &str, editing: &Option<String>, close: &mut bool) {
-        let stroke = egui::Stroke::new(1.0, p.line);
+    fn project_buttons(&mut self, ui: &mut egui::Ui, heading: &str, editing: &Option<String>, close: &mut bool) {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), DIALOG_BUTTON_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().button_padding.x = 14.0;
-            let ok = !self.add_paths.is_empty();
-            let (fill, color) = if ok { (p.text, p.card) } else { (p.bubble, p.weak) };
-            let btn = ui.add(egui::Button::new(RichText::new(if editing.is_some() { tr("Save") } else { heading }).color(color).bold()).fill(fill).stroke(egui::Stroke::NONE).corner_radius(8).min_size(egui::vec2(84.0, DIALOG_BUTTON_H)).sense(if ok { egui::Sense::click() } else { egui::Sense::hover() }));
-            if ok && btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let label = if editing.is_some() { tr("Save") } else { heading };
+            if dialog_button(ui, label, !self.add_paths.is_empty()).clicked() {
                 // one project, however many folders it has
                 let mut paths = std::mem::take(&mut self.add_paths).into_iter().map(|d| d.trim().trim_end_matches('/').to_string());
                 let mut pr = self.add_project.clone();
@@ -257,7 +244,7 @@ impl App {
                 self.dirty = true;
                 *close = true;
             }
-            if ui.add(egui::Button::new(RichText::new(tr("Cancel")).color(p.text)).fill(p.card).stroke(stroke).corner_radius(8).min_size(egui::vec2(64.0, DIALOG_BUTTON_H))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if dialog_button(ui, tr("Cancel"), true).clicked() {
                 *close = true;
             }
         });
@@ -271,10 +258,10 @@ impl App {
             ui.label(trf("Put the working tree back to \u{201c}{}\u{201d}.", &[label]));
             ui.label(tr("Edited files are rewritten and files created since are deleted. A safety checkpoint is taken first, so this can be undone."));
             ui.horizontal(|ui| {
-                if primary_button(ui, tr("Restore"), true, &palette_of(ctx)) {
+                if dialog_button(ui, tr("Restore"), true).clicked() {
                     actions.push(Action::ConfirmRestore);
                 }
-                if ui.button(tr("Cancel")).clicked() {
+                if dialog_button(ui, tr("Cancel"), true).clicked() {
                     actions.push(Action::CancelRestore);
                 }
             });

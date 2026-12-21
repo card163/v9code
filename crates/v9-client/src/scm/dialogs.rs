@@ -19,10 +19,10 @@ impl RepoView {
                 ui.label(text);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(button).clicked() {
+                    if crate::ui::dialog_button(ui, button, true).clicked() {
                         go = true;
                     }
-                    if ui.button(tr("Cancel")).clicked() {
+                    if crate::ui::dialog_button(ui, tr("Cancel"), true).clicked() {
                         cancel = true;
                     }
                 });
@@ -67,10 +67,10 @@ impl RepoView {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!name.trim().is_empty(), egui::Button::new(tr("Create"))).clicked() {
+                    if crate::ui::dialog_button(ui, tr("Create"), !name.trim().is_empty()).clicked() {
                         go = true;
                     }
-                    if ui.button(tr("Cancel")).clicked() {
+                    if crate::ui::dialog_button(ui, tr("Cancel"), true).clicked() {
                         cancel = true;
                     }
                 });
@@ -94,10 +94,10 @@ impl RepoView {
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!pubs.name.trim().is_empty(), egui::Button::new(tr("Publish"))).clicked() {
+                    if crate::ui::dialog_button(ui, tr("Publish"), !pubs.name.trim().is_empty()).clicked() {
                         go = true;
                     }
-                    if ui.button(tr("Cancel")).clicked() {
+                    if crate::ui::dialog_button(ui, tr("Cancel"), true).clicked() {
                         cancel = true;
                     }
                 });

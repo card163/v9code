@@ -31,7 +31,8 @@ struct ThreadTask {
 pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<(String, Vec<acp::Image>)>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
     let root = local::workspace(&cwd);
     // an open that hangs (a dead route, a proxy that never answers) must fail, or reconnecting stalls on it
-    let opened = tokio::time::timeout(Duration::from_secs(30), open_session(&link, &cwd, resume.as_deref(), root.is_some()))
+    let (status, mut recovery) = tmpsc::unbounded_channel();
+    let opened = tokio::time::timeout(Duration::from_secs(30), open_session(&link, &cwd, resume.as_deref(), root.is_some(), status))
         .await
         .unwrap_or_else(|_| Err("timed out connecting to the agent".to_string()));
     let (client, mut incoming, session, restored, choices, images, plugins) = match opened {
@@ -60,6 +61,7 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
 
     loop {
         tokio::select! {
+            Some(active) = recovery.recv() => task.emit.out(Out::Recovering { thread: task.thread.clone(), active }),
             cmd = cmds.recv() => match cmd {
                 None => break,
                 Some(cmd) => task.on_command(cmd),

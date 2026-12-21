@@ -52,10 +52,10 @@ impl CodeView {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button(if delete { tr("Delete") } else { tr("OK") }).clicked() {
+                if crate::ui::dialog_button(ui, if delete { tr("Delete") } else { tr("OK") }, true).clicked() {
                     go = true;
                 }
-                if ui.button(tr("Cancel")).clicked() {
+                if crate::ui::dialog_button(ui, tr("Cancel"), true).clicked() {
                     cancel = true;
                 }
             });

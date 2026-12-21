@@ -21,15 +21,7 @@ pub struct Lines {
 /// token, 404 unknown agent).
 pub async fn connect_ws(link: &ProxyLink) -> Result<Lines, String> {
     let url = link.url()?;
-    let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(|e| match e {
-        tokio_tungstenite::tungstenite::Error::Http(r) => match r.status().as_u16() {
-            401 => "the proxy rejected the access token (401)".to_string(),
-            404 => "the proxy does not know that agent (404)".to_string(),
-            503 => "the proxy has no free session slot (503)".to_string(),
-            c => format!("the proxy answered HTTP {c}"),
-        },
-        e => format!("cannot reach the proxy: {e}"),
-    })?;
+    let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(connect_error)?;
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
@@ -127,4 +119,16 @@ pub fn spawn_stdio(spec: Spawn<'_>) -> Result<(Lines, Child), String> {
         }
     });
     Ok((Lines { tx: out_tx, rx: in_rx }, child))
+}
+
+pub(crate) fn connect_error(e: tokio_tungstenite::tungstenite::Error) -> String {
+    match e {
+        tokio_tungstenite::tungstenite::Error::Http(r) => match r.status().as_u16() {
+            401 => "the proxy rejected the access token (401)".to_string(),
+            404 => "the proxy does not know that agent (404)".to_string(),
+            503 => "the proxy has no free session slot (503)".to_string(),
+            c => format!("the proxy answered HTTP {c}"),
+        },
+        e => format!("cannot reach the proxy: {e}"),
+    }
 }

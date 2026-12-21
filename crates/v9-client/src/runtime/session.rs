@@ -46,8 +46,8 @@ pub(super) fn restore_method(init: &Value) -> Option<Restore> {
 /// Client, incoming messages, session id, whether a restore was tried (and worked), choices, and whether the agent takes images.
 pub(super) type Opened = (AcpClient, tmpsc::UnboundedReceiver<Incoming>, String, Option<bool>, acp::Choices, bool, Vec<(String, String)>);
 
-pub(super) async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>, workspace: bool) -> Result<Opened, String> {
-    let (client, mut incoming) = AcpClient::new(connect_ws(link).await?);
+pub(super) async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&str>, workspace: bool, status: tmpsc::UnboundedSender<bool>) -> Result<Opened, String> {
+    let (client, mut incoming) = AcpClient::new(v9_core::recovery::connect_with_status(link, move |active| { let _ = status.send(active); }).await?);
     let rpc = |e: RpcError| e.to_string();
     let mut init_params = acp::initialize_params_with("v9-client", env!("CARGO_PKG_VERSION"), workspace);
     if workspace {

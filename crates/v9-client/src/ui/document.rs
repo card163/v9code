@@ -42,15 +42,11 @@ struct DocumentLayout {
 }
 
 impl DocumentLayout {
-    fn new(blocks: &[Block], text: &str, source: Id) -> Self {
+    fn new(blocks: &[Block], source: Id) -> Self {
         let mut layout = Self {
             source: Some(source),
             ..Default::default()
         };
-        let mut fences = text
-            .lines()
-            .filter(|s| s.trim_start().starts_with("```"))
-            .step_by(2);
         let mut last_item = false;
         for (block, b) in blocks.iter().enumerate() {
             let item = matches!(b, Block::Bullet(..) | Block::Numbered(..));
@@ -64,13 +60,12 @@ impl DocumentLayout {
                 18.
             };
             last_item = item;
-            let mermaid = matches!(b, Block::Code(_))
-                && fences.next().is_some_and(|s| s.trim() == "```mermaid");
+            let mermaid = matches!(b, Block::Code(lang, _) if lang.eq_ignore_ascii_case("mermaid"));
             let (count, estimate) = match b {
                 Block::Table(rows, _) => (rows.len(), 42.),
                 Block::Heading(..) => (1, 34.),
-                Block::Code(_) if mermaid => (1, 240.),
-                Block::Code(t) => (1, 22. + 17. * t.lines().count() as f32),
+                Block::Code(..) if mermaid => (1, 240.),
+                Block::Code(_, t) => (1, 42. + 17. * t.lines().count() as f32),
                 Block::Quote(t) => (1, 20. + 21. * t.lines().count() as f32),
                 Block::Para(t) => (1, 21. * t.lines().count() as f32),
                 _ => (1, 21.),
@@ -130,7 +125,7 @@ fn show_in_area(ui: &mut Ui, path: &Path, text: &str, area: ScrollArea) -> Optio
                     let mut layout = ui
                         .data_mut(|d| d.remove_temp::<DocumentLayout>(key))
                         .filter(|l| l.source == Some(source))
-                        .unwrap_or_else(|| DocumentLayout::new(&blocks, text, source));
+                        .unwrap_or_else(|| DocumentLayout::new(&blocks, source));
                     let first = layout
                         .offsets
                         .partition_point(|&y| y <= viewport.top())
@@ -179,9 +174,9 @@ fn show_in_area(ui: &mut Ui, path: &Path, text: &str, area: ScrollArea) -> Optio
                                     .inner_margin(10)
                                     .show(ui, |ui| inline_label(ui, t, &p));
                             }
-                            Block::Code(t) => {
+                            Block::Code(lang, t) => {
                                 if !row.mermaid || !flow(ui, t) {
-                                    code_block(ui, t, &p);
+                                    code_block(ui, lang, t, &p);
                                 }
                             }
                             Block::Table(rows, header) => {
@@ -523,7 +518,7 @@ fn long_document_viewport() {
                 let path = Path::new("long.md");
                 let mut area = ScrollArea::vertical();
                 if frame == 3 {
-                    let layout = DocumentLayout::new(&cached_blocks(&text), &text, ui.scope_id());
+                    let layout = DocumentLayout::new(&cached_blocks(&text), ui.scope_id());
                     area = area.vertical_scroll_offset(layout.offsets.last().unwrap() - 600.);
                 }
                 show_in_area(ui, path, &text, area);

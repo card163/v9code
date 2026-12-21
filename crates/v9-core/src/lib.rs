@@ -9,3 +9,5 @@ pub mod link;
 pub mod net;
 pub mod rpc;
 pub mod transport;
+
+pub mod recovery;

@@ -358,13 +358,10 @@ fn edit_box(ui: &mut egui::Ui, edit: &mut Editing, item: &Item, col: f32, p: &th
                 let can_save = ui.data(|d| d.get_temp::<bool>(egui::Id::NULL.with(("edit-message", id, n)).with("can"))).unwrap_or(false);
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (save_fill, save_ink) = if can_save { (p.text, p.card) } else { (p.bubble, p.weak) };
-                    let save = ui.add(egui::Button::new(RichText::new(tr("Save")).size(15.0).color(save_ink)).fill(save_fill).stroke(egui::Stroke::NONE).corner_radius(10).min_size(egui::vec2(0.0, 32.0)).sense(if can_save { egui::Sense::click() } else { egui::Sense::hover() }));
-                    if can_save && save.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if dialog_button(ui, tr("Save"), can_save).clicked() {
                         finish = Some(true);
                     }
-                    let cancel = ui.add(egui::Button::new(RichText::new(tr("Cancel")).size(15.0)).frame(false).min_size(egui::vec2(0.0, 32.0)));
-                    if cancel.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if dialog_button(ui, tr("Cancel"), true).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
                         finish = Some(false);
                     }
                     edit_info_mark(ui, p);

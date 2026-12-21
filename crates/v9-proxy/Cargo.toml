@@ -6,6 +6,7 @@ license.workspace = true
 description = "V9 Code ACP proxy: serves local agents over WebSocket behind a token, chains to other proxies, and lets agents delegate to each other"
 
 [dependencies]
+getrandom = "0.3"
 v9-core.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

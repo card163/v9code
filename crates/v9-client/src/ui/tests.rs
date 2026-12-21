@@ -290,21 +290,17 @@ fn clicking_a_live_choice_bypasses_the_prompt_queue() {
     app.settings_open = false;
     app.state.thread_mut(&id).unwrap().busy = true;
     let (reply, mut answer) = tokio::sync::oneshot::channel();
-    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { draft: String::new(),
+    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { selected: None, draft: String::new(),
         notified: false, title: "Which?".into(), options: vec!["First option".into(), "Second option".into()], reply,
     });
     let mut window = Window { time: 0.0 };
     window.settle(&mut app, &ctx, 5);
-    let out = window.frame(&mut app, &ctx, vec![]);
-    let pos = out.shapes.iter().find_map(|s| match &s.shape {
-        egui::Shape::Text(t) if t.galley.text() == "Second option" => Some(t.pos + t.galley.size() * 0.5),
-        _ => None,
-    }).unwrap();
-    for pressed in [true, false] {
-        window.frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-        }]);
-    }
+    click_question_text(&mut window, &mut app, &ctx, "First option");
+    assert_eq!(app.live_questions[&id][0].selected, Some(0));
+    click_question_text(&mut window, &mut app, &ctx, "Second option");
+    assert_eq!(app.live_questions[&id][0].selected, Some(1));
+    assert_eq!(answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    click_question_text(&mut window, &mut app, &ctx, tr("Submit answer"));
     assert_eq!(answer.try_recv().unwrap(), "Second option");
     assert!(app.state.thread(&id).unwrap().busy);
     assert!(app.queue.is_empty());
@@ -318,7 +314,7 @@ fn inline_choices_reserve_space_and_preserve_the_draft() {
     let mut window = Window { time: 0.0 };
     window.settle(&mut app, &ctx, 5);
     let initial_height = app.composer_h;
-    app.questions.insert(id.clone(), StreamedQuestion { draft: String::new(), text: "Which?\n- A\n- B".into(), updated: Instant::now(), notified: false });
+    app.questions.insert(id.clone(), StreamedQuestion { selected: None, draft: String::new(), text: "Which?\n- A\n- B".into(), updated: Instant::now(), notified: false });
     window.settle(&mut app, &ctx, 5);
     assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
     assert!(app.composer_h > initial_height + 70.0);
@@ -350,7 +346,7 @@ fn markdown_blocks() {
             Block::Para("first line\nsecond line".into()),
             Block::Bullet(0, "one".into()),
             Block::Bullet(0, "two".into()),
-            Block::Code("let x = 1;\n\nlet y = 2;".into()),
+            Block::Code("rust".into(), "let x = 1;\n\nlet y = 2;".into()),
             Block::Para("after".into()),
         ]
     );
@@ -452,7 +448,7 @@ fn lead_in_labels_are_bold() {
 
 #[test]
 fn a_streaming_fence_renders_as_code() {
-    assert_eq!(blocks("text\n```\nopen"), vec![Block::Para("text".into()), Block::Code("open".into())]);
+    assert_eq!(blocks("text\n```\nopen"), vec![Block::Para("text".into()), Block::Code(String::new(), "open".into())]);
 }
 
 #[test]
@@ -466,7 +462,7 @@ fn background_notifications_wait_for_stable_choices_and_fire_once() {
     let (mut app, ctx, id) = chat_app(1, true);
     app.state.thread_mut(&id).unwrap().busy = true;
     let now = Instant::now();
-    app.questions.insert(id.clone(), StreamedQuestion { draft: String::new(),
+    app.questions.insert(id.clone(), StreamedQuestion { selected: None, draft: String::new(),
         text: "Which?\n- A\n- B".into(), updated: now, notified: false,
     });
     app.drain(&ctx, false);
@@ -477,7 +473,7 @@ fn background_notifications_wait_for_stable_choices_and_fire_once() {
     assert!(app.take_interaction_notices(&ctx, ready).is_empty());
 
     let (reply, _rx) = tokio::sync::oneshot::channel();
-    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { draft: String::new(),
+    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { selected: None, draft: String::new(),
         notified: false, title: "Next?".into(), options: vec!["A".into(), "B".into()], reply,
     });
     app.drain(&ctx, false);
@@ -511,7 +507,7 @@ fn completed_turn_is_remembered_until_backgrounded_once() {
     app.clear_completion_notice(&id);
     assert!(app.take_completed_threads().is_empty());
     app.completed_threads.insert(id.clone());
-    app.questions.insert(id, StreamedQuestion { draft: String::new(),
+    app.questions.insert(id, StreamedQuestion { selected: None, draft: String::new(),
         text: "Which?\n- A\n- B".into(), updated: Instant::now(), notified: false,
     });
     assert!(app.take_completed_threads().is_empty());
@@ -544,7 +540,7 @@ fn custom_question_answer_keeps_both_newlines_until_enter() {
     app.settings_open = false;
     app.draft.text = "unfinished".into();
     let (reply, mut answer) = tokio::sync::oneshot::channel();
-    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion {
+    app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { selected: None,
         draft: String::new(), notified: false, title: "Which?".into(), options: vec!["A".into(), "B".into()], reply,
     });
     let mut window = Window { time: 0.0 };
@@ -561,4 +557,123 @@ fn custom_question_answer_keeps_both_newlines_until_enter() {
     }
     assert_eq!(answer.try_recv().unwrap(), "第一行\n第二行\n第三行");
     assert_eq!(app.draft.text, "unfinished");
+}
+
+#[test]
+fn mixed_reply_keeps_image_order_and_ignores_code_links() {
+    let text = "![一](/out/a.png)\n![二](/out/b.jpg)\n[报告](/out/report.pdf)\n```python title\n# ![例](/out/x.png)";
+    let files = artifacts(text, None);
+    let paths: Vec<_> = files.iter().map(|a| (a.path.to_str().unwrap(), a.image)).collect();
+    assert_eq!(paths, [("/out/a.png", true), ("/out/b.jpg", true), ("/out/report.pdf", false)]);
+    assert_eq!(blocks(text).pop(), Some(Block::Code("python".into(), "# ![例](/out/x.png)".into())));
+}
+
+#[test]
+fn second_question_routes_answer_without_losing_first_draft() {
+    let (mut app, ctx, id) = chat_app(1, true);
+    app.settings_open = false;
+    let (first, mut first_rx) = tokio::sync::oneshot::channel();
+    let (second, mut second_rx) = tokio::sync::oneshot::channel();
+    for (title, reply) in [("First?", first), ("Second?", second)] {
+        app.live_questions.entry(id.clone()).or_default().push_back(LiveQuestion { selected: None,
+            draft: format!("Draft for {title}"), notified: true, title: title.into(),
+            options: vec!["One".into(), "Two\nMore details".into()], reply,
+        });
+    }
+    ctx.data_mut(|d| d.insert_temp(ui_key(("question-page", id.as_str())), 1usize));
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 5);
+    click_question_text(&mut window, &mut app, &ctx, "More details");
+    assert_eq!(second_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    click_question_text(&mut window, &mut app, &ctx, tr("Submit answer"));
+    assert_eq!(second_rx.try_recv().unwrap(), "Two\nMore details");
+    assert_eq!(first_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    assert_eq!(app.live_questions[&id][0].draft, "Draft for First?");
+}
+
+fn click_question_text(window: &mut Window, app: &mut App, ctx: &egui::Context, label: &str) {
+    let out = window.frame(app, ctx, vec![]);
+    let pos = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+        _ => None,
+    }).unwrap();
+    for pressed in [true, false] {
+        window.frame(app, ctx, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }]);
+    }
+}
+
+#[test]
+fn gallery_thumbnail_switches_preview_and_file_without_moving_the_rail() {
+    let ctx = egui::Context::default();
+    let dir = std::env::temp_dir().join(new_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<_> = [(400, 240), (170, 360), (300, 300)].into_iter().enumerate().map(|(i, (w, h))| {
+        let path = dir.join(format!("gallery-{i}.png"));
+        image::RgbImage::new(w, h).save(&path).unwrap();
+        Artifact { path, image: true, remote: false }
+    }).collect();
+    let frame = |events| {
+        let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 640.0))), ..Default::default() }, |ui| {
+            gallery_ui(ui, "test", &[&files[0], &files[1], &files[2]], &theme::pal(ui), 600.0);
+        });
+        out.textures_delta.clear();
+        out
+    };
+    let bounds = |out: &egui::FullOutput| out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.rect.size() == egui::vec2(82.0, 54.0) => Some(r.rect),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let first = frame(vec![]);
+    let rail = bounds(&first);
+    let pos = rail[0].center() + egui::vec2(0.0, 62.0);
+    for pressed in [true, false] {
+        frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }]);
+    }
+    let after = frame(vec![]);
+    assert_eq!(bounds(&after), rail);
+    for label in ["2 / 3", "gallery-1.png"] {
+        assert!(after.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)), "{label}");
+    }
+    let click = |pos| {
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]);
+        }
+    };
+    click(rail[0].left_top() + egui::vec2(-202.0, 120.0));
+    frame(vec![]);
+    let enlarged_rail = |out: &egui::FullOutput| out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.rect.size() == egui::vec2(96.0, 54.0) => Some(r.rect),
+        _ => None,
+    });
+    let first_thumb = enlarged_rail(&frame(vec![])).expect("enlarged gallery");
+    click(first_thumb.center());
+    assert!(enlarged_rail(&frame(vec![])).is_some());
+    let arrow = |key| {
+        for pressed in [true, false] {
+            frame(vec![egui::Event::Key {
+                key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+            }]);
+        }
+        frame(vec![])
+    };
+    for (key, label) in [(Key::ArrowLeft, "3 / 3"), (Key::ArrowRight, "1 / 3"), (Key::ArrowRight, "2 / 3")] {
+        let out = arrow(key);
+        assert!(enlarged_rail(&out).is_some());
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)), "{label}");
+    }
+    frame(vec![egui::Event::Key {
+        key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]);
+    let closed = arrow(Key::ArrowRight);
+    assert!(enlarged_rail(&closed).is_none());
+    for label in ["2 / 3", "gallery-1.png"] {
+        assert!(closed.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)), "{label}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -301,9 +301,147 @@ fn file_size_text(bytes: u64) -> String {
     }
 }
 
+fn gallery_texture(ctx: &egui::Context, thread: &str, a: &Artifact) -> Option<egui::TextureHandle> {
+    if a.remote {
+        artifact_texture(ctx, &fetched(thread, &a.path)??)
+    } else {
+        artifact_texture(ctx, &a.path)
+    }
+}
+
+fn image_clicked(ui: &mut egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect, id: egui::Id) -> bool {
+    egui::Image::new(tex).corner_radius(12).paint_at(ui, rect);
+    ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::ZoomIn).clicked()
+}
+
+fn zoomable_image(ui: &mut egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect, id: egui::Id) {
+    if image_clicked(ui, tex, rect, id) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, true));
+    }
+    if ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false) && lightbox(ui.ctx(), id.with("box"), tex) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, false));
+    }
+}
+
+fn gallery_rail(ui: &mut egui::Ui, id: egui::Id, strip: egui::Rect, thread: &str, images: &[&Artifact], current: usize) -> usize {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(strip).id_salt(id));
+    let ui = &mut child;
+    let count = images.len();
+    let p = theme::pal(ui);
+    let mut selected = current;
+    let last = id.with("rail-selection");
+    {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let mut scroll = egui::ScrollArea::vertical().max_height(strip.height()).auto_shrink([false, false]);
+        if ui.data(|d| d.get_temp::<usize>(last)) != Some(current) {
+            let page = ((strip.height() + 8.0) / 62.0).floor().max(1.0) as usize;
+            scroll = scroll.vertical_scroll_offset((selected / page * page * 62) as f32);
+        }
+        scroll.show_rows(ui, 54.0, count, |ui, rows| {
+            for i in rows {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
+                if resp.clicked() {
+                    selected = i;
+                }
+                if !ui.is_rect_visible(rect) { continue; }
+                ui.painter().rect_filled(rect, 7, p.bubble);
+                if let Some(tex) = gallery_texture(ui.ctx(), thread, images[i]) {
+                    let bounds = rect.shrink(3.0);
+                    let size = tex.size_vec2();
+                    let scale = (bounds.width() / size.x).min(bounds.height() / size.y);
+                    egui::Image::new(&tex).corner_radius(4).paint_at(ui, egui::Rect::from_center_size(rect.center(), size * scale));
+                } else {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, i + 1, egui::FontId::proportional(13.0), p.weak);
+                }
+                let stroke = if i == selected { egui::Stroke::new(2.0, p.accent) }
+                    else { egui::Stroke::new(1.0, if resp.hovered() { p.weak } else { p.line }) };
+                ui.painter().rect_stroke(rect, 7, stroke, egui::StrokeKind::Inside);
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(images[i].path.file_name().unwrap_or_default().to_string_lossy());
+            }
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(last, selected));
+    selected
+}
+
+/// Keep the rail fixed when switching between portrait and landscape images.
+pub(super) fn gallery_ui(ui: &mut egui::Ui, thread: &str, images: &[&Artifact], p: &theme::Palette, col: f32) {
+    let id = ui.make_persistent_id(("gallery", thread, &images[0].path));
+    let count = images.len();
+    let current = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(count - 1);
+    let mut selected = current;
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui.button("◀").clicked() {
+            selected = (current + count - 1) % count;
+        }
+        ui.label(format!("{} / {count}", current + 1));
+        if ui.button("▶").clicked() {
+            selected = (current + 1) % count;
+        }
+    });
+    ui.add_space(10.0);
+    let width = col.min(ui.available_width());
+    let rail = (width * 0.2).clamp(52.0, 82.0);
+    let main = (width - rail - 12.0).clamp(1.0, 380.0);
+    let (area, _) = ui.allocate_exact_size(egui::vec2(main + 12.0 + rail, 240.0), egui::Sense::hover());
+    let preview = egui::Rect::from_min_size(area.min, egui::vec2(main, area.height()));
+    let strip = egui::Rect::from_min_max(preview.right_top() + egui::vec2(12.0, 0.0), area.max);
+    selected = gallery_rail(ui, id, strip, thread, images, selected);
+    let open = id.with("expanded");
+    if ui.data(|d| d.get_temp::<bool>(open)).unwrap_or(false) {
+        ui.input_mut(|input| {
+            if input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                selected = (selected + count - 1) % count;
+            }
+            if input.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                selected = (selected + 1) % count;
+            }
+        });
+        let close = lightbox_view(ui.ctx(), open, |ui, rect| {
+            let width = (rect.width() * 0.14).clamp(62.0, 96.0);
+            let height = (images.len() as f32 * 62.0 - 8.0).min((rect.height() - 128.0).max(54.0));
+            let strip = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 24.0 - width / 2.0, rect.center().y), egui::vec2(width, height),
+            );
+            selected = gallery_rail(ui, open, strip, thread, images, selected);
+            let mut bounds = rect.shrink(32.0);
+            bounds.max.x = strip.left() - 20.0;
+            if let Some(tex) = gallery_texture(ui.ctx(), thread, images[selected]) {
+                paint_enlarged(ui, bounds, &tex);
+            } else {
+                ui.painter().text(bounds.center(), egui::Align2::CENTER_CENTER, images[selected].path.file_name().unwrap_or_default().to_string_lossy(), egui::FontId::proportional(14.0), Color32::WHITE);
+            }
+            Some(strip)
+        });
+        if close {
+            ui.data_mut(|d| d.insert_temp(open, false));
+        }
+    }
+    if selected != current {
+        ui.data_mut(|d| d.insert_temp(id, selected));
+        ui.ctx().request_repaint();
+    }
+    let image = images[selected];
+    if let Some(tex) = gallery_texture(ui.ctx(), thread, image) {
+        let size = tex.size_vec2();
+        let scale = (preview.width() / size.x).min(preview.height() / size.y).min(1.0);
+        let rect = egui::Rect::from_center_size(preview.center(), size * scale);
+        if image_clicked(ui, &tex, rect, id.with("preview")) {
+            ui.data_mut(|d| d.insert_temp(open, true));
+            ui.ctx().request_repaint();
+        }
+    } else {
+        ui.painter().rect_filled(preview, 12, p.card);
+        ui.painter().text(preview.center(), egui::Align2::CENTER_CENTER, image.path.file_name().unwrap_or_default().to_string_lossy(), egui::FontId::proportional(13.0), p.weak);
+    }
+    artifact_ui(ui, thread, image, p, col, true);
+}
+
 /// A file the agent made: a picture shows large (click to enlarge), and every file gets a card with
 /// its name and kind and an Open button; the arrow beside it offers showing it in the file manager.
-pub(super) fn artifact_ui(ui: &mut egui::Ui, thread: &str, a: &Artifact, p: &theme::Palette, col: f32) {
+pub(super) fn artifact_ui(ui: &mut egui::Ui, thread: &str, a: &Artifact, p: &theme::Palette, col: f32, gallery: bool) {
     // a file of the agent's computer shows once its copy is here
     let local;
     let a = if a.remote {
@@ -320,18 +458,13 @@ pub(super) fn artifact_ui(ui: &mut egui::Ui, thread: &str, a: &Artifact, p: &the
     };
     ui.add_space(10.0);
     let name = a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if a.image {
+    if a.image && !gallery {
         if let Some(tex) = artifact_texture(ui.ctx(), &a.path) {
             let open_id = ui.make_persistent_id(("artifact-open", &a.path));
-            let [w, h] = tex.size();
-            let scale = ((col * 0.8) / w as f32).min(360.0 / h as f32).min(1.0);
-            let resp = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * scale, h as f32 * scale)).corner_radius(12).sense(egui::Sense::click()));
-            if resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
-            }
-            if ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) && lightbox(ui.ctx(), open_id.with("box"), &tex) {
-                ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
-            }
+            let size = tex.size_vec2();
+            let scale = ((col * 0.8) / size.x).min(360.0 / size.y).min(1.0);
+            let (rect, _) = ui.allocate_exact_size(size * scale, egui::Sense::hover());
+            zoomable_image(ui, &tex, rect, open_id);
             ui.add_space(8.0);
         }
     }
@@ -397,20 +530,31 @@ pub(super) fn pic_ui(ui: &mut egui::Ui, data: &str, col: f32) {
 /// A picture over the whole window on a dark veil. Click anywhere, the cross or Esc closes it;
 /// returns true when it should close.
 pub(super) fn lightbox(ctx: &egui::Context, id: egui::Id, tex: &egui::TextureHandle) -> bool {
+    lightbox_view(ctx, id, |ui, rect| {
+        paint_enlarged(ui, rect.shrink(48.0), tex);
+        None
+    })
+}
+
+fn paint_enlarged(ui: &egui::Ui, bounds: egui::Rect, tex: &egui::TextureHandle) {
+    let size = tex.size_vec2();
+    let fit = (bounds.width() / size.x).min(bounds.height() / size.y).clamp(0.0, 3.0);
+    let img = egui::Rect::from_center_size(bounds.center(), size * fit);
+    egui::Image::new(tex).corner_radius(6).paint_at(ui, img);
+    if ui.rect_contains_pointer(img) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomOut);
+    }
+}
+
+// The optional returned rectangle is interactive and must not dismiss the viewer.
+fn lightbox_view(ctx: &egui::Context, id: egui::Id, draw: impl FnOnce(&mut egui::Ui, egui::Rect) -> Option<egui::Rect>) -> bool {
     let screen = ctx.content_rect();
     let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
     egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
         ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(225));
-        let [w, h] = tex.size();
-        let fit = ((rect.width() - 96.0) / w as f32).min((rect.height() - 96.0) / h as f32).clamp(0.05, 3.0);
-        let size = egui::vec2(w as f32 * fit, h as f32 * fit);
-        let img = egui::Rect::from_center_size(rect.center(), size);
-        egui::Image::new(tex).fit_to_exact_size(size).corner_radius(6).paint_at(ui, img);
+        let controls = draw(ui, rect);
         let hover = resp.hover_pos();
-        if hover.is_some_and(|p| img.contains(p)) {
-            ctx.set_cursor_icon(egui::CursorIcon::ZoomOut);
-        }
         // the cross at the top right
         let cross = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-32.0, 32.0), egui::vec2(36.0, 36.0));
         let over = hover.is_some_and(|p| cross.contains(p));
@@ -422,7 +566,7 @@ pub(super) fn lightbox(ctx: &egui::Context, id: egui::Id, tex: &egui::TextureHan
         if over {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.clicked() {
+        if resp.clicked() && !controls.is_some_and(|r| resp.interact_pointer_pos().is_some_and(|pos| r.contains(pos))) {
             close = true;
         }
     });

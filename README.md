@@ -174,6 +174,8 @@ The client speaks English and Chinese. With no choice saved it follows the syste
 
 Push a tag like `v0.0.5` and the `Release` workflow builds the client and the proxy for macOS (Apple silicon and Intel), Linux and Windows and publishes them as a GitHub release. Run it by hand from the Actions tab (with the tag) to add platforms to an existing release.
 
+`scripts/release.sh` does the whole thing: it checks the tree, runs the checks, bumps the version, commits `Release X.Y.Z`, tags it and pushes (see DEVELOPMENT.md).
+
 macOS builds are signed with a Developer ID certificate and notarized when these repository secrets are set (the same ones the V8 project uses): `APPLE_CERTIFICATE` (base64 of the `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`. Without them the macOS build is left unsigned.
 
 On macOS the release carries a guided installer (`V9-Code-…-macos-arm64.pkg` / `-macos-x64.pkg`: Introduction, License, Destination, Install, Summary, in English and Chinese) next to the plain `.zip` of the app. It is built by `assets/make-pkg.sh` (resources in `assets/pkg/`). To have the `.pkg` itself signed and notarized, add a "Developer ID Installer" certificate as `APPLE_INSTALLER_CERTIFICATE` (base64 of its `.p12`; the password is `APPLE_INSTALLER_CERTIFICATE_PASSWORD`, or `APPLE_CERTIFICATE_PASSWORD` when omitted). Without it the `.pkg` is unsigned, and macOS asks the user to approve it in System Settings > Privacy & Security.

@@ -23,6 +23,7 @@ pub(crate) mod document;
 mod actions;
 mod artifact;
 mod chat;
+mod question;
 mod chat_layout;
 mod composer;
 mod composer_footer;
@@ -58,7 +59,7 @@ pub use self::markdown::*;
 use self::settings_widgets::*;
 use self::{demo::*, draft::*, send::*, settings::*, widgets::*};
 pub use self::style::*;
-pub(crate) use self::{diff::diff_lines, widgets::primary_button};
+pub(crate) use self::{diff::diff_lines, widgets::{dialog_button, primary_button}};
 use self::{chat_layout::*, items::*, menus::*, messages::*, usage::*, voice_ui::*, window::*};
 
 /// The tabs of the right-hand pane.
@@ -189,6 +190,7 @@ fn choice_prompt(text: &str) -> Option<(&str, Vec<&str>)> {
 const CHOICE_DELAY: Duration = Duration::from_millis(650);
 
 struct StreamedQuestion {
+    selected: Option<usize>,
     draft: String,
     text: String,
     updated: Instant,
@@ -196,6 +198,7 @@ struct StreamedQuestion {
 }
 
 struct LiveQuestion {
+    selected: Option<usize>,
     draft: String,
     notified: bool,
     title: String,

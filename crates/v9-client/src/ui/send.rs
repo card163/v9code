@@ -39,7 +39,7 @@ impl App {
     pub(super) fn send_queued(&mut self) {
         let ids: Vec<String> = self.queue.iter().filter(|(_, q)| !q.is_empty()).map(|(id, _)| id.clone()).collect();
         for id in ids {
-            let idle = self.state.thread(&id).is_some_and(|t| t.live && !t.busy && !t.connecting);
+            let idle = self.state.thread(&id).is_some_and(|t| t.live && !t.recovering && !t.busy && !t.connecting);
             if !idle {
                 continue;
             }

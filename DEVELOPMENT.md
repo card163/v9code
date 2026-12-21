@@ -10,6 +10,7 @@ crates/
   v9-proxy/    代理服务（工作区、文件、协作、中继）及 `v9-mock-agent`。
   v9-client/   桌面客户端：状态/逻辑在 lib，窗口在 `ui`，入口在 main.rs。
 assets/        图标、安装包与签名脚本
+scripts/       开发用脚本（`release.sh`：发版）
 docs 与规范    README.md（产品与用法）、DEVELOPMENT.md（本文）
 ```
 
@@ -169,9 +170,35 @@ cargo clippy --workspace --all-targets -- -D warnings   # 现在是零警告：�
 - 依赖版本统一写在根 `Cargo.toml` 的 `[workspace.dependencies]`，各 crate 用 `workspace = true`。新增依赖要说明用途，优先选用已有依赖能解决的方案。
 - `Cargo.lock` 入库，发布使用 `--locked`。
 - 提交信息用一句话说明“做了什么”；重构与功能改动分开提交，重构提交不改变行为。
-- 发布流程见 README 的 Releases 一节。
+- 发版用 `scripts/release.sh`，见下面第 10 节；构建的细节（签名、安装包）见 README 的 Releases 一节。
 
-## 10. 重构清单（待办）
+## 10. 发版
+
+发版 = 把版本号升一级、提交 `Release X.Y.Z`、打标签 `vX.Y.Z` 并推送。**标签一推送，GitHub Actions 的 `Release` 工作流就开始为 macOS（Apple 芯片和 Intel）、Linux、Windows 构建客户端和代理，并发布成 GitHub Release**，所以推送之后不能撤回，只能再发一个新版本。这些步骤都由脚本完成：
+
+```sh
+scripts/release.sh                 # 补丁号加一：0.0.11 -> 0.0.12
+scripts/release.sh minor           # 0.0.11 -> 0.1.0
+scripts/release.sh major           # 0.0.11 -> 1.0.0
+scripts/release.sh 0.2.0           # 指定版本
+scripts/release.sh --dry-run       # 只检查并显示计划，什么都不改
+```
+
+选项：`--skip-checks`（跳过检查，只在刚跑过时用）、`--yes`（推送前不再询问）、`-m "说明"`（写进提交信息正文）。
+
+脚本依次做这些事，任何一步失败就停下：
+
+1. **检查工作区**：在 `main` 分支；没有未提交的改动（发版提交里只能有版本号）；不落后于 `origin/main`；标签 `vX.Y.Z` 在本地和远端都还不存在；新版本比当前版本新。
+2. **跑检查**：`cargo check`、`cargo clippy -- -D warnings`、`cargo test`，都带 `--locked`。
+3. **升版本号**：只改 `Cargo.toml` 的 `[workspace.package]` 里的 `version`，让 cargo 同步 `Cargo.lock`，再用 `--locked` 确认锁文件跟上了；若除这两个文件外还有别的改动就中止并还原。
+4. **提交并打标签**：提交信息 `Release X.Y.Z`，标签是轻量标签（和以前的一样）。
+5. **推送**：问一句确认，然后先推 `main`，再推标签。最后用 `gh run list` 显示流水线状态（装了 `gh` 的话）。
+
+发版前先把要发的改动提交好；发版之后用 `gh run watch`（或仓库的 Actions 页面）看三个平台是否都构建成功。macOS 的签名、公证和安装包需要的仓库密钥见 README 的 Releases 一节。
+
+脚本里用到的 `awk`、`sort -V` 在 macOS 和 Linux 上都有；改脚本后至少跑 `bash -n scripts/release.sh` 和 `scripts/release.sh --dry-run`。
+
+## 11. 重构清单（待办）
 
 - [x] `code/editor.rs`：`CodeView::editor` 已按“快捷键 / 路径栏 / 查找替换 / 多光标 / 补全按键 / 状态栏 / 小地图 / 文本区”拆成方法，帧内共享的局部变量收在 `EditorFrame`。`text_area` 约 180 行，其中的 egui 闭包还可以再细分。
 - [x] `ui/mod.rs` 从 1225 行降到约 580 行：小控件、主题字体、补丁显示、草稿、标签开合、线程目标都已搬出。

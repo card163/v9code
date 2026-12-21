@@ -379,7 +379,7 @@ fn tools(computer: &str) -> Value {
     if computer.contains(ASK_RULE) {
         list.as_array_mut().unwrap().push(json!({
             "name": "ask_user",
-            "description": "Show a single-choice dialog and return the selected text during this turn. Cancellation means no choice was made.",
+            "description": "Show a single-choice dialog and return the selected text during this turn. Each option may include a short title followed by a newline and a helpful description. Cancellation means no choice was made.",
             "inputSchema": {"type": "object", "required": ["question", "options"], "properties": {
                 "question": {"type": "string", "minLength": 1, "maxLength": 500},
                 "options": {"type": "array", "minItems": 2, "maxItems": 10, "uniqueItems": true,

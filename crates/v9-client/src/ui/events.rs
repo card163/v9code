@@ -27,14 +27,20 @@ impl App {
             self.dirty = true;
             // only what happens in the thread on screen moves its scroll position
             self.scroll_down |= match &out {
+                Out::Recovering { .. } => false,
                 Out::Event(e) => self.state.selected.as_deref() == Some(e.thread()),
                 _ => true,
             };
             match out {
+                Out::Recovering { thread, active } => {
+                    if let Some(t) = self.state.thread_mut(&thread) {
+                        t.recovering = active;
+                    }
+                }
                 Out::Question { thread, question, options, reply } => {
                     if self.state.thread(&thread).is_some_and(|t| t.busy) {
                         self.questions.remove(&thread);
-                        self.live_questions.entry(thread).or_default().push_back(LiveQuestion { draft: String::new(), notified: false, title: question, options, reply });
+                        self.live_questions.entry(thread).or_default().push_back(LiveQuestion { selected: None, draft: String::new(), notified: false, title: question, options, reply });
                     }
                 }
                 Out::Event(e) => {
@@ -116,8 +122,9 @@ impl App {
                         if let Some(Item::Agent(text)) = self.state.thread(&id).and_then(|t| t.items.last()) {
                             if text.len() <= 7000 && choice_prompt(text).is_some() {
                                 let notified = self.questions.get(&id).is_some_and(|q| q.notified && text.starts_with(&q.text));
-                                let draft = self.questions.remove(&id).filter(|q| text.starts_with(&q.text)).map(|q| q.draft).unwrap_or_default();
-                                self.questions.insert(id, StreamedQuestion { draft, text: text.clone(), updated: Instant::now(), notified });
+                                let (draft, selected) = self.questions.remove(&id).filter(|q| text.starts_with(&q.text))
+                                    .map(|q| (q.draft, q.selected)).unwrap_or_default();
+                                self.questions.insert(id, StreamedQuestion { selected, draft, text: text.clone(), updated: Instant::now(), notified });
                             } else if self.questions.get(&id).is_some_and(|q| text.starts_with(&q.text)) {
                                 self.questions.remove(&id);
                             }

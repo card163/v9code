@@ -80,6 +80,29 @@ pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, p: &t
     }
 }
 
+/// Text actions in dialogs and inline chat cards. Keep style changes local to this widget.
+pub(crate) fn dialog_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let p = theme::pal(ui);
+    let dark = ui.visuals().dark_mode;
+    let fg = if dark { Color32::WHITE } else { Color32::BLACK };
+    let original = ui.style().clone();
+    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+    let text = RichText::new(label).size(14.0).line_height(Some(20.0)).color(fg);
+    let button = egui::Button::new(text).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(8);
+    let button = if dark {
+        button.fill(p.card)
+    } else {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = p.card;
+        widgets.hovered.weak_bg_fill = p.bubble;
+        widgets.active.weak_bg_fill = p.bubble;
+        button
+    };
+    let response = ui.add_enabled(enabled, button);
+    ui.set_style(original);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Dims everything behind a modal. Returns true when the dimmed area is clicked.
 pub(super) fn scrim(ctx: &egui::Context, id: &str) -> bool {
     let dark = ctx.global_style().visuals.dark_mode;

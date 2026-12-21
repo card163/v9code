@@ -1,16 +1,17 @@
-//! One WebSocket connection = one agent session. Lines are relayed untouched except for
+//! One logical stream owns one agent session. Lines are relayed untouched except for
 //! the two adjustments in [`rewrite_client_line`].
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use futures_util::{SinkExt, StreamExt};
+mod streams;
+use streams::Route;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http;
-use tokio_tungstenite::tungstenite::Message;
+
 use v9_core::net::{query_param, same_token};
 use v9_core::transport::{connect_ws, spawn_stdio, Lines, Spawn};
 
@@ -24,6 +25,7 @@ const MAX_CHAIN: u32 = 4;
 
 /// Accepts connections until the listener is dropped or ctrl-c is pressed.
 pub async fn serve(listener: TcpListener, cfg: Arc<Config>, collab: Option<Arc<Collab>>) {
+    let registry = streams::Registry::default();
     let slots = Arc::new(Semaphore::new(cfg.max_conn));
     crate::files::start_cleanup(cfg.artifact_ttl_hours);
     loop {
@@ -32,7 +34,8 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, collab: Option<Arc<C
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
                 let (cfg, collab, slots) = (cfg.clone(), collab.clone(), slots.clone());
-                tokio::spawn(async move { session(stream, peer, cfg, collab, slots).await });
+                let streams = registry.clone();
+                tokio::spawn(async move { session(stream, peer, cfg, collab, slots, streams).await });
             }
         }
     }
@@ -71,34 +74,32 @@ fn admit(req: &Request, cfg: &Config, peer: SocketAddr) -> Result<Admitted, Erro
     Ok(Admitted { agent, depth })
 }
 
-/// The proxy pings an idle client this often, and drops it after `IDLE_TIMEOUT` without a single frame.
-const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
-
-async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: Option<Arc<Collab>>, slots: Arc<Semaphore>) {
-    let admitted: Arc<Mutex<Option<Admitted>>> = Default::default();
-    let slot = slots.try_acquire_owned();
-    let has_slot = slot.is_ok();
+async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: Option<Arc<Collab>>, slots: Arc<Semaphore>, streams: streams::Registry) {
+    let admitted = Arc::new(Mutex::new(None));
     let cell = admitted.clone();
     let callback_cfg = cfg.clone();
-    let ws = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| {
+    let handshake = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, mut resp: Response| {
         let a = admit(req, &callback_cfg, peer)?;
-        if !has_slot {
-            return Err(refuse(503, "too many sessions"));
-        }
-        *cell.lock().unwrap() = Some(a);
+        let route = streams::route(req, &mut resp, &a, streams, slots)?;
+        *cell.lock().unwrap() = Some((a, route));
         Ok(resp)
-    })
-    .await;
-    let Ok(ws) = ws else { return };
-    let Some(Admitted { agent, depth }) = admitted.lock().unwrap().take() else { return };
-    let _slot = slot;
+    });
+    let Ok(Ok(ws)) = tokio::time::timeout(std::time::Duration::from_secs(15), handshake).await else { return };
+    let Some((Admitted { agent, depth }, route)) = admitted.lock().unwrap().take() else { return };
+    let (registration, _slot) = match route {
+        Route::Attach(tx) => { let _ = tx.try_send(ws); return; }
+        Route::New(reg, permit) => (reg, permit),
+    };
     log!("{peer}: session started (agent {}, depth {depth})", agent.name);
     match open_agent(&cfg, &agent, depth).await {
         Ok((lines, _child)) => {
             // a chained proxy owns the real working directory, so it answers the extensions
             let local = matches!(agent.kind, Kind::Local { .. });
-            relay(ws, lines, &cfg, collab.as_deref(), depth, local).await
+            let (client, wire) = v9_core::recovery::pair();
+            tokio::select! {
+                _ = streams::serve_socket(ws, wire, registration) => {},
+                _ = relay(client, lines, &cfg, collab.as_deref(), depth, local) => {},
+            }
         }
         Err(e) => log!("{peer}: {e}"),
     }
@@ -131,11 +132,7 @@ pub struct Negotiated {
     attached: std::collections::HashMap<String, Vec<Value>>,
 }
 
-async fn relay<S>(ws: tokio_tungstenite::WebSocketStream<S>, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32, local: bool)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let (mut sink, mut stream) = ws.split();
+async fn relay(mut client: Lines, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32, local: bool) {
     let state = Mutex::new(Negotiated::default());
     let offer = collab.filter(|_| cfg.collab && depth < cfg.max_depth);
     let to_agent = agent.tx.clone();
@@ -153,57 +150,30 @@ where
         },
         false => (None, None),
     };
-    let from_client = async {
-        // any frame (the pongs to our pings included) proves the peer is alive; a half-open
-        // connection says nothing, and would hold its session slot and agent process forever
-        while let Ok(Some(Ok(msg))) = tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
-            match msg {
-                Message::Text(t) => {
-                    let text = t.as_str();
-                    // the client's answer to a request of the bridge stays here
-                    if bridge.as_ref().is_some_and(|b| b.complete(text)) {
-                        continue;
-                    }
-                    if let Some((id, path)) = seen.wanted(text) {
-                        let tx = own_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = tx.send(crate::files::read(id, path).await);
-                        });
-                        continue;
-                    }
-                    let line = rewrite_client_line(text, cfg, offer, depth, &state, bridge.as_deref(), local);
-                    if to_agent.send(line).is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    };
-    let from_agent = async {
-        let mut ping = tokio::time::interval(PING_EVERY);
-        ping.tick().await;
-        loop {
-            let line = tokio::select! {
-                l = agent.rx.recv() => match l { Some(l) => l, None => break },
-                Some(l) = own_rx.recv() => l,
-                _ = ping.tick() => {
-                    if sink.send(Message::Ping(Default::default())).await.is_err() {
-                        break;
-                    }
+    loop {
+        let line = tokio::select! {
+            input = client.rx.recv() => {
+                let Some(text) = input else { break };
+                if bridge.as_ref().is_some_and(|b| b.complete(&text)) {
                     continue;
                 }
-            };
-            seen.note(&line);
-            let line = note_agent_line(line, &state, cfg);
-            if sink.send(Message::text(line)).await.is_err() {
-                break;
+                if let Some((id, path)) = seen.wanted(&text) {
+                    let tx = own_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(crate::files::read(id, path).await);
+                    });
+                    continue;
+                }
+                let line = rewrite_client_line(&text, cfg, offer, depth, &state, bridge.as_deref(), local);
+                if to_agent.send(line).is_err() { break; }
+                continue;
             }
-        }
-    };
-    tokio::select! { _ = from_client => {}, _ = from_agent => {} }
-    let _ = sink.close().await;
+            l = agent.rx.recv() => match l { Some(l) => l, None => break },
+            Some(l) = own_rx.recv() => l,
+        };
+        seen.note(&line);
+        if client.tx.send(note_agent_line(line, &state, cfg)).is_err() { break; }
+    }
 }
 
 /// Reads the agent's `initialize` answer, and adds to a session answer what the proxy attached

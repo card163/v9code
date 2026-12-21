@@ -45,7 +45,7 @@ pub(super) fn about_page(ui: &mut egui::Ui, p: &theme::Palette, update: &crate::
         }
         match &status {
             Status::Idle => {
-                if ui.small_button(tr("Check for updates")).clicked() {
+                if dialog_button(ui, tr("Check for updates"), true).clicked() {
                     update.check();
                 }
             }

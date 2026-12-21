@@ -34,6 +34,9 @@ pub struct Thread {
     /// Not persisted: whether an ACP session is open, and whether a turn is running.
     #[serde(skip)]
     pub live: bool,
+    /// The logical session and its pending RPCs still exist during a network outage.
+    #[serde(skip)]
+    pub recovering: bool,
     /// Not persisted: whether the connected agent takes images; unknown until it is connected.
     #[serde(skip)]
     pub takes_images: Option<bool>,

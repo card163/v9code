@@ -213,3 +213,52 @@ async fn a_client_without_a_workspace_gets_no_workspace_tools() {
     let servers: Value = serde_json::from_str(&chat.say("mcp?", None).await).unwrap();
     assert!(servers.as_array().unwrap().iter().all(|s| s["name"] != "v9-workspace"));
 }
+
+#[tokio::test]
+async fn reconnects_mid_turn_without_restarting_or_losing_output() {
+    use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
+    timeout(Duration::from_secs(12), async {
+        let p = start(&["--agent", &mock_agent(), "--no-collab", "--max-conn", "1"]).await;
+        let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = ProxyLink::new(gate.local_addr().unwrap().to_string(), TOKEN);
+        let (cut, disconnect) = tokio::sync::oneshot::channel();
+        let forwarder = tokio::spawn(async move {
+            let (mut front, _) = gate.accept().await.unwrap();
+            let mut back = TcpStream::connect(p.addr).await.unwrap();
+            tokio::select! {
+                _ = disconnect => {},
+                _ = tokio::io::copy_bidirectional(&mut front, &mut back) => panic!("unexpected EOF"),
+            }
+            drop((front,back));
+            // The original agent completes its prompt with no client attached.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let (mut front, _) = gate.accept().await.unwrap();
+            let mut back = TcpStream::connect(p.addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut front, &mut back).await;
+        });
+        let (client, mut incoming) = AcpClient::new(v9_core::recovery::connect(&link).await.unwrap());
+        client.request("initialize", acp::initialize_params("test","0")).await.unwrap();
+        let s = client.request("session/new", acp::new_session_params("/tmp", vec![])).await.unwrap();
+        let session = s["sessionId"].as_str().unwrap().to_owned();
+        let params = acp::prompt_params(&session, "stream:5:80");
+        let runner = client.clone();
+        let done = tokio::spawn(async move { runner.request("session/prompt", params).await });
+        let mut out = String::new();
+        let mut cut = Some(cut);
+        while !out.contains("word4") {
+            match incoming.recv().await.unwrap() {
+                Incoming::Notification {params,..} => if let Some(text) = text_of(&params) {
+                    out.push_str(&text);
+                    if let Some(cut) = cut.take() { cut.send(()).unwrap(); }
+                },
+                _ => panic!("lost the active session"),
+            }
+        }
+        done.await.unwrap().unwrap();
+        assert_eq!(out, "word0 word1 word2 word3 word4 ");
+        let mut chat = Chat {client,incoming,session};
+        assert_eq!(chat.say("echo:still here",None).await,"still here");
+        forwarder.abort();
+    }).await.unwrap();
+}

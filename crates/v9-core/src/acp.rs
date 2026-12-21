@@ -23,7 +23,10 @@ pub fn initialize_params_with(name: &str, version: &str, workspace: bool) -> Val
 pub const PLAN_RULE: &str = "Plan before you act. For any request that edits files or takes more than a couple of commands, your FIRST tool call of the turn is TodoWrite \
 with the whole plan in order (short imperative steps, the first one in_progress, the rest pending), preceded by one short sentence saying what you are about to do. \
 Keep exactly one step in_progress; mark each step completed as soon as it is done and start the next one in the same TodoWrite call. \
-If the plan changes, send the new whole list. Skip the plan only for a plain question or a single quick action.";
+If the plan changes, send the new whole list. Skip the plan only for a plain question or a single quick action.\n\n\
+Format deliverables in Markdown. For images use ![description](/absolute/path.png), one per line in display order. \
+Group images in one reply for the gallery. For other files use [filename](/absolute/path). Link only actual files. \
+Use fenced code blocks with a language identifier such as rust, python, js, sql or json. Keep file and image links outside code blocks.";
 
 pub fn new_session_params(cwd: &str, mcp_servers: Vec<Value>) -> Value {
     json!({"cwd": cwd, "mcpServers": mcp_servers})

@@ -1,3 +1,8 @@
 target/
 *.log
 .DS_Store
+
+# Local Apple signing material
+/docs/*.p12
+/docs/*.cer
+/docs/*.certSigningRequest

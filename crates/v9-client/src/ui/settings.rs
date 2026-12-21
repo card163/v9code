@@ -282,13 +282,13 @@ impl App {
                         });
                     });
                 }, |ui| {
-                    if ui.button(RichText::new(tr("Remove")).color(p.bad)).clicked() {
+                    if dialog_button(ui, tr("Remove"), true).clicked() {
                         remove = Some(c.id.clone());
                     }
-                    if ui.button(tr("Test")).clicked() {
+                    if dialog_button(ui, tr("Test"), true).clicked() {
                         *probe = Some(c.id.clone());
                     }
-                    if ui.button(tr("Edit")).clicked() {
+                    if dialog_button(ui, tr("Edit"), true).clicked() {
                         edit = Some(c.clone());
                     }
                 });
@@ -339,7 +339,7 @@ impl App {
         let c = &self.add_connection;
         let ok = !c.address.trim().is_empty() && !c.token.is_empty() && address_error.is_none();
         ui.add_space(4.0);
-        self.connection_buttons(ui, p, &editing, ok);
+        self.connection_buttons(ui, &editing, ok);
     }
 
     /// The access token: hidden unless the eye is clicked.
@@ -432,9 +432,9 @@ impl App {
     }
 
     /// Save (or Add connection) and, when editing, Cancel.
-    fn connection_buttons(&mut self, ui: &mut egui::Ui, p: &theme::Palette, editing: &Option<String>, ok: bool) {
+    fn connection_buttons(&mut self, ui: &mut egui::Ui, editing: &Option<String>, ok: bool) {
         ui.horizontal(|ui| {
-            if primary_button(ui, tr(if editing.is_some() { "Save" } else { "Add connection" }), ok, p) {
+            if dialog_button(ui, tr(if editing.is_some() { "Save" } else { "Add connection" }), ok).clicked() {
                 let mut c = std::mem::take(&mut self.add_connection);
                 c.address = c.address.trim().to_string();
                 if c.name.trim().is_empty() {
@@ -458,7 +458,7 @@ impl App {
                 self.sniff_due = None;
                 self.dirty = true;
             }
-            if editing.is_some() && ui.button(tr("Cancel")).clicked() {
+            if editing.is_some() && dialog_button(ui, tr("Cancel"), true).clicked() {
                 self.editing_connection = None;
                 self.add_connection = Connection::default();
                 self.sniffed = None;

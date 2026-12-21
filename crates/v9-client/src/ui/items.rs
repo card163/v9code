@@ -193,13 +193,11 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
                     None => {
                         ui.horizontal_wrapped(|ui| {
                             for o in options {
-                                let allow = o.name.to_lowercase().contains("allow");
-                                let b = if allow { egui::Button::new(RichText::new(&o.name).color(Color32::WHITE)).fill(p.accent) } else { egui::Button::new(&o.name) };
-                                if ui.add(b).clicked() {
+                                if dialog_button(ui, &o.name, true).clicked() {
                                     actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: Some(o.id.clone()), label: o.name.clone() });
                                 }
                             }
-                            if ui.button(tr("Cancel")).clicked() {
+                            if dialog_button(ui, tr("Cancel"), true).clicked() {
                                 actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: None, label: "Cancelled".into() });
                             }
                         });
@@ -240,8 +238,15 @@ fn agent_text(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, c
     ui.ctx().data_mut(|d| d.insert_temp(ui_key("cur-thread"), thread.to_string()));
     markdown(ui, text);
     let root: Option<std::path::PathBuf> = ui.ctx().data_mut(|d| d.get_temp(ui_key(("root", thread.to_string()))));
-    for a in artifacts_of(ui.ctx(), text, root.as_deref()).iter() {
-        artifact_ui(ui, thread, a, p, col);
+    let files = artifacts_of(ui.ctx(), text, root.as_deref());
+    let images: Vec<_> = files.iter().filter(|a| a.image).collect();
+    if images.len() > 1 {
+        gallery_ui(ui, thread, &images, p, col);
+    } else if let Some(image) = images.first() {
+        artifact_ui(ui, thread, image, p, col, false);
+    }
+    for file in files.iter().filter(|a| !a.image) {
+        artifact_ui(ui, thread, file, p, col, false);
     }
 }
 

@@ -97,6 +97,7 @@ impl State {
     fn on_opened(&mut self, thread: &str, session: String, restored: Option<bool>) {
         if let Some(t) = self.thread_mut(thread) {
             t.live = true;
+            t.recovering = false;
             t.connecting = false;
             t.session = Some(session);
             // only worth saying when there is history to forget
@@ -113,6 +114,7 @@ impl State {
                 t.alert("The connection closed.");
             }
             t.live = false;
+            t.recovering = false;
             t.term_starting = false;
             t.connecting = false;
             t.busy = false;

@@ -7,7 +7,7 @@ use super::*;
 #[derive(Debug, PartialEq)]
 pub enum Block {
     Heading(u8, String),
-    Code(String),
+    Code(String, String), // language, source
     /// A bullet: its nesting level (two spaces per level), then the text.
     Bullet(usize, String),
     /// `1. text`: nesting level, the number as written, then the text.
@@ -26,7 +26,7 @@ pub enum Block {
 /// as written.
 pub fn blocks(text: &str) -> Vec<Block> {
     let mut out = Vec::new();
-    let mut code: Option<Vec<&str>> = None;
+    let mut code: Option<(&str, Vec<&str>)> = None;
     let mut para: Vec<&str> = Vec::new();
     let flush = |para: &mut Vec<&str>, out: &mut Vec<Block>| {
         if !para.is_empty() {
@@ -35,9 +35,9 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
     };
     for line in text.lines() {
-        if let Some(buf) = code.as_mut() {
+        if let Some((lang, buf)) = code.as_mut() {
             if line.trim_start().starts_with("```") {
-                out.push(Block::Code(buf.join("\n")));
+                out.push(Block::Code(lang.to_string(), buf.join("\n")));
                 code = None;
             } else {
                 buf.push(line);
@@ -46,9 +46,9 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
         let t = line.trim_start();
         let level = ((line.len() - t.len()) / 2).min(4);
-        if t.starts_with("```") {
+        if let Some(info) = t.strip_prefix("```") {
             flush(&mut para, &mut out);
-            code = Some(Vec::new());
+            code = Some((info.split_whitespace().next().unwrap_or(""), Vec::new()));
         } else if let Some(h) = heading(t) {
             flush(&mut para, &mut out);
             out.push(h);
@@ -92,8 +92,8 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
     }
     // an unterminated fence is still code: the reply may be mid-stream
-    if let Some(buf) = code {
-        out.push(Block::Code(buf.join("\n")));
+    if let Some((lang, buf)) = code {
+        out.push(Block::Code(lang.to_string(), buf.join("\n")));
     }
     flush(&mut para, &mut out);
     for b in out.iter_mut() {
@@ -422,7 +422,7 @@ pub(super) fn markdown(ui: &mut egui::Ui, text: &str) {
                 // body size, bold: the level only decides how much room it gets above
                 inline_label_ex(ui, t, &p, true);
             }
-            Block::Code(c) => code_block(ui, c, &p),
+            Block::Code(lang, c) => code_block(ui, lang, c, &p),
             Block::Bullet(level, t) => list_item(ui, *level, if *level == 0 { "•" } else { "–" }, t, &p),
             Block::Numbered(level, n, t) => list_item(ui, *level, &format!("{n}."), t, &p),
             Block::Quote(t) => {
@@ -509,7 +509,7 @@ pub fn plain_text(md: &str) -> String {
         .into_iter()
         .map(|b| match b {
             Block::Heading(_, t) | Block::Para(t) | Block::Quote(t) => runs(&t),
-            Block::Code(c) => c,
+            Block::Code(_, c) => c,
             Block::Bullet(l, t) => format!("{}• {}", "  ".repeat(l), runs(&t)),
             Block::Numbered(l, n, t) => format!("{}{n}. {}", "  ".repeat(l), runs(&t)),
             Block::Rule => "---".to_string(),
@@ -520,11 +520,18 @@ pub fn plain_text(md: &str) -> String {
 }
 
 /// A code block with a Copy button that says tr("Copied") for a moment.
-pub(super) fn code_block(ui: &mut egui::Ui, code: &str, p: &theme::Palette) {
+pub(super) fn code_block(ui: &mut egui::Ui, lang: &str, code: &str, p: &theme::Palette) {
     let frame = egui::Frame::new().fill(p.code).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin { left: 12, right: 40, top: 10, bottom: 10 });
     let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(code).monospace()).wrap());
+        use egui_extras::syntax_highlighting::{CodeTheme, highlight};
+        if !lang.is_empty() {
+            ui.label(RichText::new(lang).small().strong());
+            ui.add_space(6.0);
+        }
+        let theme = CodeTheme::from_style(ui.style());
+        let job = highlight(ui.ctx(), ui.style(), &theme, code, lang);
+        ui.add(egui::Label::new(job).selectable(true).wrap());
     });
     // the copy button floats in the top right corner, so the code starts at the top
     let key = ui.make_persistent_id(("copied", code));

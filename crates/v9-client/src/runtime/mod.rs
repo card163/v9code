@@ -72,6 +72,7 @@ pub enum Cmd {
 
 #[derive(Debug)]
 pub enum Out {
+    Recovering { thread: String, active: bool },
     Question { thread: String, question: String, options: Vec<String>, reply: tokio::sync::oneshot::Sender<String> },
     Event(Event),
     Probe { connection: String, result: Result<String, String> },
