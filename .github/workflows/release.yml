@@ -89,9 +89,12 @@ jobs:
                            "runtime::windows_documents::tests::documents_roundtrip",
                            "runtime::windows_documents::tests::pdf_roundtrip",
                            "ui::composer::platform_plugin_list"):
-                  result = subprocess.run([test, case, "--exact"], env=env, check=True,
-                                          timeout=90, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                  # stderr joins stdout and nothing is captured by the harness, so a failing test shows its panic
+                  result = subprocess.run([test, case, "--exact", "--nocapture"], env=dict(env, RUST_BACKTRACE="1"),
+                                          timeout=90, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
                   print(result.stdout)
+                  if result.returncode != 0:
+                      raise RuntimeError(f"Windows test failed ({result.returncode}): {case}")
                   if "1 passed" not in result.stdout:
                       raise RuntimeError(f"Missing Windows test: {case}")
           finally:
