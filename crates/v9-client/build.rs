@@ -36,7 +36,10 @@ fn main() {
     assert!(status.success(), "Failed to build v9-helper");
     println!("cargo:rustc-env=V9_HELPER_BUILD={}", helper.display());
     // make-app.sh packages the companion from the same target/profile as the client.
-    let dest = out.ancestors().nth(3).unwrap().join("v9-helper");
+    // OUT_DIR sits at a different depth under `build/` in newer Cargo: find the profile directory
+    // (the parent of `build`) instead of counting levels.
+    let profile = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(|b| b.parent()).expect("OUT_DIR is not under a build directory");
+    let dest = profile.join("v9-helper");
     let tmp = dest.with_extension(std::process::id().to_string());
     std::fs::copy(&helper, &tmp).unwrap();
     std::fs::rename(tmp, dest).unwrap();

@@ -601,6 +601,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "x").unwrap();
         let outside = dir("paths-outside");
         std::fs::write(outside.join("secret.txt"), "s").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
         let s = |p: &Path| p.to_string_lossy().to_string();
         assert!(resolve_in(&root, &s(&root.join("a.txt"))).is_ok());
@@ -608,6 +609,7 @@ mod tests {
         assert!(resolve_in(&root, &s(&root.join("new.txt"))).is_ok(), "a file that does not exist yet");
         assert!(resolve_in(&root, &s(&outside.join("secret.txt"))).is_err());
         assert!(resolve_in(&root, &s(&root.join("../x"))).is_err());
+        #[cfg(unix)]
         assert!(resolve_in(&root, &s(&root.join("link/secret.txt"))).is_err(), "a symlink out of the project");
         assert!(resolve_in(&root, "relative.txt").is_err());
         assert!(workspace(&s(&root)).is_some() && workspace("/").is_none() && workspace("/no/such/dir").is_none());
