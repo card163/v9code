@@ -9,11 +9,10 @@ pub(super) fn plugin_tools() -> impl Iterator<Item = (&'static str, &'static str
         ("spreadsheets", "Spreadsheets", "Create and edit spreadsheets", Icon::Spreadsheet),
         ("browser", "Browser", "Control the in-app browser", Icon::PluginBrowser),
         ("computer", "Computer", "Control Mac apps", Icon::PluginComputer),
-    ].into_iter().filter(|(name, ..)| match *name {
-        "browser" | "spreadsheets" => true,
-        "documents" | "pdf" => cfg!(any(windows, target_os = "macos")),
-        "computer" => cfg!(target_os = "macos"),
-        _ => false,
+    ].into_iter().filter(|(name, ..)| {
+        matches!(*name, "browser" | "spreadsheets")
+            || (matches!(*name, "documents" | "pdf") && cfg!(any(windows, target_os = "macos")))
+            || (*name == "computer" && cfg!(target_os = "macos"))
     })
 }
 

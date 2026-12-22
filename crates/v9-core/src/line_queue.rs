@@ -43,6 +43,7 @@ impl LineSender {
     }
 
     // Both peers can be waiting for each other. Bound that wait like a socket write.
+    #[allow(clippy::result_unit_err)]
     pub async fn forward(&self, line: String) -> Result<(), ()> {
         tokio::time::timeout(Duration::from_secs(12), async {
             let permit = self
