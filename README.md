@@ -34,6 +34,22 @@ Clients connect to `ws://HOST:PORT/?token=TOKEN[&agent=NAME]` (the token may als
 `Authorization: Bearer`). `401` bad token, `404` unknown agent, `503` no free slot.
 Every option has a `V9_*` environment variable; see `v9-proxy --help`.
 
+The proxy releases idle local agent processes after 30 minutes. Set
+`--idle-timeout <seconds>` or `V9_IDLE_TIMEOUT` to change the interval. Use
+`0` to disable recycling. The client connection stays open and counts toward
+`--max-conn`. The proxy skips upstream links, agents without ACP resume/load,
+multiple sessions sharing a process, and sessions with outstanding requests,
+tools or workspace calls. On Unix the agent runs in its own process group so
+recycling also stops children that remain in that group.
+
+The next request starts a fresh process and restores the original session ID
+and acknowledged model, mode and config choices before forwarding the request.
+History replay from `session/load` stays on the proxy. If restoration fails or
+takes over 30 seconds the request fails and can be retried. The proxy never
+substitutes a blank session during wake-up. History persistence depends on the
+agent. Disable recycling for adapters that do not reliably persist sessions
+or run background jobs outside the ACP request lifecycle.
+
 ### The workspace is on the client
 
 The proxy only serves agents (token, chaining, collaboration). Projects are folders on the computer
@@ -81,6 +97,13 @@ unless the operator passes `--host-tools`:
 - Client-supplied stdio `mcpServers` are dropped (they are command lines); only HTTP/SSE servers stay.
 - The agent starts in the proxy's `--cwd`, never in a directory the client names. Delegated agents get the same treatment.
 - The proxy's `V9_TOKEN`, `V9_AGENT` and `V9_AGENTS_FILE` are removed from the agent's environment.
+- Slash commands are fenced. A message that starts with `/name` is run by the agent as a command, and `/login`, `/add-dir`,
+  `/mcp`, `/permissions` and the like act on the proxy's machine. Only `compact,context,cost,usage,status,help` pass by
+  default; anything else gets a JSON-RPC error and never reaches (or wakes) the agent. The commands the agent advertises are cut
+  down to the same list, so the client's `/` completion never offers a refused one. Change the list with `--slash-allow a,b`
+  (`V9_SLASH_ALLOW`); `*` allows all and is unsafe. Paths such as `/etc/hosts` are text, not commands. A message that starts
+  with `!` (Claude Code's shell mode) is refused the same way, since it runs a shell command on the proxy's machine; only `*` or
+  an explicit `!` in `--slash-allow` lets it through.
 
 Not covered: agents whose built-in shell cannot be switched off over ACP (Codex). Run those in a container or as an
 unprivileged user, or do not offer them to untrusted clients.
@@ -109,6 +132,18 @@ Delegated agents ask permission as usual; by default their permission requests a
 ```sh
 cargo run -p v9-client
 ```
+
+### Desktop plugin requirements
+
+The macOS app includes a precompiled `v9-helper` for Documents, PDF, Computer and the private WebKit browser. Building from source requires the Swift compiler and macOS SDK. Users of the packaged app need neither Xcode nor Office. Computer asks for confirmation and requires Accessibility permission for clicks and typing. The target app must be installed.
+
+Spreadsheets reads and writes .xlsx files in the client without Python. Both Windows x64 release packages include a private Chromium build and app-local Visual C++ runtime DLLs. Extract the entire portable ZIP before launching `v9-client.exe`. Keep the `browser` directory and DLLs beside it. Windows source builds without a bundle and Linux builds use an installed Chromium-based browser. Windows includes Documents and PDF alongside Spreadsheets and Browser. Computer is available only on macOS. Set `V9_BROWSER` to a compatible executable to override browser selection on any platform. On macOS, Chromium is also a fallback if WebKit cannot start.
+
+Windows Documents supports UTF-8 TXT and Markdown, DOCX and RTF. DOCX replacement works across styled runs within a paragraph. RTF writes regenerate the document from plain text and lose rich formatting. Windows PDF uses the bundled Chromium for creation and a Rust parser for verification and selectable text extraction. It does not require Office or Acrobat.
+
+Windows release builds use `assets/windows-bundle.py` with Python 3.11+ and the Visual Studio x64 redistributable files on the build host. Update VERSION and SHA256 together when refreshing the bundled browser for security fixes. The client never downloads it at runtime.
+
+The optional iOS Simulator needs Xcode and an installed iOS runtime. Install idb and idb-companion for touch and keyboard input. Simulator screenshots work without them.
 
 On macOS, local debug and release binaries in the default Cargo target directory automatically launch **V9 Code.app**. To build and open the debug bundle manually, run
 

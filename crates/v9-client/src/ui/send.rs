@@ -100,22 +100,42 @@ impl App {
     pub(super) fn send(&mut self, thread: &str) {
         let text = self.draft.text.trim().to_string();
         let Some(t) = self.state.thread(thread) else { return };
-        if (text.is_empty() && self.draft.images.is_empty()) || t.busy {
+        if (text.is_empty() && self.draft.images.is_empty() && self.draft.files.is_empty()) || t.busy {
+            return;
+        }
+        // client-side slash commands, for agents that do not have them
+        if t.live && text == "/compact" && !t.commands.iter().any(|(n, _)| n == "compact") {
+            self.draft.text.clear();
+            self.compact(thread.to_string());
             return;
         }
         let no_text = text.is_empty();
         let (live, connecting, connection, project, resume) = (t.live, t.connecting, t.connection.clone(), t.project.clone(), t.session.clone());
         // the files in the box lead the message
+        // Word, Excel and text files travel as lines the connection turns into uploads; the others lead the message by path
+        let mut blocks = String::new();
         let text = if self.draft.files.is_empty() {
             text
         } else {
-            let paths: Vec<String> = std::mem::take(&mut self.draft.files).iter().map(|f| f.display().to_string()).collect();
-            if text.is_empty() { paths.join(" ") } else { format!("{}\n{text}", paths.join(" ")) }
+            let files = std::mem::take(&mut self.draft.files);
+            let mut names: Vec<String> = Vec::new();
+            for f in &files {
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if crate::doctext::kind(f).is_some() {
+                    blocks.push_str(&crate::runtime::attachments::mark(f));
+                    blocks.push('\n');
+                    names.push(name);
+                } else {
+                    names.push(f.display().to_string());
+                }
+            }
+            if text.is_empty() { names.join(" ") } else { format!("{}\n{text}", names.join(" ")) }
         };
         // still (re)connecting: hold the message until the agent is there
         if connecting && !live {
             let images = std::mem::take(&mut self.draft.images);
             self.draft.text.clear();
+            let text = if blocks.is_empty() { text } else { format!("{text}\n\n{}", blocks.trim_end()) };
             self.queue.entry(thread.to_string()).or_default().push((text, images));
             return;
         }
@@ -128,7 +148,14 @@ impl App {
         }
         self.draft.text.clear();
         // a forked or rewound thread's new session starts from the earlier conversation
-        let shown_text = text.clone();
+        let shown_text = crate::runtime::attachments::display(&text);
+        let text = if blocks.is_empty() { text } else { format!("{text}\n\n{}", blocks.trim_end()) };
+        let selected = super::composer::plugin_tools().map(|(name, ..)| name)
+            .filter(|name| text.split_whitespace().any(|word| word.strip_prefix('@') == Some(*name)))
+            .collect::<Vec<_>>();
+        let text = if selected.is_empty() { text } else {
+            format!("Use the selected v9-workspace tools for this request: {}.\n{text}", selected.join(", "))
+        };
         let text = match self.state.thread_mut(thread).and_then(|t| t.carry.take()) {
             Some(history) => format!("Earlier conversation, for context only:\n\n{history}\n\nNew message:\n{text}"),
             None => text,
@@ -139,6 +166,7 @@ impl App {
         let marks: Vec<String> = (1..=images.len()).map(|n| format!("[Image #{n}]")).collect();
         let shown = [marks.join(" "), shown_text].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         self.clear_completion_notice(thread);
+        self.interrupted.remove(thread);
         self.questions.remove(thread);
         self.state.push_user(thread, &shown);
         if live {

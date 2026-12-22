@@ -9,12 +9,22 @@ pub mod code;
 pub mod complete;
 pub mod devices;
 pub mod diffview;
+pub use v9_doc as doctext;
 pub mod edit;
 pub mod i18n;
 pub mod icons;
 pub mod local;
 #[cfg(target_os = "macos")]
 pub mod mac;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_helper() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    if cfg!(test) {
+        return Ok(env!("V9_HELPER_BUILD").into());
+    }
+    Ok(exe.with_file_name("v9-helper"))
+}
 pub mod model;
 pub mod runtime;
 pub mod scm;

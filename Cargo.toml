@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/v9-core", "crates/v9-proxy", "crates/v9-client"]
+members = ["crates/v9-core", "crates/v9-doc", "crates/v9-proxy", "crates/v9-client"]
 
 [workspace.package]
 version = "0.0.13"
@@ -8,6 +8,9 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+lopdf = { version = "0.48", default-features = false }
+roxmltree = "0.21"
+rtf-parser-tt = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "time", "signal", "sync", "fs"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
@@ -15,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23.1"
 v9-core = { path = "crates/v9-core" }
+v9-doc = { path = "crates/v9-doc" }
 
 [profile.release]
 opt-level = 3

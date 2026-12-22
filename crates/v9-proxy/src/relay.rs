@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 mod streams;
+mod idle;
 use streams::Route;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
@@ -92,13 +93,13 @@ async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: 
     };
     log!("{peer}: session started (agent {}, depth {depth})", agent.name);
     match open_agent(&cfg, &agent, depth).await {
-        Ok((lines, _child)) => {
+        Ok((lines, child)) => {
             // a chained proxy owns the real working directory, so it answers the extensions
-            let local = matches!(agent.kind, Kind::Local { .. });
+            let running = idle::Running { lines, child };
             let (client, wire) = v9_core::recovery::pair();
             tokio::select! {
                 _ = streams::serve_socket(ws, wire, registration) => {},
-                _ = relay(client, lines, &cfg, collab.as_deref(), depth, local) => {},
+                _ = relay(client, running, &cfg, collab.as_deref(), depth, &agent) => {},
             }
         }
         Err(e) => log!("{peer}: {e}"),
@@ -132,14 +133,20 @@ pub struct Negotiated {
     attached: std::collections::HashMap<String, Vec<Value>>,
 }
 
-async fn relay(mut client: Lines, mut agent: Lines, cfg: &Config, collab: Option<&Collab>, depth: u32, local: bool) {
+async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Option<&Collab>, depth: u32, target: &Agent) {
+    let local = agent.child.is_some();
+    let mut running = Some(agent);
+    let mut idle = (local && cfg.idle_secs > 0).then(idle::Idle::default);
+    let timeout = std::time::Duration::from_secs(cfg.idle_secs);
     let state = Mutex::new(Negotiated::default());
     let offer = collab.filter(|_| cfg.collab && depth < cfg.max_depth);
-    let to_agent = agent.tx.clone();
     // the files the agent named, which the client may fetch (`v9/fetch_file`)
     let seen = crate::files::Seen::default();
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    // Dropping the session cancels its queued and in-progress downloads.
+    let mut downloads = FuturesUnordered::new();
     // lines the proxy itself sends to the client (requests of the workspace bridge)
-    let (own_tx, mut own_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (own_tx, mut own_rx) = v9_core::line_queue::channel();
     let (bridge, _bridge_guard) = match local && cfg.workspace {
         true => match Bridge::start(own_tx.clone()).await {
             Ok((b, g)) => (Some(b), Some(g)),
@@ -157,29 +164,96 @@ async fn relay(mut client: Lines, mut agent: Lines, cfg: &Config, collab: Option
                 if bridge.as_ref().is_some_and(|b| b.complete(&text)) {
                     continue;
                 }
+                if local {
+                    if let Some(reply) = crate::files::upload(&text).await {
+                        if client.tx.forward(reply).await.is_err() { break; }
+                        continue;
+                    }
+                }
                 if let Some((id, path)) = seen.wanted(&text) {
-                    let tx = own_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx.send(crate::files::read(id, path).await);
-                    });
+                    if downloads.len() < 32 {
+                        downloads.push(crate::files::read(id, path));
+                    } else {
+                        let busy = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"too many pending downloads"}});
+                        if client.tx.forward(busy.to_string()).await.is_err() { break; }
+                    }
                     continue;
                 }
+                // a command the operator did not allow never reaches the agent, and does not wake it
+                if let Some(refusal) = crate::fence::check(&text, cfg) {
+                    if client.tx.forward(refusal).await.is_err() { break; }
+                    continue;
+                }
+                if running.is_none() {
+                    #[derive(serde::Deserialize)]
+                    struct Wake { id: Value, method: String }
+                    let Ok(Wake { id, method }) = serde_json::from_str::<Wake>(&text) else { continue };
+                    if method.is_empty() { continue; }
+                    let wake = async {
+                        let (lines, child) = open_agent(cfg, target, depth).await.map_err(|_| "cannot start agent")?;
+                        let mut next = idle::Running { lines, child };
+                        let restored = tokio::time::timeout(std::time::Duration::from_secs(30),
+                            idle.as_ref().unwrap().restore(&mut next.lines)).await.unwrap_or(Err("restore timed out"));
+                        if let Err(e) = restored {
+                            next.stop().await;
+                            return Err(e);
+                        }
+                        Ok(next)
+                    };
+                    match wake.await {
+                        Ok(next) => {
+                            log!("{}: restored idle session", target.name);
+                            running = Some(next);
+                        }
+                        Err(e) => {
+                            log!("{}: idle session restore failed: {e}", target.name);
+                            let error = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,
+                                "message":format!("Could not restore the original session ({e}). Request not sent. Retry to restore.")}});
+                            if client.tx.forward(error.to_string()).await.is_err() { break; }
+                            continue;
+                        }
+                    }
+                }
                 let line = rewrite_client_line(&text, cfg, offer, depth, &state, bridge.as_deref(), local);
-                if to_agent.send(line).is_err() { break; }
+                if let Some(tracker) = &mut idle { tracker.client(&line); }
+                if running.as_ref().unwrap().lines.tx.forward(line).await.is_err() { break; }
                 continue;
             }
-            l = agent.rx.recv() => match l { Some(l) => l, None => break },
-            Some(l) = own_rx.recv() => l,
+            l = async { running.as_mut().unwrap().lines.rx.recv().await }, if running.is_some() => {
+                let Some(line) = l else { break };
+                line
+            }
+            _ = tokio::time::sleep(timeout), if running.is_some() && downloads.is_empty() && idle.as_ref().is_some_and(idle::Idle::ready) => {
+                let _guard = match &bridge {
+                    Some(b) => match b.try_idle() { Some(g) => Some(g), None => continue },
+                    None => None,
+                };
+                running.take().unwrap().stop().await;
+                log!("{}: released idle agent after {}s", target.name, cfg.idle_secs);
+                continue;
+            }
+            Some(l) = own_rx.recv() => {
+                if client.tx.forward(l).await.is_err() { break; }
+                continue;
+            }
+            Some(reply) = downloads.next(), if !downloads.is_empty() => {
+                // Local file replies contain no agent metadata or paths to authorize.
+                if client.tx.forward(reply).await.is_err() { break; }
+                continue;
+            }
         };
         seen.note(&line);
-        if client.tx.send(note_agent_line(line, &state, cfg)).is_err() { break; }
+        if client.tx.forward(note_agent_line(line, &state, cfg, idle.as_mut())).await.is_err() { break; }
     }
 }
 
 /// Reads the agent's `initialize` answer, and adds to a session answer what the proxy attached
 /// to that session (`result._meta.v9.plugins`), so the client can list it.
-fn note_agent_line(line: String, state: &Mutex<Negotiated>, cfg: &Config) -> String {
+fn note_agent_line(line: String, state: &Mutex<Negotiated>, cfg: &Config, idle: Option<&mut idle::Idle>) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return line };
+    if let Some(tracker) = idle { tracker.agent(&v); }
+    // the client is only offered the commands it may run
+    let line = if crate::fence::filter_commands(&mut v, cfg) { v.to_string() } else { line };
     let mut st = state.lock().unwrap();
     let id = v["id"].to_string();
     if st.initialize_id.as_deref() == Some(id.as_str()) {

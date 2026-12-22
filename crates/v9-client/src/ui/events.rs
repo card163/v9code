@@ -44,6 +44,22 @@ impl App {
                     }
                 }
                 Out::Event(e) => {
+                    // a turn cut off by a lost connection is resumed when the agent is back
+                    match &e {
+                        Event::Closed { thread } | Event::Done { thread, result: Err(_) }
+                            if self.state.thread(thread).is_some_and(|t| t.busy) =>
+                        {
+                            self.interrupted.insert(thread.clone(), Instant::now());
+                        }
+                        Event::Done { thread, result: Ok(_) } => {
+                            self.interrupted.remove(thread);
+                        }
+                        _ => {}
+                    }
+                    let resume_turn = match &e {
+                        Event::Opened { thread, .. } => self.interrupted.remove(thread).filter(|at| at.elapsed() < Duration::from_secs(600)).map(|_| thread.clone()),
+                        _ => None,
+                    };
                     if let Event::Done { thread, .. } | Event::Closed { thread } = &e {
                         self.live_questions.remove(thread);
                         self.permission_notices.remove(thread);
@@ -114,7 +130,28 @@ impl App {
                             .map(|(id, _)| (id, next.clone())),
                         _ => None,
                     };
+                    // the end of a turn that was asked for a summary: Some(true) it answered, Some(false) it did not
+                    let summarized = match &e {
+                        Event::Done { thread, result } if self.compacting.contains(thread) => Some((thread.clone(), matches!(result, Ok(r) if r != "cancelled"))),
+                        Event::Closed { thread } if self.compacting.contains(thread) => Some((thread.clone(), false)),
+                        _ => None,
+                    };
                     self.state.apply(e);
+                    if let Some((id, answered)) = summarized {
+                        self.compacting.remove(&id);
+                        let summary = self.state.thread(&id).and_then(|t| t.items.iter().rev().find_map(|i| if let Item::Agent(s) = i { Some(s.clone()) } else { None }));
+                        if let (true, Some(summary)) = (answered, summary) {
+                            if self.state.compact_to(&id, &summary) {
+                                self.backend.send(Cmd::Close { thread: id });
+                            }
+                        }
+                    }
+                    if let Some(id) = resume_turn {
+                        // tell the agent on the proxy side to go on with what it was doing
+                        let text = "The connection was interrupted and has been restored. Please continue the task you were working on from where it stopped; do not repeat work that is already done.";
+                        self.state.push_user(&id, "Continue");
+                        self.backend.send(Cmd::Prompt { thread: id, text: text.into(), images: vec![] });
+                    }
                     if let Some((id, next)) = suggestion {
                         self.notify_turn_finished(ctx, &id, next.as_deref());
                     }

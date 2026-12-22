@@ -7,14 +7,14 @@ use std::process::Stdio;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use crate::line_queue::{channel, LineReceiver, LineSender};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::link::ProxyLink;
 
 pub struct Lines {
-    pub tx: mpsc::UnboundedSender<String>,
-    pub rx: mpsc::UnboundedReceiver<String>,
+    pub tx: LineSender,
+    pub rx: LineReceiver,
 }
 
 /// Connects to a proxy. Fails with the HTTP status when the proxy refuses (401 bad
@@ -23,8 +23,8 @@ pub async fn connect_ws(link: &ProxyLink) -> Result<Lines, String> {
     let url = link.url()?;
     let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(connect_error)?;
     let (mut sink, mut stream) = ws.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = channel();
+    let (in_tx, in_rx) = channel();
     tokio::spawn(async move {
         // a ping now and then keeps NATs and proxies from dropping an idle connection, and makes a dead one fail soon
         let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
@@ -52,7 +52,7 @@ pub async fn connect_ws(link: &ProxyLink) -> Result<Lines, String> {
         while let Some(Ok(msg)) = stream.next().await {
             match msg {
                 Message::Text(t) => {
-                    if in_tx.send(t.as_str().to_string()).is_err() {
+                    if in_tx.forward(t.to_string()).await.is_err() {
                         break;
                     }
                 }
@@ -77,6 +77,9 @@ pub struct Spawn<'a> {
 /// the returned handle is dropped.
 pub fn spawn_stdio(spec: Spawn<'_>) -> Result<(Lines, Child), String> {
     let mut cmd = Command::new(spec.program);
+    // Keep the adapter and its descendants in a session-specific process group.
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(spec.args)
         .envs(spec.env)
         .stdin(Stdio::piped())
@@ -95,8 +98,8 @@ pub fn spawn_stdio(spec: Spawn<'_>) -> Result<(Lines, Child), String> {
     let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", spec.program))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = channel();
+    let (in_tx, in_rx) = channel();
     tokio::spawn(async move {
         while let Some(line) = out_rx.recv().await {
             if stdin.write_all(line.as_bytes()).await.is_err()
@@ -113,7 +116,7 @@ pub fn spawn_stdio(spec: Spawn<'_>) -> Result<(Lines, Child), String> {
             if line.trim().is_empty() {
                 continue;
             }
-            if in_tx.send(line).is_err() {
+            if in_tx.forward(line).await.is_err() {
                 break;
             }
         }

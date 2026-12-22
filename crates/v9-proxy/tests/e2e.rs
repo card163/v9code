@@ -262,3 +262,63 @@ async fn reconnects_mid_turn_without_restarting_or_losing_output() {
         forwarder.abort();
     }).await.unwrap();
 }
+
+async fn idle_chat(flags: &str, seconds: &str) -> Chat {
+    let agent = format!("{} {flags}", mock_agent());
+    let p = start(&["--agent", &agent, "--no-collab", "--idle-timeout", seconds]).await;
+    open(ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap()
+}
+
+#[tokio::test]
+async fn idle_agent_is_reaped_and_restores_session_and_settings() {
+    let mut chat = idle_chat("", "1").await;
+    let first = chat.say("process?", None).await;
+    let pid = first.split(':').next().unwrap().parse::<i32>().unwrap();
+    chat.client.request("session/set_model", json!({"sessionId":chat.session,"modelId":"large"})).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    #[cfg(unix)]
+    // SAFETY: signal zero checks existence without delivering a signal.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    let after = chat.say("process?", None).await;
+    assert!(!after.starts_with(&format!("{pid}:")));
+    assert!(after.ends_with(&format!(":true:large:{}", chat.session)), "{after}");
+}
+
+#[tokio::test]
+async fn idle_load_does_not_duplicate_history() {
+    let mut chat = idle_chat("--load-only", "1").await;
+    chat.say("echo:first", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let after = chat.say("process?", None).await;
+    assert!(after.contains(":true:") && !after.contains("old answer"), "{after}");
+}
+
+#[tokio::test]
+async fn failed_restore_never_starts_a_blank_session() {
+    let mut chat = idle_chat("--reject-restore", "1").await;
+    chat.say("echo:first", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    for _ in 0..2 {
+        let err = chat.client.request("session/prompt", acp::prompt_params(&chat.session, "echo:private")).await.unwrap_err();
+        assert!(err.to_string().contains("Request not sent"));
+    }
+}
+
+#[tokio::test]
+async fn unsupported_or_disabled_idle_keeps_process() {
+    let mut unsupported = idle_chat("--no-restore", "1").await;
+    let mut disabled = idle_chat("", "0").await;
+    let a = unsupported.say("process?", None).await;
+    let b = disabled.say("process?", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(unsupported.say("process?", None).await, a);
+    assert_eq!(disabled.say("process?", None).await, b);
+}
+
+#[tokio::test]
+async fn outstanding_prompt_survives_silence_longer_than_idle_timeout() {
+    let mut chat = idle_chat("", "1").await;
+    let first = chat.say("process?", None).await;
+    assert_eq!(chat.say("stream:1:1500", None).await, "word0 ");
+    assert_eq!(chat.say("process?", None).await, first);
+}

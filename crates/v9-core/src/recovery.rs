@@ -5,11 +5,10 @@ use futures_util::{SinkExt, StreamExt};
 use std::{collections::VecDeque, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
     time::{timeout, Instant},
 };
 use tokio_tungstenite::{
-    tungstenite::{client::IntoClientRequest, Message},
+    tungstenite::{client::IntoClientRequest, Message, Utf8Bytes},
     WebSocketStream,
 };
 
@@ -18,8 +17,8 @@ pub const GRACE: Duration = Duration::from_secs(120);
 const LIMIT: usize = 64 * 1024 * 1024;
 
 pub fn pair() -> (Lines, Lines) {
-    let (a, b) = mpsc::unbounded_channel();
-    let (c, d) = mpsc::unbounded_channel();
+    let (a, b) = crate::line_queue::channel();
+    let (c, d) = crate::line_queue::channel();
     (Lines { tx: a, rx: d }, Lines { tx: c, rx: b })
 }
 
@@ -28,7 +27,7 @@ pub struct Replay {
     received: u64,
     sent: u64,
     bytes: usize,
-    pending: VecDeque<(u64, String)>,
+    pending: VecDeque<(u64, Utf8Bytes)>,
 }
 
 impl Replay {
@@ -39,13 +38,13 @@ impl Replay {
         self.sent += 1;
         let frame = format!("{}\n{}", self.sent, line);
         self.bytes += frame.len();
-        self.pending.push_back((self.sent, frame));
+        self.pending.push_back((self.sent, frame.into()));
         true
     }
 
     // "0\nN" acknowledges all lines through N. Duplicates are acknowledged
     // again, never forwarded (in particular, never run a prompt twice).
-    fn accept(&mut self, frame: &str, tx: &mpsc::UnboundedSender<String>) -> Result<Option<String>, ()> {
+    async fn accept(&mut self, frame: &str, tx: &crate::line_queue::LineSender) -> Result<Option<String>, ()> {
         let (seq, body) = frame.split_once('\n').ok_or(())?;
         let seq = seq.parse::<u64>().map_err(|_| ())?;
         if seq == 0 {
@@ -62,7 +61,7 @@ impl Replay {
             return Err(());
         }
         if seq > self.received {
-            tx.send(body.to_owned()).map_err(|_| ())?;
+            tx.forward(body.to_owned()).await?;
             self.received = seq;
         }
         Ok(Some(format!("0\n{}", self.received)))
@@ -86,13 +85,13 @@ impl Replay {
                 msg = ws.next() => {
                     heard = Instant::now();
                     match msg {
-                        Some(Ok(Message::Text(t))) if reliable => match self.accept(&t, &lines.tx) {
+                        Some(Ok(Message::Text(t))) if reliable => match self.accept(&t, &lines.tx).await {
                             Ok(Some(ack)) => Message::text(ack),
                             Ok(None) => continue,
                             Err(()) => return false,
                         },
                         Some(Ok(Message::Text(t))) => {
-                            if lines.tx.send(t.to_string()).is_err() { return false; }
+                            if lines.tx.forward(t.to_string()).await.is_err() { return false; }
                             continue;
                         }
                         Some(Ok(Message::Close(frame))) => {
@@ -187,15 +186,15 @@ pub async fn connect_with_status(link: &ProxyLink, recovering: impl Fn(bool) + S
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn lost_ack_does_not_repeat_a_request() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+    #[tokio::test]
+    async fn lost_ack_does_not_repeat_a_request() {
+        let (tx, mut rx) = crate::line_queue::channel();
         let mut peer = Replay::default();
         for _ in 0..2 {
-            assert_eq!(peer.accept("1\nsession/prompt", &tx), Ok(Some("0\n1".into())));
+            assert_eq!(peer.accept("1\nsession/prompt", &tx).await, Ok(Some("0\n1".into())));
         }
-        assert_eq!(rx.try_recv().unwrap(), "session/prompt");
-        assert!(rx.try_recv().is_err());
-        assert!(peer.accept("3\ngap", &tx).is_err());
+        assert_eq!(rx.recv().await.unwrap(), "session/prompt");
+        assert!(futures_util::FutureExt::now_or_never(rx.recv()).is_none());
+        assert!(peer.accept("3\ngap", &tx).await.is_err());
     }
 }

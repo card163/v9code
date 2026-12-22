@@ -96,6 +96,7 @@ impl App {
                 self.want_diff = true;
             }
             Action::Checkpoint(thread) => self.backend.send(Cmd::CreateCheckpoint { thread, label: "Manual checkpoint".into() }),
+            Action::Compact(thread) => self.compact(thread),
             Action::AskRestore { thread, id, label } => self.confirm_restore = Some((thread, id, label)),
             Action::CancelRestore => self.confirm_restore = None,
             Action::ConfirmRestore => {
@@ -324,6 +325,28 @@ impl App {
                 Ok(json!({"message_box": self.draft.text}))
             }
             other => Err(format!("unknown operation {other:?}")),
+        }
+    }
+}
+
+impl App {
+    /// Shrinks the context of a thread: the agent's own /compact when it has one, else a summary
+    /// that the next session starts from.
+    pub(super) fn compact(&mut self, thread: String) {
+        let Some(t) = self.state.thread(&thread) else { return };
+        if !t.live || t.busy {
+            return;
+        }
+        if t.commands.iter().any(|(name, _)| name == "compact") {
+            // the agent compacts its own context
+            self.state.push_user(&thread, "/compact");
+            self.backend.send(Cmd::Prompt { thread, text: "/compact".into(), images: vec![] });
+        } else {
+            // no such command: have it write a summary, then continue in a fresh session that starts from it
+            let ask = "请总结到目前为止我们的对话，使得仅凭这份摘要就能继续工作：包括目标、已做的决定、改动过的文件、当前进展和下一步计划。要简明，但保留继续工作所需的全部细节。只回复摘要本身，不要调用任何工具。";
+            self.compacting.insert(thread.clone());
+            self.state.push_user(&thread, "Compact context");
+            self.backend.send(Cmd::Prompt { thread, text: ask.into(), images: vec![] });
         }
     }
 }

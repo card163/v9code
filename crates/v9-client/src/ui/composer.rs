@@ -2,6 +2,50 @@
 
 use super::*;
 
+pub(super) fn plugin_tools() -> impl Iterator<Item = (&'static str, &'static str, &'static str, Icon)> {
+    [
+        ("documents", "Documents", "Create and edit documents", Icon::PluginDocuments),
+        ("pdf", "PDF", "Read, create and verify PDFs", Icon::PluginPdf),
+        ("spreadsheets", "Spreadsheets", "Create and edit spreadsheets", Icon::Spreadsheet),
+        ("browser", "Browser", "Control the in-app browser", Icon::PluginBrowser),
+        ("computer", "Computer", "Control Mac apps", Icon::PluginComputer),
+    ].into_iter().filter(|(name, ..)| match *name {
+        "browser" | "spreadsheets" => true,
+        "documents" | "pdf" => cfg!(any(windows, target_os = "macos")),
+        "computer" => cfg!(target_os = "macos"),
+        _ => false,
+    })
+}
+
+// egui counts characters, String ranges count bytes. Match the same token boundaries as send.
+fn plugin_range(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+    let end = text.char_indices().nth(cursor).map_or(text.len(), |(i, _)| i);
+    let start = text[..end].rfind('@')?;
+    if start > 0 && !text[..start].ends_with(char::is_whitespace) { return None; }
+    if !text[start + 1..end].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) { return None; }
+    let tail = text[end..].find(char::is_whitespace).unwrap_or(text.len() - end);
+    if !text[end..end + tail].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) { return None; }
+    Some(start..end + tail)
+}
+
+#[test]
+fn platform_plugin_list() {
+    let names: Vec<_> = plugin_tools().map(|(name, ..)| name).collect();
+    assert_eq!(names.contains(&"computer"), cfg!(target_os = "macos"));
+    for tool in ["documents", "pdf"] {
+        assert_eq!(names.contains(&tool), cfg!(any(windows, target_os = "macos")));
+    }
+}
+
+#[test]
+fn plugin_mentions() {
+    assert_eq!(plugin_range("@", 1), Some(0..1));
+    assert_eq!(plugin_range("请 @pd 继续", 4), Some(4..7));
+    assert_eq!(plugin_range("a@pdf", 5), None);
+    assert_eq!(plugin_range("@pdf 已选", 7), None);
+    assert_eq!(plugin_range("@p，", 2), None);
+}
+
 /// What the parts of one frame of the message box share.
 struct BoxFrame {
     /// An empty thread id is the start page: sending makes a new thread.
@@ -91,6 +135,22 @@ impl App {
         self.composer_status(ui, id, busy, p);
         let box_id = ui.make_persistent_id(("composer", id));
         let focused = ui.ctx().memory(|m| m.has_focus(box_id));
+        if self.slash_dismissed.as_ref() != Some(&self.draft.text) || !focused {
+            self.slash_dismissed = None;
+        }
+        let mention = egui::TextEdit::load_state(ui.ctx(), box_id)
+            .and_then(|st| st.cursor.char_range())
+            .filter(|r| focused && r.is_empty() && self.slash_dismissed.is_none())
+            .and_then(|r| plugin_range(&self.draft.text, r.primary.index.into()));
+        let mut list = if let Some(range) = &mention {
+            let query = self.draft.text[range.start + 1..range.end].to_ascii_lowercase();
+            plugin_tools().filter(|(name, ..)| name.starts_with(&query) || (*name == "spreadsheets" && "excel".starts_with(&query)))
+                .map(|(name, _, desc, _)| (name.to_owned(), tr(desc).to_string())).collect()
+        } else {
+            self.slash_matches(id, focused)
+        };
+        if list.is_empty() { self.slash_sel = 0; }
+        self.completion_keys(ui, box_id, &mut list, mention.clone());
         let keys = self.composer_keys(ui, id, box_id, focused, busy);
         let stroke = egui::Stroke::new(1.0, if focused { p.weak.gamma_multiply(0.45) } else { p.line });
         // an agent that does not take images (known once it is connected) gets none
@@ -133,6 +193,9 @@ impl App {
             self.input_row(ui, id, actions, p, &mut bf);
         });
         self.box_rect = Some(boxed.response.rect);
+        if let Some(name) = self.completion_popup(ui, &list, if mention.is_some() { '@' } else { '/' }, p) {
+            self.accept_completion(ui, box_id, &name, mention);
+        }
         if let Some(c) = bf.insert {
             self.draft.text = if self.draft.text.trim().is_empty() { c } else { format!("{}{}{}", self.draft.text, if self.draft.text.ends_with(char::is_whitespace) { "" } else { " " }, c) };
         }
@@ -147,8 +210,14 @@ impl App {
         if bf.go {
             if busy {
                 // a turn is running: keep the message for when it ends
-                let text = std::mem::take(&mut self.draft.text);
+                let mut text = std::mem::take(&mut self.draft.text).trim().to_string();
                 let images = std::mem::take(&mut self.draft.images);
+                // Word, Excel and text files go with the queued message, as lines the connection uploads
+                let (docs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.draft.files).into_iter().partition(|f| crate::doctext::kind(f).is_some());
+                self.draft.files = rest;
+                for f in &docs {
+                    text.push_str(&format!("\n{}", crate::runtime::attachments::mark(f)));
+                }
                 if !text.trim().is_empty() || !images.is_empty() {
                     self.queue.entry(id.to_string()).or_default().push((text.trim().to_string(), images));
                 }
@@ -395,14 +464,90 @@ impl App {
 
     /// The files of the draft as chips above the text, and the file open in the editor offered as a
     /// dashed chip (as VS Code does).
+    /// Word, Excel and text files in the box, as cards: a badge with the type, the name cut in the
+    /// middle, the folder below it and a round close button on the corner.
+    fn draft_cards(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let mut remove = None;
+        let home = dirs::home_dir();
+        let any = self.draft.files.iter().any(|f| crate::doctext::kind(f).is_some());
+        if !any {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            for (n, f) in self.draft.files.iter().enumerate().filter(|(_, f)| crate::doctext::kind(f).is_some()) {
+                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let ext = f.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+                let dir = f.parent().map(|d| match home.as_ref().and_then(|h| d.strip_prefix(h).ok()) {
+                    Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+                    Some(rel) => format!("~/{}", rel.display()),
+                    None => d.display().to_string(),
+                }).unwrap_or_default();
+                let title_font = egui::FontId::proportional(15.0);
+                let sub_font = egui::FontId::proportional(13.0);
+                let text_w = 190.0;
+                let title = ellipsize(ui, &name, &title_font, text_w);
+                let sub = ellipsize(ui, &dir, &sub_font, text_w);
+                let title_g = ui.painter().layout_no_wrap(title, title_font, p.text);
+                let sub_g = ui.painter().layout_no_wrap(sub, sub_font, p.weak);
+                let w = 8.0 + 38.0 + 12.0 + title_g.size().x.max(sub_g.size().x) + 16.0;
+                let (rect, card) = ui.allocate_exact_size(egui::vec2(w, 62.0), egui::Sense::hover());
+                card.on_hover_text(f.display().to_string());
+                ui.painter().rect_filled(rect, 14, p.bubble);
+                // the badge: a small sheet with the file type under it
+                let badge = egui::Rect::from_min_size(rect.left_top() + egui::vec2(8.0, 8.0), egui::vec2(38.0, 46.0));
+                ui.painter().rect(badge, 8, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+                let art = egui::Rect::from_min_size(badge.left_top() + egui::vec2(6.0, 6.0), egui::vec2(26.0, 22.0));
+                let line = egui::Stroke::new(1.0, p.line);
+                match crate::doctext::kind(f) {
+                    Some(crate::doctext::Kind::Excel) => {
+                        ui.painter().rect_filled(egui::Rect::from_min_size(art.left_top(), egui::vec2(art.width(), 5.0)), 1, p.line);
+                        for k in 1..4 { let y = art.top() + 5.0 + k as f32 * 4.25; ui.painter().line_segment([egui::pos2(art.left(), y), egui::pos2(art.right(), y)], line); }
+                        for k in 0..=3 { let x = art.left() + k as f32 * art.width() / 3.0; ui.painter().line_segment([egui::pos2(x, art.top() + 5.0), egui::pos2(x, art.bottom())], line); }
+                    }
+                    _ => {
+                        for (k, frac) in [1.0f32, 0.85, 1.0, 0.6].into_iter().enumerate() {
+                            let y = art.top() + 3.0 + k as f32 * 5.5;
+                            ui.painter().line_segment([egui::pos2(art.left(), y), egui::pos2(art.left() + art.width() * frac, y)], egui::Stroke::new(1.5, p.line));
+                        }
+                    }
+                }
+                ui.painter().text(egui::pos2(badge.center().x, badge.bottom() - 9.0), egui::Align2::CENTER_CENTER, &ext, egui::FontId::proportional(10.0), p.weak);
+                let tx = badge.right() + 12.0;
+                ui.painter().galley(egui::pos2(tx, rect.center().y - 19.0), title_g, p.text);
+                ui.painter().galley(egui::pos2(tx, rect.center().y + 3.0), sub_g, p.weak);
+                // the close button sits on the card's top-right corner
+                let center = egui::pos2(rect.right() - 2.0, rect.top() + 2.0);
+                let close_rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
+                let close = ui.interact(close_rect, ui.make_persistent_id(("card-close", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove file"));
+                ui.painter().circle(center, 11.0, if close.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
+                let st = egui::Stroke::new(1.4, p.text);
+                for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
+                    ui.painter().line_segment([center - d * 4.0, center + d * 4.0], st);
+                }
+                if close.clicked() {
+                    remove = Some(n);
+                }
+            }
+        });
+        if let Some(n) = remove {
+            self.draft.files.remove(n);
+        }
+        ui.add_space(6.0);
+    }
+
     fn draft_chips(&mut self, ui: &mut egui::Ui, open_file: &Option<std::path::PathBuf>, p: &theme::Palette) {
         let mut remove: Option<usize> = None;
         let mut add: Option<std::path::PathBuf> = None;
+        self.draft_cards(ui, p);
+        let files: Vec<(usize, std::path::PathBuf)> = self.draft.files.iter().cloned().enumerate().filter(|(_, f)| crate::doctext::kind(f).is_none()).collect();
+        if open_file.is_none() && files.is_empty() {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            let files = self.draft.files.clone();
-            let offered = open_file.iter().map(|f| (f, false)).chain(files.iter().map(|f| (f, true)));
-            for (n, (f, attached)) in offered.enumerate() {
+            let offered = open_file.iter().map(|f| (f, false, 0usize)).chain(files.iter().map(|(i, f)| (f, true, *i)));
+            for (f, attached, orig) in offered {
                 let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let galley = ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(13.5), p.text);
                 let size = egui::vec2(8.0 + 14.0 + 6.0 + 16.0 + 6.0 + galley.size().x + 10.0, 26.0);
@@ -433,7 +578,7 @@ impl App {
                 ui.painter().galley(egui::pos2(rect.left() + 50.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
                 if chip.clicked() {
                     if attached {
-                        remove = Some(n - usize::from(open_file.is_some()));
+                        remove = Some(orig);
                     } else {
                         add = Some(f.clone());
                     }
@@ -501,7 +646,7 @@ impl App {
     fn input_row(&mut self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette, bf: &mut BoxFrame) {
         let (start, busy) = (bf.start, bf.busy);
         // precomputed for the pieces below
-        let typed = !self.draft.text.trim().is_empty() || !self.draft.images.is_empty();
+        let typed = !self.draft.text.trim().is_empty() || !self.draft.images.is_empty() || !self.draft.files.is_empty();
         let can = busy || (typed && (!start || self.connection_for_new().is_some()));
         // one row while the text is one line; with a second line (or pictures) the box opens up:
         // text above, the + menu and the send button in a row beneath it
@@ -558,6 +703,128 @@ impl App {
         }
     }
 
+    /// The commands of a thread: the agent's, and what the app itself can do for agents that offer
+    /// nothing of the kind.
+    fn slash_commands(&self, id: &str) -> Vec<(String, String)> {
+        let Some(t) = self.state.thread(id) else { return vec![] };
+        let mut commands = t.commands.clone();
+        if !commands.iter().any(|(n, _)| n == "compact") {
+            commands.push(("compact".into(), tr("Compact context").into()));
+        }
+        commands
+    }
+
+    /// The commands that fit what is typed, when the message so far is just "/" and a word.
+    fn slash_matches(&mut self, id: &str, focused: bool) -> Vec<(String, String)> {
+        let text = &self.draft.text;
+        if !focused || id.is_empty() || !text.starts_with('/') || text.contains(char::is_whitespace) || self.slash_dismissed.as_deref() == Some(text.as_str()) {
+            self.slash_sel = 0;
+            return vec![];
+        }
+        let q = text[1..].to_lowercase();
+        let all = self.slash_commands(id);
+        let mut out: Vec<(String, String)> = all.iter().filter(|(n, _)| n.to_lowercase().starts_with(&q)).cloned().collect();
+        out.extend(all.iter().filter(|(n, _)| { let l = n.to_lowercase(); !l.starts_with(&q) && l.contains(&q) }).cloned());
+        // a whole command typed out: Enter sends it
+        if out.len() == 1 && out[0].0.to_lowercase() == q {
+            return vec![];
+        }
+        out
+    }
+
+    /// Up and Down move in the list, Tab or Enter take the row, Esc closes it.
+    fn completion_keys(&mut self, ui: &mut egui::Ui, box_id: egui::Id, list: &mut Vec<(String, String)>, mention: Option<std::ops::Range<usize>>) {
+        if list.is_empty() {
+            return;
+        }
+        let n = list.len();
+        self.slash_sel = self.slash_sel.min(n - 1);
+        let mut sel = self.slash_sel;
+        let (mut take, mut close) = (false, false);
+        ui.input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                sel = (sel + 1) % n;
+            }
+            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                sel = (sel + n - 1) % n;
+            }
+            take = i.consume_key(Modifiers::NONE, Key::Tab) | i.consume_key(Modifiers::NONE, Key::Enter);
+            close = i.consume_key(Modifiers::NONE, Key::Escape);
+        });
+        self.slash_sel = sel;
+        if close {
+            list.clear();
+            self.slash_dismissed = Some(self.draft.text.clone());
+        } else if take {
+            let name = list[sel].0.clone();
+            list.clear();
+            self.accept_completion(ui, box_id, &name, mention);
+        }
+    }
+
+    fn accept_completion(&mut self, ui: &mut egui::Ui, box_id: egui::Id, name: &str, mention: Option<std::ops::Range<usize>>) {
+        let cursor = if let Some(range) = mention {
+            let start = self.draft.text[..range.start].chars().count();
+            let space = if self.draft.text[range.end..].starts_with(' ') { "" } else { " " };
+            self.draft.text.replace_range(range, &format!("@{name}{space}"));
+            start + name.chars().count() + 2
+        } else {
+            self.draft.text = format!("/{name} ");
+            self.draft.text.chars().count()
+        };
+        self.slash_sel = 0;
+        let mut st = egui::TextEdit::load_state(ui.ctx(), box_id).unwrap_or_default();
+        let end = egui::text::CCursor::new(cursor);
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        st.store(ui.ctx(), box_id);
+        ui.memory_mut(|m| m.request_focus(box_id));
+    }
+
+    /// The list above the box. Returns the command that was clicked.
+    fn completion_popup(&self, ui: &mut egui::Ui, list: &[(String, String)], prefix: char, p: &theme::Palette) -> Option<String> {
+        let rect = self.box_rect?;
+        if list.is_empty() {
+            return None;
+        }
+        let mut picked = None;
+        egui::Area::new(egui::Id::NULL.with("slash-list")).order(egui::Order::Foreground).fixed_pos(egui::pos2(rect.left(), rect.top() - 8.0)).pivot(egui::Align2::LEFT_BOTTOM).show(ui.ctx(), |ui| {
+            egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.set_width((rect.width() - 16.0).clamp(240.0, 560.0));
+                ui.spacing_mut().item_spacing.y = 2.0;
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (i, (name, desc)) in list.iter().enumerate() {
+                        let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if i == self.slash_sel || resp.hovered() {
+                            ui.painter().rect_filled(row, 8.0, p.bubble);
+                        }
+                        if i == self.slash_sel {
+                            ui.scroll_to_rect(row, None);
+                        }
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let title = ui.painter().layout_no_wrap(format!("{prefix}{name}"), font.clone(), p.text);
+                        let mut left = row.left() + 12.0;
+                        if prefix == '@' {
+                            if let Some((_, _, _, icon)) = plugin_tools().find(|(tool, ..)| tool == name) {
+                                let center = egui::pos2(left + 9.0, row.center().y);
+                                icons::paint(ui.painter(), icon, egui::Rect::from_center_size(center, egui::Vec2::splat(18.0)), p.weak);
+                                left += 26.0;
+                            }
+                        }
+                        let right = left + title.size().x;
+                        ui.painter().galley(egui::pos2(left, row.center().y - title.size().y / 2.0), title, p.text);
+                        let desc: String = desc.lines().next().unwrap_or("").chars().take(80).collect();
+                        ui.painter().with_clip_rect(row).text(egui::pos2(right + 12.0, row.center().y), egui::Align2::LEFT_CENTER, desc, egui::TextStyle::Small.resolve(ui.style()), p.weak);
+                        if resp.clicked() {
+                            picked = Some(name.clone());
+                        }
+                    }
+                });
+            });
+        });
+        picked
+    }
+
     /// The + menu: files and folders, the agent's slash commands, its plugins, and for a started
     /// thread a checkpoint and the side panes.
     fn plus_menu(&self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette, bf: &mut BoxFrame) {
@@ -566,7 +833,7 @@ impl App {
             egui::Popup::open_id(ui.ctx(), plus.id.with("popup"));
         }
         let live = self.state.thread(id).is_some_and(|t| t.live);
-        let commands: Vec<(String, String)> = self.state.thread(id).map(|t| t.commands.clone()).unwrap_or_default();
+        let commands = self.slash_commands(id);
         let plugins: Vec<(String, String)> = self.state.thread(id).map(|t| t.plugins.clone()).unwrap_or_default();
         let frame = egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8));
         let mut popup = egui::Popup::menu(&plus).align(egui::RectAlign::TOP_START).gap(8.0).frame(frame);
@@ -580,14 +847,14 @@ impl App {
                 bf.pick_files = true;
                 ui.close();
             }
-            if menu_row(ui, Icon::Folder, tr("Add folder"), p) {
+            if menu_row(ui, Icon::FolderPlus, tr("Add folder"), p) {
                 bf.pick_folder = true;
                 ui.close();
             }
             // the commands the agent offers, as a list to pick from
             let (resp, enabled) = submenu_row(ui, Icon::Slash, tr("Slash commands"), !commands.is_empty(), p);
             if enabled {
-                egui::Popup::menu(&resp).align(egui::RectAlign::RIGHT_START).show(|ui| {
+                egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
                     ui.set_width(320.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for (name, desc) in &commands {
@@ -604,10 +871,21 @@ impl App {
                 });
             }
             // what the proxy attached to this session (tool servers)
-            let (resp, enabled) = submenu_row(ui, Icon::Plug, tr("Plugins"), !plugins.is_empty(), p);
+            let (resp, enabled) = submenu_row(ui, Icon::Plug, tr("Plugins"), true, p);
             if enabled {
-                egui::Popup::menu(&resp).align(egui::RectAlign::RIGHT_START).show(|ui| {
-                    ui.set_width(300.0);
+                egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+                    ui.set_width(344.0);
+                    for (tool, title, desc, icon) in plugin_tools() {
+                        if menu_row_with(ui, icon, tr(title), tr(desc), p) {
+                            let tag = format!("@{tool}");
+                            if !self.draft.text.split_whitespace().any(|part| part == tag) {
+                                bf.insert = Some(format!("{tag} "));
+                            }
+                            ui.memory_mut(|m| m.request_focus(bf.box_id));
+                            ui.close();
+                        }
+                    }
+                    if !plugins.is_empty() { ui.separator(); }
                     for (name, desc) in &plugins {
                         let title = match name.as_str() {
                             "v9-workspace" => tr("This computer").to_string(),
@@ -624,8 +902,13 @@ impl App {
             }
             if !bf.start {
                 ui.separator();
-                if live && menu_row(ui, Icon::Check, tr("Checkpoint"), p) {
+                if live && menu_row(ui, Icon::Checkpoint, tr("Checkpoint"), p) {
                     actions.push(Action::Checkpoint(id.to_string()));
+                    ui.close();
+                }
+                let idle = self.state.thread(id).is_some_and(|t| t.live && !t.busy && !t.items.is_empty());
+                if idle && menu_row(ui, Icon::Compact, tr("Compact context"), p) {
+                    actions.push(Action::Compact(id.to_string()));
                     ui.close();
                 }
                 if menu_row(ui, Icon::Diff, tr("Changes"), p) {
@@ -706,4 +989,24 @@ impl App {
         });
         ui.add_space(6.0);
     }
+}
+
+/// `text` cut in the middle with an ellipsis until it fits `max` points wide.
+fn ellipsize(ui: &egui::Ui, text: &str, font: &egui::FontId, max: f32) -> String {
+    let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    if width(text) <= max {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut keep = chars.len();
+    while keep > 2 {
+        keep -= 1;
+        let head = keep.div_ceil(2);
+        let tail = keep - head;
+        let cut: String = chars[..head].iter().chain(['…'].iter()).chain(chars[chars.len() - tail..].iter()).collect();
+        if width(&cut) <= max {
+            return cut;
+        }
+    }
+    "…".to_string()
 }

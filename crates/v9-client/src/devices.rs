@@ -1,9 +1,9 @@
 //! A browser and the iOS Simulator that the agent can drive, and the user can watch and use.
 //!
 //! The agent reaches them through the `browser` and `simulator` tools of the proxy's MCP server,
-//! which forward here as `v9/browser` and `v9/simulator` requests. The browser is the user's own
-//! Chrome/Edge/Chromium, started headless with a private profile and driven over the DevTools
-//! protocol; the simulator is driven with `xcrun simctl` (and `idb`, when installed, for touch and
+//! which forward here as `v9/browser` and `v9/simulator` requests. The browser uses system WebKit on macOS by default,
+//! or a private Chromium session over DevTools elsewhere and for V9_BROWSER overrides;
+//! the simulator is driven with `xcrun simctl` (and `idb`, when installed, for touch and
 //! keyboard input). Both leave their latest picture in a [`View`] that the side panels draw.
 
 use std::collections::HashMap;
@@ -96,7 +96,7 @@ pub fn poll(k: Kind) {
         rt().spawn(async move {
             match k {
                 Kind::Browser => {
-                    if let Some(c) = CHROME.lock().await.clone() {
+                    if let Some(c) = BROWSER.lock().await.clone() {
                         let _ = browser_shot(&c).await;
                     }
                 }
@@ -191,7 +191,7 @@ struct Cdp {
     _child: tokio::process::Child,
 }
 
-static CHROME: tokio::sync::Mutex<Option<Arc<Cdp>>> = tokio::sync::Mutex::const_new(None);
+static BROWSER: tokio::sync::Mutex<Option<Arc<Cdp>>> = tokio::sync::Mutex::const_new(None);
 
 impl Cdp {
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -227,7 +227,22 @@ impl Cdp {
     }
 }
 
+#[cfg(any(windows, test))]
+fn bundled_browser(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = exe.parent()?.join("browser").join("chrome.exe");
+    path.is_file().then_some(path)
+}
+
+pub(crate) fn chromium_executable() -> Result<String, String> {
+    std::env::var("V9_BROWSER").ok().or_else(chrome_path)
+        .ok_or_else(|| "Chromium unavailable. Restore the complete V9 bundle or set V9_BROWSER.".into())
+}
+
 fn chrome_path() -> Option<String> {
+    #[cfg(windows)]
+    if let Some(path) = std::env::current_exe().ok().and_then(|exe| bundled_browser(&exe)) {
+        return Some(path.to_string_lossy().into_owned());
+    }
     let mut found = vec![
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -246,8 +261,60 @@ fn chrome_path() -> Option<String> {
     found.first().map(|s| s.to_string())
 }
 
+#[cfg(target_os = "macos")]
+async fn webkit() -> Result<Arc<Cdp>, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = Command::new(crate::mac_helper().map_err(|e| e.to_string())?)
+        .arg("--webkit").arg(VIEW_W.to_string()).arg(VIEW_H.to_string())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true)
+        .spawn().map_err(|e| format!("Cannot start bundled WebKit helper: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let pending: CdpPending = Arc::default();
+    let waiting = pending.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                line = rx.recv() => {
+                    let Some(mut line) = line else { break };
+                    line.push('\n');
+                    if stdin.write_all(line.as_bytes()).await.is_err() { break; }
+                }
+                response = lines.next_line() => {
+                    let Ok(Some(line)) = response else { break };
+                    deliver(&waiting, &line);
+                }
+            }
+        }
+        waiting.lock().unwrap().clear();
+    });
+    let session = Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: child });
+    session.call("Page.navigate", json!({"url":"about:blank"})).await?;
+    Ok(session)
+}
+
+fn deliver(waiting: &CdpPending, line: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+    let Some(id) = v["id"].as_u64() else { return };
+    if let Some(tx) = waiting.lock().unwrap().remove(&id) {
+        let _ = tx.send(match v.get("error") {
+            Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
+            None => Ok(v["result"].clone()),
+        });
+    }
+}
+
 async fn launch() -> Result<Arc<Cdp>, String> {
-    let path = std::env::var("V9_BROWSER").ok().or_else(chrome_path).ok_or("no Chrome, Edge or Chromium found: install one, or set V9_BROWSER to its executable")?;
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("V9_BROWSER").is_none() {
+        match webkit().await {
+            Ok(session) => return Ok(session),
+            Err(e) if chrome_path().is_none() => return Err(e),
+            Err(e) => eprintln!("WebKit unavailable ({e}), using Chromium"),
+        }
+    }
+    let path = chromium_executable()?;
     let profile = std::env::temp_dir().join(format!("v9-browser-profile-{}", std::process::id()));
     let mut cmd = Command::new(&path);
     cmd.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio", "--disable-gpu"])
@@ -293,15 +360,7 @@ async fn launch() -> Result<Arc<Cdp>, String> {
     tokio::spawn(async move {
         while let Some(Ok(msg)) = stream.next().await {
             if let Message::Text(t) = msg {
-                let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
-                if let Some(id) = v["id"].as_u64() {
-                    if let Some(tx) = waiting.lock().unwrap().remove(&id) {
-                        let _ = tx.send(match v.get("error") {
-                            Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
-                            None => Ok(v["result"].clone()),
-                        });
-                    }
-                }
+                deliver(&waiting, t.as_str());
             }
         }
         // the browser is gone: wake everything still waiting
@@ -316,8 +375,8 @@ async fn launch() -> Result<Arc<Cdp>, String> {
     Ok(Arc::new(cdp))
 }
 
-async fn chrome() -> Result<Arc<Cdp>, String> {
-    let mut slot = CHROME.lock().await;
+async fn browser_session() -> Result<Arc<Cdp>, String> {
+    let mut slot = BROWSER.lock().await;
     if let Some(c) = slot.as_ref().filter(|c| c.alive()) {
         return Ok(c.clone());
     }
@@ -414,7 +473,7 @@ async fn center_of(c: &Cdp, a: &Value) -> Result<(f64, f64), String> {
 
 async fn browser(a: &Value) -> Result<Reply, String> {
     let action = a["action"].as_str().ok_or("\"action\" is required")?;
-    let c = chrome().await?;
+    let c = browser_session().await?;
     let mut text = String::new();
     match action {
         "navigate" => {
@@ -525,9 +584,31 @@ async fn run(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 async fn simctl(args: &[&str]) -> Result<String, String> {
-    let mut all = vec!["simctl"];
-    all.extend_from_slice(args);
-    run("xcrun", &all).await
+    if !cfg!(target_os = "macos") {
+        return Err("The iOS Simulator requires macOS and Xcode".into());
+    }
+    // Avoid triggering the developer tools installation dialog on panel refresh.
+    static SIMCTL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let tool = SIMCTL.get_or_try_init(|| async {
+        let hint = "Install Xcode and select it in Xcode Settings → Locations → Command Line Tools. Install an iOS runtime in Components.";
+        let developer = match std::env::var("DEVELOPER_DIR") {
+            Ok(dir) => dir,
+            Err(_) => run("/usr/bin/xcode-select", &["-p"]).await.map_err(|_| hint.to_string())?,
+        };
+        let dir = std::path::Path::new(developer.trim());
+        let bin = if dir.extension().is_some_and(|e| e == "app") {
+            dir.join("Contents/Developer/usr/bin/simctl")
+        } else {
+            dir.join("usr/bin/simctl")
+        };
+        if !bin.is_file() { return Err(hint.to_string()); }
+        Ok::<_, String>(bin.to_string_lossy().into_owned())
+    }).await?;
+    run(tool, args).await.map_err(|e| {
+        if e.contains("unable to find utility") || e.contains("not installed") || e.contains("developer path") || e.contains("developer tools") {
+            format!("Install Xcode, select it in Xcode Settings → Locations → Command Line Tools, then install an iOS runtime in Components. {e}")
+        } else { e }
+    })
 }
 
 /// Screen size in points per device, when `idb` can tell it (touch input uses points).
@@ -537,7 +618,7 @@ async fn points(udid: &str) -> Option<(u32, u32)> {
     if let Some(p) = POINTS.lock().unwrap().as_ref().and_then(|m| m.get(udid)) {
         return Some(*p);
     }
-    let out = run("idb", &["describe", "--udid", udid, "--json"]).await.ok()?;
+    let out = run(&idb_program(), &["describe", "--udid", udid, "--json"]).await.ok()?;
     let v: Value = serde_json::from_str(&out).ok()?;
     let d = &v["screen_dimensions"];
     let p = (d["width_points"].as_u64()? as u32, d["height_points"].as_u64()? as u32);
@@ -549,7 +630,7 @@ async fn sim_shot(udid: &str) -> Result<(Vec<u8>, Option<(u32, u32)>), String> {
     let path = std::env::temp_dir().join(format!("v9-sim-{}.png", std::process::id()));
     let p = path.to_string_lossy().to_string();
     if let Err(e) = simctl(&["io", udid, "screenshot", "--type=png", &p]).await {
-        set_status(Kind::Simulator, if e.contains("not installed") { e.clone() } else { "No simulator is running. Boot one to start.".to_string() });
+        set_status(Kind::Simulator, if e.contains("Xcode") || e.contains("not installed") { e.clone() } else { "No simulator is running. Boot one to start.".to_string() });
         return Err(e);
     }
     let raw = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
@@ -593,7 +674,7 @@ async fn first_iphone() -> Result<(String, String), String> {
             }
         }
     }
-    best.map(|(_, n, u)| (n, u)).ok_or_else(|| "no iPhone simulator is installed".to_string())
+    best.map(|(_, n, u)| (n, u)).ok_or_else(|| "No iPhone simulator is available. Install an iOS runtime in Xcode Settings → Components and create an iPhone in Devices and Simulators.".to_string())
 }
 
 async fn simulator(a: &Value) -> Result<Reply, String> {
@@ -686,13 +767,30 @@ async fn simulator(a: &Value) -> Result<Reply, String> {
     Ok(Reply { text: format!("{text}{}", size.unwrap_or_else(|| "Touch input needs idb (brew install idb-companion, pip install fb-idb); screenshots work without it.".into())), image: Some(img) })
 }
 
+fn idb_program() -> String {
+    ["/opt/homebrew/bin/idb", "/usr/local/bin/idb"]
+        .into_iter().find(|p| std::path::Path::new(p).is_file()).unwrap_or("idb").into()
+}
+
 async fn idb(args: &[&str]) -> Result<String, String> {
-    run("idb", args).await.map_err(|e| if e.contains("not installed") { "touch and keyboard input need idb: brew install idb-companion && pip3 install fb-idb".to_string() } else { e })
+    run(&idb_program(), args).await.map_err(|e| if e.contains("not installed") { "touch and keyboard input need idb: brew install idb-companion && pip3 install fb-idb".to_string() } else { e })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_browser_is_relative_to_the_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("V9 便携版");
+        let exe = app.join("v9-client.exe");
+        let browser = app.join("browser/chrome.exe");
+        assert!(bundled_browser(&exe).is_none());
+        std::fs::create_dir_all(browser.parent().unwrap()).unwrap();
+        std::fs::write(&browser, []).unwrap();
+        assert_eq!(bundled_browser(&exe), Some(browser));
+    }
 
     #[test]
     fn urls_get_a_scheme() {
@@ -701,10 +799,29 @@ mod tests {
         assert_eq!(normalize_url("http://a.b"), "http://a.b");
     }
 
-    /// Needs Chrome: `cargo test -p v9-client browser_roundtrip -- --ignored`
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn webkit_without_chromium() {
+        let session = webkit().await.unwrap();
+        session.call("Page.navigate", json!({"url":"data:text/html,<body style='background:red'>V9</body>"})).await.unwrap();
+        let bytes = browser_shot(&session).await.unwrap();
+        let shot = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(shot.dimensions(), (VIEW_W, VIEW_H));
+        let pixel = shot.get_pixel(500, 350);
+        assert!(pixel[0] > 230 && pixel[1] < 20, "{pixel:?}");
+        assert_eq!(session.eval("document.body.innerText").await.unwrap(), "V9");
+    }
+
+    /// Uses system WebKit on macOS or Chromium elsewhere: `cargo test -p v9-client browser_roundtrip -- --ignored`
     #[tokio::test]
     #[ignore]
     async fn browser_roundtrip() {
+        #[cfg(windows)]
+        if std::env::var_os("V9_TEST_BUNDLE").is_some() {
+            let expected = bundled_browser(&std::env::current_exe().unwrap()).unwrap();
+            assert_eq!(chrome_path().as_deref(), expected.to_str());
+            assert!(std::env::var_os("V9_BROWSER").is_none());
+        }
         let r = handle("v9/browser", json!({"action": "navigate", "url": "data:text/html,<title>hi</title><button id=b onclick=\"document.title='clicked'\">Go</button>"})).await.unwrap();
         assert!(r["image"]["data"].as_str().is_some_and(|d| d.len() > 100));
         let e = handle("v9/browser", json!({"action": "elements"})).await.unwrap();
@@ -712,5 +829,9 @@ mod tests {
         handle("v9/browser", json!({"action": "click", "selector": "#b"})).await.unwrap();
         let t = handle("v9/browser", json!({"action": "text"})).await.unwrap();
         assert!(t["text"].as_str().unwrap().starts_with("clicked"), "{t}");
+        handle("v9/browser", json!({"action":"eval","expression":"document.body.innerHTML='<input id=q>'"})).await.unwrap();
+        handle("v9/browser", json!({"action":"type","selector":"#q","text":"你好 V9"})).await.unwrap();
+        let result = handle("v9/browser", json!({"action":"eval","expression":"Promise.resolve(document.querySelector('#q').value)"})).await.unwrap();
+        assert_eq!(result["text"], "\"你好 V9\"");
     }
 }

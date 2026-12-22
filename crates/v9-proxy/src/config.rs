@@ -27,6 +27,7 @@ pub struct Config {
     pub default_agent: Option<String>,
     pub cwd: Option<String>,
     pub max_conn: usize,
+    pub idle_secs: u64,
     pub allow: Vec<Cidr>,
     pub collab: bool,
     /// Offer agents the client's project folder through the v9-workspace tools.
@@ -38,6 +39,8 @@ pub struct Config {
     pub max_depth: u32,
     /// Hours after which a file handed to a client (`v9/fetch_file`) is deleted here; 0 keeps them.
     pub artifact_ttl_hours: u64,
+    /// The slash commands a client may run (lower case; `*` allows every one).
+    pub slash_allow: Vec<String>,
 }
 
 impl Config {
@@ -99,11 +102,16 @@ OPTIONS (each also readable from an env var):
     --default-agent <NAME>  agent used when the client names none         [V9_DEFAULT_AGENT]
     --cwd <DIR>             working directory of agents and fallback for
                             directories that do not exist here            [V9_CWD]
+    --idle-timeout <SEC>    park idle local agents (1800, 0 disables)    [V9_IDLE_TIMEOUT]
     --max-conn <N>          concurrent sessions (default 16)              [V9_MAX_CONN]
     --allow <IP/CIDR>       only accept these sources (repeatable; loopback is
                             always accepted)                              [V9_ALLOW]
     --artifact-ttl <HOURS>  delete files the agents made once a client has fetched them, after
                             this many hours (default 24, 0 keeps them)   [V9_ARTIFACT_TTL]
+    --slash-allow <NAMES>   slash commands clients may run, comma separated, repeatable; `*`
+                            allows all (UNSAFE: /login, /add-dir, /mcp ... act on THIS
+                            machine); `!` allows shell mode (a message starting with !). Default: compact,context,cost,usage,status,help
+                                                                          [V9_SLASH_ALLOW]
     --no-collab             do not offer agents the v9 collaboration tools [V9_NO_COLLAB]
     --no-workspace          do not let agents reach the client's project folder [V9_NO_WORKSPACE]
     --host-tools            UNSAFE: let clients use the agents' own shell and file tools, which
@@ -118,6 +126,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
     let mut single: HashMap<&'static str, String> = HashMap::new();
     let mut agents_cli = Vec::new();
     let mut allow_cli = Vec::new();
+    let mut slash_cli: Vec<String> = Vec::new();
     let mut flags: Vec<&'static str> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -128,11 +137,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
             "--agents-file" => "agents_file",
             "--default-agent" => "default_agent",
             "--cwd" => "cwd",
+            "--idle-timeout" => "idle_timeout",
             "--max-conn" => "max_conn",
             "--allow" => "allow",
             "--collab-timeout" => "collab_timeout",
             "--max-depth" => "max_depth",
             "--artifact-ttl" => "artifact_ttl",
+            "--slash-allow" => "slash_allow",
             "--no-collab" => {
                 flags.push("no_collab");
                 continue;
@@ -156,6 +167,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         match key {
             "agent" => agents_cli.push(v),
             "allow" => allow_cli.push(v),
+            "slash_allow" => slash_cli.push(v),
             _ => {
                 single.insert(key, v);
             }
@@ -209,6 +221,15 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         .filter(|s| !s.trim().is_empty())
         .map(|s| Cidr::parse(s))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut slash_specs = slash_cli;
+    if let Some(v) = env.get("V9_SLASH_ALLOW") {
+        slash_specs.push(v.clone());
+    }
+    let slash_allow: Vec<String> = if slash_specs.is_empty() {
+        crate::fence::DEFAULT_ALLOWED.iter().map(|s| s.to_string()).collect()
+    } else {
+        slash_specs.iter().flat_map(|s| s.split(',')).map(|s| s.trim().trim_start_matches('/').to_lowercase()).filter(|s| !s.is_empty()).collect()
+    };
     let num = |k: &str, e: &str, default: u64| -> Result<u64, String> {
         get(k, e).map(|s| s.parse().map_err(|err| format!("bad --{}: {err}", k.replace('_', "-")))).transpose().map(|v| v.unwrap_or(default))
     };
@@ -218,6 +239,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         agents,
         default_agent,
         cwd: get("cwd", "V9_CWD"),
+        idle_secs: num("idle_timeout", "V9_IDLE_TIMEOUT", 1800)?,
         max_conn: num("max_conn", "V9_MAX_CONN", 16)? as usize,
         allow,
         collab: !flag("no_collab", "V9_NO_COLLAB"),
@@ -227,6 +249,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env: &HashMap<String, 
         collab_timeout_secs: num("collab_timeout", "V9_COLLAB_TIMEOUT", 600)?,
         max_depth: num("max_depth", "V9_MAX_DEPTH", 2)? as u32,
         artifact_ttl_hours: num("artifact_ttl", "V9_ARTIFACT_TTL", 24)?,
+        slash_allow,
     })
 }
 

@@ -18,6 +18,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 EXE="$APP/Contents/MacOS/V9 Code"
 cp "$BIN" "$EXE.tmp.$$"
 mv -f "$EXE.tmp.$$" "$EXE"
+HELPER="$(dirname "$BIN")/v9-helper"
+cp "$HELPER" "$APP/Contents/MacOS/v9-helper.tmp.$$"
+mv -f "$APP/Contents/MacOS/v9-helper.tmp.$$" "$APP/Contents/MacOS/v9-helper"
 cp assets/v9.icns "$APP/Contents/Resources/v9.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

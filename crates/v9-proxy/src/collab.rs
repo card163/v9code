@@ -173,14 +173,20 @@ impl Collab {
         let target = self.cfg.find_agent(Some(agent)).ok_or_else(|| format!("no agent named {agent:?}"))?.clone();
         log!("delegating to {} (depth {depth})", target.name);
         let (lines, _child) = open_agent(&self.cfg, &target, depth).await?;
-        let (client, mut incoming) = AcpClient::new(lines);
 
         let approve = self.cfg.collab_approve;
         let collected = Arc::new(std::sync::Mutex::new(String::new()));
         let sink = collected.clone();
-        let responder = client.clone();
-        let listen = tokio::spawn(async move {
-            while let Some(event) = incoming.recv().await {
+        // Process updates on the RPC reader so the final response cannot overtake
+        // queued text. A weak reference lets dropping the client stop the transport.
+        let client = Arc::new_cyclic(|weak: &std::sync::Weak<AcpClient>| {
+            let responder = weak.clone();
+            AcpClient::with_handler(lines, move |event| {
+                let respond = |id, result| {
+                    if let Some(client) = responder.upgrade() {
+                        client.respond(id, result);
+                    }
+                };
                 match event {
                     Incoming::Notification { method, params } if method == "session/update" => {
                         if let Some((_, Update::AgentText(t))) = acp::parse_update(&params) {
@@ -192,13 +198,12 @@ impl Collab {
                             let kinds: &[&str] = if approve { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
                             acp::pick_option(&p.options, kinds).map(|o| acp::permission_selected(&o.id))
                         });
-                        responder.respond(id, Ok(answer.unwrap_or_else(acp::permission_cancelled)));
+                        respond(id, Ok(answer.unwrap_or_else(acp::permission_cancelled)));
                     }
-                    Incoming::Request { id, method, .. } => responder.respond(id, Err(RpcError::method_not_found(&method))),
-                    Incoming::Closed => break,
+                    Incoming::Request { id, method, .. } => respond(id, Err(RpcError::method_not_found(&method))),
                     _ => {}
                 }
-            }
+            })
         });
 
         let run = async {
@@ -222,10 +227,8 @@ impl Collab {
             client.request("session/prompt", acp::prompt_params(&session_id, prompt)).await.map_err(rpc)?;
             Ok::<_, String>(())
         };
-        let outcome = run.await;
-        listen.abort();
-        outcome?;
-        let text = collected.lock().unwrap().clone();
+        run.await?;
+        let text = std::mem::take(&mut *collected.lock().unwrap());
         Ok(if text.is_empty() { "(the agent replied with no text)".into() } else { text })
     }
 }

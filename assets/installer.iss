@@ -1,10 +1,10 @@
 ; Inno Setup script for the Windows installer. Built by the release workflow:
-;   iscc /DAppVersion=0.0.1 /DExePath=... /DOutDir=... assets\installer.iss
+;   iscc /DAppVersion=0.0.1 /DBundleDir=... /DOutDir=... assets\installer.iss
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
-#ifndef ExePath
-  #define ExePath "..\target\release\v9-client.exe"
+#ifndef BundleDir
+  #define BundleDir "..\target\windows-bundle"
 #endif
 #ifndef OutDir
   #define OutDir "..\dist"
@@ -42,7 +42,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "{#ExePath}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\v9-client.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\browser\*"; DestDir: "{app}\browser"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "v9.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

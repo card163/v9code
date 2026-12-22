@@ -39,6 +39,7 @@ cat > "$ENT" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
 PLIST
+codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/v9-helper"
 codesign --force --options runtime --timestamp --entitlements "$ENT" --sign "$IDENTITY" "$APP"
 for f in "$@"; do
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$f"

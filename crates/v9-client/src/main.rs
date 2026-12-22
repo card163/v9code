@@ -21,7 +21,9 @@ fn launch_local_bundle() -> std::io::Result<()> {
     let bundled = exe.with_file_name("V9 Code.app").join("Contents/MacOS/V9 Code");
     let script = root.join("assets/make-app.sh");
     let built = std::fs::metadata(&bundled).and_then(|m| m.modified()).ok();
-    if built < Some(exe.metadata()?.modified()?) || built < Some(script.metadata()?.modified()?) {
+    if !bundled.with_file_name("v9-helper").is_file()
+        || built < Some(exe.with_file_name("v9-helper").metadata()?.modified()?)
+        || built < Some(exe.metadata()?.modified()?) || built < Some(script.metadata()?.modified()?) {
         let status = Command::new(script).arg(&exe).arg("--local-run").status()?;
         if !status.success() {
             return Err(std::io::Error::other("failed to build V9 Code.app"));

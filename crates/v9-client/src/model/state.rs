@@ -204,6 +204,23 @@ impl State {
         }
     }
 
+    /// Replaces what the agent's session remembers with `summary`: the session is dropped and the
+    /// next one starts from the summary. The conversation stays on screen.
+    pub fn compact_to(&mut self, thread: &str, summary: &str) -> bool {
+        let Some(t) = self.thread_mut(thread) else { return false };
+        if t.busy || summary.trim().is_empty() {
+            return false;
+        }
+        t.carry = Some(format!("Summary of the earlier conversation:\n\n{}", summary.trim()));
+        t.items.push(Item::Notice("Context compacted. The next message continues from a summary.".into()));
+        t.session = None;
+        t.live = false;
+        t.term_starting = false;
+        t.connecting = false;
+        t.suggestion = None;
+        true
+    }
+
     /// Moves a thread to another connection (agent). The new agent has no session of its own, so it
     /// is given the conversation so far with the next message, the way a rewound thread is.
     pub fn switch_connection(&mut self, thread: &str, connection: &str) -> bool {

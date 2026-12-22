@@ -109,6 +109,8 @@ enum Action {
     ShowFile { checkpoint: String, path: String },
     ClearFocus,
     Checkpoint(String),
+    /// Shrinks the thread's context: the agent's own /compact, or a summary carried to a fresh session.
+    Compact(String),
     AskRestore { thread: String, id: String, label: String },
     ConfirmRestore,
     CancelRestore,
@@ -306,6 +308,15 @@ pub struct App {
     reconnect: HashMap<String, (u32, Instant)>,
     /// Threads whose reconnecting ran out of tries, and when: said above the box for a while.
     gave_up: HashMap<String, Instant>,
+    /// Threads whose connection dropped in the middle of a turn, and when: once the agent is
+    /// back, it is told to carry on with the unfinished work.
+    interrupted: HashMap<String, Instant>,
+    /// Threads waiting for the summary that replaces their session's context.
+    compacting: std::collections::HashSet<String>,
+    /// The row picked in the list that opens when the message starts with "/", and the text the
+    /// list was closed (Esc) for.
+    slash_sel: usize,
+    slash_dismissed: Option<String>,
     /// The error line above the box as it was last seen, and since when (it goes away by itself).
     notice_seen: Option<(String, Instant)>,
     /// Put the cursor in the message box on the next frame.
@@ -436,6 +447,10 @@ impl App {
             started: Default::default(),
             reconnect: HashMap::new(),
             gave_up: HashMap::new(),
+            interrupted: HashMap::new(),
+            compacting: Default::default(),
+            slash_sel: 0,
+            slash_dismissed: None,
             notice_seen: None,
             focus_box: false,
             queue: HashMap::new(),

@@ -52,6 +52,16 @@ pub enum Icon {
     File,
     ArrowUp,
     FilePlus,
+    Spreadsheet,
+    /// A flag on a pole: a checkpoint.
+    Checkpoint,
+    /// Two chevrons squeezing a line: compact the context.
+    Compact,
+    /// Coloured app badges for the plugin list.
+    PluginDocuments,
+    PluginPdf,
+    PluginBrowser,
+    PluginComputer,
     FolderPlus,
     /// A plug: plugins and tool servers.
     Plug,
@@ -80,6 +90,34 @@ pub enum Icon {
     Translate,
     /// Download arrow above a baseline.
     Download,
+}
+
+/// Fills the convex `pts` with a linear gradient running from `a` (colour `c0`) to `b` (colour `c1`).
+fn gradient(p: &Painter, pts: &[Pos2], c0: Color32, c1: Color32, a: Pos2, b: Pos2) {
+    let d = b - a;
+    let tint = |q: Pos2| {
+        let t = ((q - a).dot(d) / d.length_sq()).clamp(0.0, 1.0);
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Color32::from_rgb(m(c0.r(), c1.r()), m(c0.g(), c1.g()), m(c0.b(), c1.b()))
+    };
+    let mut mesh = egui::Mesh::default();
+    let mid = pts.iter().fold(Pos2::ZERO, |s, q| s + q.to_vec2()) / pts.len() as f32;
+    mesh.colored_vertex(mid, tint(mid));
+    for q in pts { mesh.colored_vertex(*q, tint(*q)); }
+    for i in 0..pts.len() as u32 { mesh.add_triangle(0, 1 + i, 1 + (i + 1) % pts.len() as u32); }
+    p.add(Shape::mesh(mesh));
+}
+
+/// Rounded-rectangle outline as a polygon, corner radius `r`.
+fn round_rect_pts(min: Pos2, max: Pos2, r: f32) -> Vec<Pos2> {
+    let mut v = Vec::new();
+    for (cx, cy, a0) in [(max.x - r, min.y + r, -90.0_f32), (max.x - r, max.y - r, 0.0), (min.x + r, max.y - r, 90.0), (min.x + r, min.y + r, 180.0)] {
+        for i in 0..=6 {
+            let a = (a0 + 90.0 * i as f32 / 6.0).to_radians();
+            v.push(pos2(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    v
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -198,9 +236,9 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(4.5, -4.5), at(-4.5, 4.5)], s);
         }
         Icon::Terminal => {
-            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
-            line(p, &[at(-4.0, -2.5), at(-1.0, 0.0), at(-4.0, 2.5)], s);
-            line(p, &[at(1.0, 3.0), at(4.5, 3.0)], s);
+            p.rect_stroke(Rect::from_center_size(c, vec2(15.0, 13.0)), 3.5, s, StrokeKind::Inside);
+            line(p, &[at(-4.0, -2.5), at(-1.5, 0.0), at(-4.0, 2.5)], s);
+            line(p, &[at(0.5, 3.0), at(4.0, 3.0)], s);
         }
         Icon::Globe => {
             p.circle_stroke(c, 7.0, s);
@@ -212,10 +250,10 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(-1.5, 5.0), at(1.5, 5.0)], s);
         }
         Icon::Diff => {
-            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 14.0)), 3.0, s, StrokeKind::Inside);
-            line(p, &[at(-4.0, -2.5), at(0.0, -2.5)], s);
-            line(p, &[at(-2.0, -4.5), at(-2.0, -0.5)], s);
-            line(p, &[at(0.5, 3.5), at(4.5, 3.5)], s);
+            p.rect_stroke(Rect::from_center_size(c, vec2(15.0, 13.0)), 3.5, s, StrokeKind::Inside);
+            line(p, &[at(-4.0, -2.0), at(0.0, -2.0)], s);
+            line(p, &[at(-2.0, -4.0), at(-2.0, 0.0)], s);
+            line(p, &[at(0.5, 3.0), at(4.0, 3.0)], s);
         }
         Icon::Sidebar => {
             p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
@@ -319,12 +357,12 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &pts, s);
         }
         Icon::Plug => {
-            // two prongs, a body and a cord, tilted
+            // two prongs, a rounded body and a cord, tilted
             let (sn, cs) = 45f32.to_radians().sin_cos();
             let r = |x: f32, y: f32| at(x * cs - y * sn, x * sn + y * cs);
             line(p, &[r(-2.5, -7.0), r(-2.5, -3.5)], s);
             line(p, &[r(2.5, -7.0), r(2.5, -3.5)], s);
-            line(p, &[r(-4.5, -3.5), r(4.5, -3.5), r(4.5, 1.5), r(2.5, 4.0), r(-2.5, 4.0), r(-4.5, 1.5), r(-4.5, -3.5)], s);
+            line(p, &[r(-4.0, -3.5), r(4.0, -3.5), r(5.0, -2.5), r(5.0, 1.0), r(3.0, 4.0), r(-3.0, 4.0), r(-5.0, 1.0), r(-5.0, -2.5), r(-4.0, -3.5)], s);
             line(p, &[r(0.0, 4.0), r(0.0, 8.0)], s);
         }
         Icon::Chat => {
@@ -392,8 +430,17 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(0.0, 1.0), at(0.0, 6.5)], s);
         }
         Icon::Slash => {
-            line(p, &[at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0), at(-6.0, -6.0)], s);
-            line(p, &[at(2.5, -3.5), at(-2.5, 3.5)], s);
+            p.rect_stroke(Rect::from_center_size(c, vec2(14.0, 14.0)), 3.5, s, StrokeKind::Inside);
+            line(p, &[at(2.5, -4.0), at(-2.5, 4.0)], s);
+        }
+        Icon::Checkpoint => {
+            line(p, &[at(-4.5, 7.0), at(-4.5, -7.0)], s);
+            line(p, &[at(-4.5, -6.0), at(5.5, -6.0), at(3.0, -2.5), at(5.5, 1.0), at(-4.5, 1.0)], s);
+        }
+        Icon::Compact => {
+            line(p, &[at(-4.0, -6.5), at(0.0, -2.5), at(4.0, -6.5)], s);
+            line(p, &[at(-4.0, 6.5), at(0.0, 2.5), at(4.0, 6.5)], s);
+            line(p, &[at(-6.0, 0.0), at(6.0, 0.0)], s);
         }
         Icon::ArrowDown => {
             line(p, &[at(0.0, -6.0), at(0.0, 6.0)], s);
@@ -403,6 +450,45 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(0.0, 6.0), at(0.0, -6.0)], s);
             line(p, &[at(-5.0, -1.0), at(0.0, -6.0), at(5.0, -1.0)], s);
         }
+        Icon::Spreadsheet => {
+            let green = Color32::from_rgb(68, 145, 80);
+            p.add(Shape::convex_polygon(vec![at(-7., -6.), at(-5., -8.), at(1., -8.),
+                at(7., -2.), at(7., 6.), at(5., 8.), at(-5., 8.), at(-7., 6.)], green, Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![at(1., -8.), at(7., -2.), at(1., -2.)],
+                Color32::from_rgb(169, 219, 143), Stroke::NONE));
+            let grid = Stroke::new(1.0, Color32::WHITE);
+            p.rect_stroke(Rect::from_min_max(at(-4., -1.), at(4., 5.)), 1., grid, StrokeKind::Middle);
+            line(p, &[at(0., -1.), at(0., 5.)], grid);
+            line(p, &[at(-4., 2.), at(4., 2.)], grid);
+        }
+        Icon::PluginDocuments => {
+            gradient(p, &[at(-7., -6.), at(-5., -8.), at(1., -8.), at(7., -2.), at(7., 6.), at(5., 8.), at(-5., 8.), at(-7., 6.)], Color32::from_rgb(96, 150, 250), Color32::from_rgb(64, 100, 220), at(-7., -8.), at(7., 8.));
+            p.add(Shape::convex_polygon(vec![at(1., -8.), at(7., -2.), at(1., -2.)],
+                Color32::from_rgb(160, 190, 250), Stroke::NONE));
+            let w = Stroke::new(1.0, Color32::WHITE);
+            for (y, x2) in [(1., 3.), (3.5, 3.), (6., 0.)] { line(p, &[at(-3., y), at(x2, y)], w); }
+        }
+        Icon::PluginPdf => {
+            gradient(p, &[at(-7., -6.), at(-5., -8.), at(1., -8.), at(7., -2.), at(7., 6.), at(5., 8.), at(-5., 8.), at(-7., 6.)], Color32::from_rgb(250, 120, 130), Color32::from_rgb(225, 70, 110), at(-7., -8.), at(7., 8.));
+            p.add(Shape::convex_polygon(vec![at(1., -8.), at(7., -2.), at(1., -2.)],
+                Color32::from_rgb(250, 170, 120), Stroke::NONE));
+            for dx in [-0.25, 0.25] {
+                p.text(at(dx, 3.2), egui::Align2::CENTER_CENTER, "PDF", egui::FontId::proportional(6.2), Color32::WHITE);
+            }
+        }
+        Icon::PluginBrowser => {
+            let win = Rect::from_min_max(at(-8., -6.), at(8., 6.));
+            p.rect_filled(win, 2.0, Color32::from_rgb(226, 232, 240));
+            p.rect_filled(Rect::from_min_max(at(-8., -6.), at(8., -3.)), 2.0, Color32::from_rgb(110, 170, 240));
+            for x in [-6., -4.] { p.circle_filled(at(x, -4.5), 0.6, Color32::WHITE); }
+            let blue = Color32::from_rgb(64, 150, 240);
+            p.add(Shape::convex_polygon(vec![at(0., -1.), at(7., 3.), at(4., 4.), at(3., 8.)], blue, Stroke::NONE));
+        }
+        Icon::PluginComputer => {
+            gradient(p, &round_rect_pts(at(-8., -8.), at(8., 8.), 4.0),
+                Color32::from_rgb(70, 190, 250), Color32::from_rgb(245, 120, 215), at(-8., -8.), at(8., 8.));
+            p.add(Shape::convex_polygon(vec![at(-4., -4.), at(5., 0.), at(1., 1.), at(0., 5.)], Color32::WHITE, Stroke::NONE));
+        }
         Icon::FilePlus => {
             line(p, &[at(-5.0, -7.0), at(1.0, -7.0), at(4.5, -3.5), at(4.5, 0.0)], s);
             line(p, &[at(-5.0, -7.0), at(-5.0, 7.0), at(-1.0, 7.0)], s);
@@ -411,10 +497,10 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             line(p, &[at(1.5, 5.5), at(7.5, 5.5)], s);
         }
         Icon::FolderPlus => {
-            line(p, &[at(-7.0, 5.0), at(-7.0, -4.0), at(-1.0, -4.0), at(0.5, -2.0), at(7.0, -2.0), at(7.0, 1.0)], s);
-            line(p, &[at(-7.0, 5.0), at(-1.0, 5.0)], s);
-            line(p, &[at(4.0, 3.0), at(4.0, 9.0)], s);
-            line(p, &[at(1.0, 6.0), at(7.0, 6.0)], s);
+            line(p, &[at(-7.0, 4.5), at(-7.0, -5.0), at(-2.5, -5.0), at(-1.0, -3.0), at(6.0, -3.0), at(7.0, -2.0), at(7.0, 0.0)], s);
+            line(p, &[at(-7.0, 4.5), at(-6.0, 5.5), at(-1.0, 5.5)], s);
+            line(p, &[at(4.0, 2.0), at(4.0, 8.0)], s);
+            line(p, &[at(1.0, 5.0), at(7.0, 5.0)], s);
         }
         Icon::Trash => {
             line(p, &[at(-6.0, -4.0), at(6.0, -4.0)], s);

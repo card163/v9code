@@ -92,11 +92,12 @@ impl ThreadTask {
             // a checkpoint of the project before every prompt, so what the agent changes can be seen and undone
             let mut before = None;
             if let Some(root) = &root {
-                if let Ok(checkpoint) = git::create(root, &session, &format!("Before: {text}")).await {
+                if let Ok(checkpoint) = git::create(root, &session, &format!("Before: {}", attachments::strip(&text))).await {
                     before = Some(checkpoint.id.clone());
                     emit.event(Event::CheckpointCreated { thread, checkpoint: checkpoint_row(&checkpoint) });
                 }
             }
+            let text = attachments::resolve(&client, text).await;
             let result = client
                 .request("session/prompt", acp::prompt_params_with(&session, &text, &images))
                 .await
@@ -248,6 +249,29 @@ impl ThreadTask {
                 let (client, agent_term, id) = (self.client.clone(), self.agent_term.clone(), id);
                 tokio::spawn(async move {
                     let result = agent_term.handle(&params).await;
+                    client.respond(id, result);
+                });
+            }
+            _ if method == "v9/spreadsheets" && self.root.is_some() => {
+                let (client, root) = (self.client.clone(), self.root.clone().unwrap());
+                tokio::spawn(async move {
+                    let result = super::spreadsheets::run(params, &root).await.map_err(RpcError::internal);
+                    client.respond(id, result);
+                });
+            }
+            #[cfg(windows)]
+            _ if matches!(method.as_str(), "v9/documents" | "v9/pdf") && self.root.is_some() => {
+                let (client, root) = (self.client.clone(), self.root.clone().unwrap());
+                tokio::spawn(async move {
+                    let result = super::windows_documents::run(&method[3..], params, &root).await.map_err(RpcError::internal);
+                    client.respond(id, result);
+                });
+            }
+            #[cfg(target_os = "macos")]
+            _ if matches!(method.as_str(), "v9/documents" | "v9/pdf" | "v9/computer") && self.root.is_some() => {
+                let (client, root) = (self.client.clone(), self.root.clone().unwrap());
+                tokio::spawn(async move {
+                    let result = plugins::run(&method[3..], params, &root).await.map_err(RpcError::internal);
                     client.respond(id, result);
                 });
             }

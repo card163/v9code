@@ -23,16 +23,25 @@ type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>
 
 #[derive(Clone)]
 pub struct AcpClient {
-    tx: mpsc::UnboundedSender<String>,
+    tx: crate::line_queue::LineSender,
     pending: Pending,
     next: Arc<AtomicI64>,
 }
 
 impl AcpClient {
     pub fn new(lines: Lines) -> (AcpClient, mpsc::UnboundedReceiver<Incoming>) {
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let client = Self::with_handler(lines, move |event| {
+            let _ = in_tx.send(event);
+        });
+        (client, in_rx)
+    }
+
+    /// Handle events inline before completing subsequent RPCs. Callbacks must
+    /// not block or retain a strong reference to this client.
+    pub fn with_handler(lines: Lines, mut handle: impl FnMut(Incoming) + Send + 'static) -> Self {
         let Lines { tx, mut rx } = lines;
         let pending: Pending = Default::default();
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
         let reader_pending = pending.clone();
         tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
@@ -45,19 +54,19 @@ impl AcpClient {
                         }
                     }
                     Msg::Request { id, method, params } => {
-                        let _ = in_tx.send(Incoming::Request { id, method, params });
+                        handle(Incoming::Request { id, method, params });
                     }
                     Msg::Notification { method, params } => {
-                        let _ = in_tx.send(Incoming::Notification { method, params });
+                        handle(Incoming::Notification { method, params });
                     }
                 }
             }
             for (_, w) in reader_pending.lock().unwrap().drain() {
                 let _ = w.send(Err(RpcError::internal("the connection closed")));
             }
-            let _ = in_tx.send(Incoming::Closed);
+            handle(Incoming::Closed);
         });
-        (AcpClient { tx, pending, next: Arc::new(AtomicI64::new(1)) }, in_rx)
+        AcpClient { tx, pending, next: Arc::new(AtomicI64::new(1)) }
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -65,7 +74,7 @@ impl AcpClient {
         let (done_tx, done_rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.to_string(), done_tx);
         let line = Msg::Request { id: id.clone(), method: method.into(), params }.to_line();
-        if self.tx.send(line).is_err() {
+        if self.tx.forward(line).await.is_err() {
             self.pending.lock().unwrap().remove(&id.to_string());
             return Err(RpcError::internal("the connection closed"));
         }
@@ -86,11 +95,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn pair() -> (Lines, Lines) {
-        let (a_tx, b_rx) = mpsc::unbounded_channel();
-        let (b_tx, a_rx) = mpsc::unbounded_channel();
-        (Lines { tx: a_tx, rx: a_rx }, Lines { tx: b_tx, rx: b_rx })
-    }
+    use crate::recovery::pair;
 
     #[tokio::test]
     async fn matches_responses_and_forwards_the_rest() {

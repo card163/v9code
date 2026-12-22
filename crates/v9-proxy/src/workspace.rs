@@ -16,7 +16,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
+use v9_core::line_queue::LineSender;
 use v9_core::net::{random_token, same_token};
 use v9_core::rpc::RpcError;
 
@@ -35,8 +36,9 @@ pub struct Bridge {
     addr: SocketAddr,
     secret: String,
     /// Lines for the client; the relay writes them to the WebSocket.
-    to_client: mpsc::UnboundedSender<String>,
+    to_client: LineSender,
     pending: Pending,
+    activity: Arc<tokio::sync::RwLock<()>>,
     next: AtomicU64,
     /// The project folder on the client, against which relative paths are resolved.
     root: Mutex<String>,
@@ -46,13 +48,14 @@ pub struct Bridge {
 
 impl Bridge {
     /// Binds a loopback port and serves until the returned guard is dropped.
-    pub async fn start(to_client: mpsc::UnboundedSender<String>) -> std::io::Result<(Arc<Bridge>, Guard)> {
+    pub async fn start(to_client: LineSender) -> std::io::Result<(Arc<Bridge>, Guard)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let bridge = Arc::new(Bridge {
             addr: listener.local_addr()?,
             secret: random_token(),
             to_client,
             pending: Mutex::new(HashMap::new()),
+            activity: Arc::default(),
             next: AtomicU64::new(1),
             root: Mutex::new(String::new()),
             computer: Mutex::new(String::new()),
@@ -60,13 +63,19 @@ impl Bridge {
         let server = bridge.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let activity = server.activity.clone().read_owned().await;
                 let server = server.clone();
                 tokio::spawn(async move {
+                    let _activity = activity;
                     let _ = server.handle(stream).await;
                 });
             }
         });
         Ok((bridge, Guard(task)))
+    }
+
+    pub fn try_idle(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.activity.try_write().ok()
     }
 
     pub fn set_root(&self, root: &str) {
@@ -108,7 +117,7 @@ impl Bridge {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
         let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
-        if self.to_client.send(line).is_err() {
+        if self.to_client.forward(line).await.is_err() {
             self.pending.lock().unwrap().remove(&id);
             return Err("the client is not connected".into());
         }
@@ -190,7 +199,8 @@ impl Bridge {
             "write_file" => self.write_file(args).await,
             "edit_file" => self.edit_file(args).await,
             "run_command" => self.run_command(args).await,
-            "ask_user" | "browser" | "simulator" | "terminal" | "app" | "http" => return self.device(name, args).await,
+            "computer" if !self.computer.lock().unwrap().contains(MAC_TOOLS) => Err("Computer requires a macOS client".into()),
+            "documents" | "pdf" | "spreadsheets" | "computer" | "ask_user" | "browser" | "simulator" | "terminal" | "app" | "http" => return self.device(name, args).await,
             other => Err(format!("unknown tool {other}")),
         };
         match outcome {
@@ -305,6 +315,10 @@ impl Drop for Guard {
 
 const ASK_RULE: &str = "When a user choice is needed, call ask_user with the question and options instead of printing a list or using another question tool. Wait for the answer before proceeding. Never use it for permissions or secrets.";
 
+const SHEETS_TOOL: &str = "Use spreadsheets for Excel .xlsx workbooks.\n";
+const WINDOWS_DOCS: &str = "Use documents for Word and text files and pdf for PDF files. RTF edits save plain text formatting.\n";
+const MAC_TOOLS: &str = "Use documents for Word and text files, pdf for PDF files, and computer for Mac apps.\n";
+
 fn tools(computer: &str) -> Value {
     let mut list = json!([
         {
@@ -376,6 +390,45 @@ fn tools(computer: &str) -> Value {
                 "text": {"type": "string"}, "name": {"type": "string"}}, "required": ["action"]},
         },
     ]);
+    if computer.contains(MAC_TOOLS) || computer.contains(WINDOWS_DOCS) {
+        for (name, description, actions) in [
+            ("documents", "Read, create, append or replace the first match in project .docx, .rtf, .txt or .md files. Supply text for writes and find for replace. Complex Word formatting may change.", vec!["read","create","append","replace"]),
+            ("pdf", "Create a new PDF from text, read selectable text (optional 1-based page), or verify that the PDF opens and has valid page bounds.", vec!["create","read","verify"]),
+            ("computer", "List running Mac apps, or specify bundle_id to launch, activate, hide, type text or click at screen coordinates in points. Input requires Accessibility and an active target. User confirmation required.", vec!["list","launch","activate","hide","type","click"]),
+        ] {
+            if name == "computer" && !computer.contains(MAC_TOOLS) { continue; }
+            let mut properties = json!({"action":{"type":"string","enum":actions},"text":{"type":"string"}});
+            let mut required = vec!["action"];
+            if name == "computer" {
+                properties["bundle_id"] = json!({"type":"string"});
+                for key in ["x","y"] { properties[key] = json!({"type":"number"}); }
+            } else {
+                required.push("path");
+                properties["path"] = json!({"type":"string","minLength":1});
+                if name == "pdf" { properties["page"] = json!({"type":"integer","minimum":1}); }
+                else { properties["find"] = json!({"type":"string"}); }
+            }
+            list.as_array_mut().unwrap().push(json!({"name":name,"description":description,
+                "inputSchema":{"type":"object","required":required,"properties":properties}}));
+        }
+    }
+    if computer.contains(SHEETS_TOOL) {
+        list.as_array_mut().unwrap().push(json!({
+            "name":"spreadsheets",
+            "description":"Create, read, write, append or verify project .xlsx workbooks. Defaults to active sheet. Create never overwrites. Write replaces cells starting at start, append adds rows below existing data. Use rows of strings, numbers, booleans, null (clear), or explicit formula objects. Reads return formulas, not calculated results. Advanced Excel features may change on save.",
+            "inputSchema":{"type":"object","required":["action","path"],"properties":{
+                "action":{"type":"string","enum":["create","read","write","append","verify"]},
+                "path":{"type":"string","minLength":1},
+                "sheet":{"type":"string","minLength":1},
+                "range":{"type":"string","description":"Read an A1 range, e.g. A1:D20. Maximum 50000 cells."},
+                "start":{"type":"string","description":"First cell for create/write, e.g. B3. Defaults to A1."},
+                "rows":{"type":"array","items":{"type":"array","minItems":1,"items":{"anyOf":[
+                    {"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
+                    {"type":"object","required":["formula"],"properties":{"formula":{"type":"string","pattern":"^="}},"additionalProperties":false}
+                ]}}}
+            }}
+        }));
+    }
     if computer.contains(ASK_RULE) {
         list.as_array_mut().unwrap().push(json!({
             "name": "ask_user",
@@ -438,6 +491,14 @@ pub fn describe_computer(info: &Value) -> String {
         out.push_str(&format!("; this conversation works in {folder}"));
     }
     out.push_str(".\n");
+    if os == "macOS" && info["mac_plugins"] == json!(true) {
+        out.push_str(MAC_TOOLS);
+    } else if os == "Windows" && info["document_plugins"] == json!(true) {
+        out.push_str(WINDOWS_DOCS);
+    }
+    if info["spreadsheets"] == json!(true) {
+        out.push_str(SHEETS_TOOL);
+    }
     if info["terminal"] == json!(true) {
         out.push_str("How to work there: run one-off commands with run_command. For anything that runs longer, needs a shell session (cd, environment, ssh, a dev server) or must be watched, open a terminal with the `terminal` tool, named for the job (one terminal per task, e.g. \"build\", \"server\", \"ssh-prod\"); send commands, then read or wait for the result. Terminals are unseen by default: use action show only when the user must type something themselves (a password, a login code, a confirmation). Commands need the shell's syntax for this system");
         out.push_str(if unix { " (POSIX shell)." } else { " (Windows: cmd or PowerShell syntax, not bash)." });
@@ -481,4 +542,31 @@ pub fn lock_down(params: &mut serde_json::Map<String, Value>) {
         "tools": KEPT_BUILT_IN_TOOLS,
         "disallowedTools": BLOCKED_BUILT_IN_TOOLS,
     }}}));
+}
+
+#[test]
+fn mac_plugin_discovery() {
+    for enabled in [false, true] {
+        let list = tools(&describe_computer(&json!({"os":"macOS","mac_plugins":enabled})));
+        let has = |name: &str| list.as_array().unwrap().iter().any(|t| t["name"] == name);
+        assert!(has("browser"));
+        assert!(!has("spreadsheets"));
+        let sheets = tools(&describe_computer(&json!({"os":"Linux","spreadsheets":enabled})));
+        assert_eq!(sheets.as_array().unwrap().iter().any(|t| t["name"] == "spreadsheets"), enabled);
+        for name in ["documents", "pdf", "computer"] {
+            assert_eq!(has(name), enabled);
+        }
+    }
+}
+
+#[test]
+fn windows_document_discovery() {
+    for enabled in [false, true] {
+        let info = json!({"os":"Windows","mac_plugins":true,"document_plugins":enabled});
+        let list = tools(&describe_computer(&info));
+        let has = |name: &str| list.as_array().unwrap().iter().any(|t| t["name"] == name);
+        assert_eq!(has("documents"), enabled);
+        assert_eq!(has("pdf"), enabled);
+        assert!(!has("computer"));
+    }
 }

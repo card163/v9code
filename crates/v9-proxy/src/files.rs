@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 
 pub const METHOD: &str = "v9/fetch_file";
+/// The client sends a file to this computer: `{name, data}` (base64), answered with where it is.
+pub const UPLOAD: &str = "v9/upload_file";
 /// Base64 grows it by a third, and a WebSocket frame holds 16 MiB.
 pub const MAX_FILE: u64 = 10 << 20;
 const MAX_SEEN: usize = 2000;
@@ -109,7 +111,11 @@ impl Seen {
 
 /// The answer to a fetch: the file's name, size and bytes (base64), or an error.
 pub async fn read(id: Value, path: String) -> String {
+    // Share the encoding budget across sessions. Waiting futures hold only the request.
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = READS.acquire().await.unwrap();
     let result = async {
+        use tokio::io::AsyncReadExt;
         let meta = tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?;
         if !meta.is_file() {
             return Err("not a file".to_string());
@@ -117,22 +123,114 @@ pub async fn read(id: Value, path: String) -> String {
         if meta.len() > MAX_FILE {
             return Err(format!("the file is larger than {} MB", MAX_FILE >> 20));
         }
-        let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+        let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
         let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let size = meta.len() as usize;
+        // Base64 contains no JSON escapes. Encode directly into the final response.
+        let mut out = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"name":{},"size":{},"data":""#, id, json!(name), size);
+        out.reserve_exact(size.div_ceil(3) * 4 + 3);
+        let mut buf = vec![0; size.clamp(1, 48 * 1024)];
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(buf.len());
+            file.read_exact(&mut buf[..n]).await.map_err(|e| e.to_string())?;
+            append_b64(&mut out, &buf[..n]);
+            left -= n;
+        }
+        if file.read(&mut buf[..1]).await.map_err(|e| e.to_string())? != 0 {
+            return Err("file changed during download".to_string());
+        }
+        out.push_str(r#""}}"#);
         served(&path);
-        Ok(json!({"name": name, "size": bytes.len(), "data": b64(&bytes)}))
+        Ok(out)
     }
     .await;
-    match result {
+    result.unwrap_or_else(|e| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e}}).to_string())
+}
+
+/// Saves a file the client sent (`v9/upload_file`) and, for Word and Excel, a plain-text copy beside it,
+/// made by the same reader the client uses (`v9_doc`). The answer names both paths.
+pub async fn upload(line: &str) -> Option<String> {
+    if !line.contains(UPLOAD) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["method"] != json!(UPLOAD) {
+        return None;
+    }
+    let id = v["id"].clone();
+    let result = save_upload(&v["params"]).await;
+    Some(match result {
         Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
         Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e}}),
     }
-    .to_string()
+    .to_string())
 }
 
-fn b64(bytes: &[u8]) -> String {
+async fn save_upload(params: &Value) -> Result<Value, String> {
+    let name: String = Path::new(params["name"].as_str().unwrap_or(""))
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).take(120).collect())
+        .unwrap_or_default();
+    if name.is_empty() || name.starts_with('.') {
+        return Err("bad file name".into());
+    }
+    let data = params["data"].as_str().ok_or("no data")?;
+    if data.len() as u64 > MAX_FILE / 3 * 4 + 8 {
+        return Err(format!("the file is larger than {} MB", MAX_FILE >> 20));
+    }
+    let bytes = decode_b64(data).ok_or("bad base64")?;
+    let mut tag = [0u8; 6];
+    getrandom::fill(&mut tag).map_err(|e| e.to_string())?;
+    let base = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".v9").join("uploads");
+    let dir = base.join(tag.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    let file = dir.join(&name);
+    tokio::fs::write(&file, &bytes).await.map_err(|e| e.to_string())?;
+    served(&file.to_string_lossy());
+    let mut out = json!({"path": file.to_string_lossy()});
+    if matches!(v9_doc::kind(&file), Some(v9_doc::Kind::Word | v9_doc::Kind::Excel)) {
+        let copy = dir.join(format!("{name}.txt"));
+        let source = file.clone();
+        let text = tokio::task::spawn_blocking(move || v9_doc::extract(&source)).await.map_err(|e| e.to_string())?;
+        if let Ok(text) = text {
+            if tokio::fs::write(&copy, text).await.is_ok() {
+                served(&copy.to_string_lossy());
+                out["text_path"] = json!(copy.to_string_lossy());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_b64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+// Every non-final chunk must contain a multiple of three bytes.
+fn append_b64(out: &mut String, bytes: &[u8]) {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+
     for c in bytes.chunks(3) {
         let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
         out.push(T[(n >> 18) as usize & 63] as char);
@@ -140,7 +238,6 @@ fn b64(bytes: &[u8]) -> String {
         out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
         out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
     }
-    out
 }
 
 #[cfg(test)]
@@ -170,7 +267,23 @@ mod tests {
     }
 
     #[test]
+    fn base64_round_trips() {
+        for n in 0..9usize {
+            let bytes: Vec<u8> = (0..n as u8).map(|b| b.wrapping_mul(37)).collect();
+            let mut enc = String::new();
+            append_b64(&mut enc, &bytes);
+            assert_eq!(decode_b64(&enc).unwrap(), bytes);
+        }
+        assert!(decode_b64("a$b").is_none());
+    }
+
+    #[test]
     fn base64_matches_the_standard() {
+        let b64 = |bytes: &[u8]| {
+            let mut out = String::new();
+            append_b64(&mut out, bytes);
+            out
+        };
         assert_eq!(b64(b"hello"), "aGVsbG8=");
         assert_eq!(b64(b"ab"), "YWI=");
         assert_eq!(b64(b""), "");

@@ -274,6 +274,12 @@ impl App {
                     continue;
                 }
             }
+            if path.is_file() && crate::doctext::kind(&path).is_some() {
+                if !self.draft.files.contains(&path) {
+                    self.draft.files.push(path);
+                }
+                continue;
+            }
             let inside = root.as_ref().and_then(|r| path.canonicalize().ok().and_then(|c| c.strip_prefix(r).ok().map(|rel| rel.to_string_lossy().into_owned())));
             match inside {
                 Some(rel) if !rel.is_empty() => {
@@ -281,7 +287,7 @@ impl App {
                     let sep = if self.draft.text.is_empty() || self.draft.text.ends_with(char::is_whitespace) { "" } else { " " };
                     self.draft.text = format!("{}{sep}{mention} ", self.draft.text);
                 }
-                _ => errors.push(format!("{name}: {}", tr("only pictures and things inside the project folder can be added"))),
+                _ => errors.push(format!("{name}: {}", tr("only pictures, Word, Excel and text files, or things inside the project folder can be added"))),
             }
         }
         self.paste_error = (!errors.is_empty()).then(|| errors.join("; "));

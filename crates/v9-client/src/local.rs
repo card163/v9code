@@ -50,6 +50,9 @@ pub fn computer_info(cwd: &str) -> Value {
         "app": agent_app(),
         "http": agent_http(),
         "ask_user": true,
+        "document_plugins": cfg!(any(windows, target_os = "macos")),
+        "mac_plugins": cfg!(target_os = "macos"),
+        "spreadsheets": true,
     })
 }
 

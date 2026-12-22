@@ -302,3 +302,20 @@ fn a_resized_terminal_gets_its_cut_lines_back() {
     t.reflow(&mut p, 5, 80);
     assert_eq!(p.screen().contents(), format!("{}\nend", "x".repeat(60)));
 }
+
+#[test]
+fn compacting_carries_only_the_summary() {
+    let mut st = State::default();
+    let id = st.new_thread("c", None);
+    st.push_user(&id, "first");
+    st.thread_mut(&id).unwrap().busy = true;
+    assert!(!st.compact_to(&id, "summary"));
+    st.thread_mut(&id).unwrap().busy = false;
+    st.thread_mut(&id).unwrap().live = true;
+    assert!(!st.compact_to(&id, "  "));
+    assert!(st.compact_to(&id, "the summary"));
+    let t = st.thread(&id).unwrap();
+    assert!(t.carry.as_deref().unwrap().ends_with("the summary") && !t.carry.as_deref().unwrap().contains("first"));
+    assert!(t.session.is_none() && !t.live);
+    assert!(matches!(t.items.last(), Some(Item::Notice(_))));
+}

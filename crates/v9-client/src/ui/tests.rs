@@ -677,3 +677,47 @@ fn gallery_thumbnail_switches_preview_and_file_without_moving_the_rail() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn enter_completes_plugin_without_sending() {
+    let (mut app, ctx, _) = chat_app(1, true);
+    app.settings_open = false;
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 5);
+    app.focus_box = true;
+    window.frame(&mut app, &ctx, vec![]);
+    window.frame(&mut app, &ctx, vec![egui::Event::Text("请使用 @br".into())]);
+    window.frame(&mut app, &ctx, vec![egui::Event::Key {
+        key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]);
+    window.frame(&mut app, &ctx, vec![egui::Event::Text("打开网页".into())]);
+    assert_eq!(app.draft.text, "请使用 @browser 打开网页");
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn excel_alias_completes_to_spreadsheets() {
+    let (mut app, ctx, _) = chat_app(1, true);
+    app.settings_open = false;
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 5);
+    app.focus_box = true;
+    window.frame(&mut app, &ctx, vec![]);
+    window.frame(&mut app, &ctx, vec![egui::Event::Text("@excel".into())]);
+    window.frame(&mut app, &ctx, vec![egui::Event::Key {
+        key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(app.draft.text, "@spreadsheets ");
+}
+
+#[test]
+fn documents_become_chips_not_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("note.txt");
+    std::fs::write(&f, "x".repeat(100_000)).unwrap();
+    let (mut app, ctx, id) = chat_app(0, false);
+    app.add_paths(&ctx, &id, vec![f.clone(), f.clone()]);
+    assert_eq!(app.draft.files, vec![f]);
+    assert!(app.draft.text.is_empty());
+    assert!(app.paste_error.is_none());
+}

@@ -21,12 +21,18 @@ use crate::diffview::parse_patch;
 use crate::local::{self, AgentTerms, Shells};
 use crate::model::{CheckpointRow, DiffState, Event, FileRow, OptionRow};
 
+pub mod attachments;
 mod dispatch;
 mod emit;
 mod ext;
 mod session;
+mod spreadsheets;
+#[cfg(any(windows, test))]
+mod windows_documents;
 mod side;
 mod thread;
+#[cfg(target_os = "macos")]
+mod plugins;
 #[cfg(test)]
 mod tests;
 

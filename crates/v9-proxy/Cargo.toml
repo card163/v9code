@@ -8,11 +8,15 @@ description = "V9 Code ACP proxy: serves local agents over WebSocket behind a to
 [dependencies]
 getrandom = "0.3"
 v9-core.workspace = true
+v9-doc.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lib]
 name = "v9_proxy"
@@ -25,3 +29,6 @@ path = "src/main.rs"
 [[bin]]
 name = "v9-mock-agent"
 path = "src/bin/mock_agent.rs"
+
+[dev-dependencies]
+umya-spreadsheet = "2.3.3"
