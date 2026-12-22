@@ -17,6 +17,7 @@ pub(super) async fn generate(text: &str) -> Result<TempDir, String> {
     tokio::fs::write(&html, body)
         .await
         .map_err(|e| e.to_string())?;
+    let output = dir.path().join("output.pdf");
     let mut cmd = Command::new(crate::devices::chromium_executable()?);
     // All arguments and output filenames are fixed. The supplied text is escaped, never executed.
     cmd.current_dir(dir.path())
@@ -27,27 +28,43 @@ pub(super) async fn generate(text: &str) -> Result<TempDir, String> {
             "--no-default-browser-check",
             "--disable-background-networking",
             "--no-pdf-header-footer",
-            "--print-to-pdf=output.pdf",
         ])
+        .arg(format!("--print-to-pdf={}", output.display()))
         .arg(format!(
             "--user-data-dir={}",
             dir.path().join("profile").display()
         ))
-        .arg(&html)
+        .arg(file_url(&html))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let status = tokio::time::timeout(Duration::from_secs(60), cmd.status())
+    let done = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
         .map_err(|_| "PDF generation timed out")?
         .map_err(|e| e.to_string())?;
-    if !status.success() || !dir.path().join("output.pdf").is_file() {
-        return Err("Chromium could not generate the PDF".into());
+    if !done.status.success() || !output.is_file() {
+        // what Chromium said, so a failure can be told apart (a bad flag, a missing file, a sandbox)
+        let said = String::from_utf8_lossy(&done.stderr);
+        let said: String = said.trim().chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+        return Err(format!("Chromium could not generate the PDF ({}; output written: {}): {said}", done.status, output.is_file()));
     }
     Ok(dir)
+}
+
+/// `file:///C:/dir/document.html`: a local path as the URL the browser is given.
+fn file_url(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let encoded: String = text
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("file://{}{encoded}", if encoded.starts_with('/') { "" } else { "/" })
 }
 
 fn valid_bounds(doc: &lopdf::Document, id: lopdf::ObjectId) -> ResultDoc<()> {
@@ -106,4 +123,15 @@ pub(super) fn inspect(path: &Path, a: &Value, generated: Option<TempDir>) -> Res
         tmp.persist_noclobber(path)?;
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_paths_become_file_urls() {
+        assert_eq!(file_url(Path::new("C:\\Users\\a b\\x.html")), "file:///C:/Users/a%20b/x.html");
+        assert_eq!(file_url(Path::new("/tmp/x y.html")), "file:///tmp/x%20y.html");
+    }
 }
