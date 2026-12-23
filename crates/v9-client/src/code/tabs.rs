@@ -41,6 +41,7 @@ impl CodeView {
                         let galley = label(ui, title, if on { p.text } else { p.weak }, 170.0);
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 66.0, crate::theme::TOP_TAB_HEIGHT), egui::Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t.path.display().to_string());
+                        crate::ui::file_menu::attach(&resp, &t.path);
                         if on {
                             ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
                         } else if resp.hovered() {

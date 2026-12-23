@@ -45,6 +45,10 @@ mod style;
 mod tabs;
 mod target;
 mod topbar;
+mod rail;
+mod side_file;
+mod trend;
+pub mod file_menu;
 mod usage;
 mod voice_ui;
 mod widgets;
@@ -69,11 +73,17 @@ enum Pane {
     Terminal,
     Browser,
     Simulator,
+    /// The git state of a project: changes, commit, branches.
+    Source,
+    /// A file opened to the side, shown as it is.
+    File,
 }
 
 enum Action {
     NewThread,
     NewThreadIn(Option<String>),
+    /// Opens the start page with this project chosen, to begin a conversation in it.
+    StartIn(String),
     PinProject(String),
     EditProject(String),
     RevealProject(String),
@@ -88,6 +98,8 @@ enum Action {
     ToggleChanges,
     TogglePane,
     OpenTab(Pane),
+    /// Shows a project's source control in the side pane.
+    OpenSource(String),
     CloseTab(Pane),
     /// Send from the start page: a new thread, then its first message.
     StartThread,
@@ -124,8 +136,6 @@ enum Action {
     AttachMessage(String),
     /// Sends the edited text of an earlier message in its place.
     EditSend { thread: String, index: usize, text: String, pics: Vec<String> },
-    /// Marks (or unmarks) a model as drawing on paid usage credits.
-    SetCreditModel { value: String, name: String, on: bool },
 }
 
 /// What the Changes panel compares the working tree against.
@@ -220,6 +230,10 @@ pub struct App {
     settings_page: usize,
     settings_search: String,
     probes: std::collections::HashMap<String, String>,
+    /// What each server (by host) last said about its memory, for the trend in the connection settings.
+    server_stats: std::collections::HashMap<String, trend::ServerStats>,
+    /// The range the memory trend shows: `30m`, `1h` or `24h`.
+    trend_range: String,
     add_connection: Connection,
     /// The connection the form is changing, when it is not adding one.
     editing_connection: Option<String>,
@@ -297,6 +311,10 @@ pub struct App {
     /// What the conversation showed last frame: whether it was at the end decides how unmeasured
     /// messages far above are treated.
     chat_view: Option<ChatView>,
+    /// Where the last frame laid each message of the user in the conversation: thread, then item index and its top in the content.
+    chat_marks: (String, Vec<(usize, f32)>),
+    /// A message the outline was asked to go to: thread, item index, frames left to settle.
+    jump_to: Option<(String, usize, u8)>,
     /// Whether messages never laid out are given a guessed height while far off screen.
     estimate_cold: bool,
     chat_stats: ChatStats,
@@ -337,6 +355,14 @@ pub struct App {
     pane_max: bool,
     /// Which tabs are open, and which one is in front.
     changes_open: bool,
+    source_open: bool,
+    file_open: bool,
+    /// The file the File tab shows.
+    side_file: Option<side_file::SideFile>,
+    /// Changed-file counts of the projects, for the badge on their source control icon, which stays while there are changes.
+    source_counts: sidebar::SourceCounts,
+    /// The project the source control tab shows (else the open thread's, else the first).
+    scm_project: Option<String>,
     terminal_open: bool,
     browser_open: bool,
     sim_open: bool,
@@ -370,6 +396,8 @@ impl App {
         crate::local::set_agent_app(state.agent_app);
         crate::local::set_agent_http(state.agent_http);
         let voice_lang = state.voice_lang.clone();
+        let fold_memory = state.code_folds.clone();
+        let (code_tabs, code_scroll, code_active, code_front, editor_opts) = (state.code_tabs.clone(), state.code_scroll.clone(), state.code_active, state.code_front, state.editor);
         i18n::apply(&state.language);
         if !state.theme.is_empty() {
             apply_theme(&ctx, &state.theme);
@@ -384,6 +412,8 @@ impl App {
             path,
             draft: Draft::default(),
             probes: Default::default(),
+            server_stats: Default::default(),
+            trend_range: "1h".into(),
             add_connection: Connection::default(),
             editing_connection: None,
             sniffed: None,
@@ -429,11 +459,29 @@ impl App {
             code: {
                 // developer aid: V9_DEMO_CODE=<file> starts in code mode with that file open
                 let mut v = crate::code::CodeView::default();
+                v.fold_memory = fold_memory;
+                v.opts = editor_opts;
+                v.restore_tabs(&code_tabs, &code_scroll, code_active, code_front);
                 if let Some(f) = std::env::var_os("V9_DEMO_CODE") {
                     v.open(std::path::Path::new(&f));
                 }
                 if let Ok(q) = std::env::var("V9_DEMO_FIND") {
                     v.demo(&q, &[(5, 9), (62, 66)]);
+                }
+                if let Ok(l) = std::env::var("V9_DEMO_FOLD") {
+                    v.demo_fold(&l.split(',').filter_map(|n| n.parse().ok()).collect::<Vec<_>>());
+                }
+                if let Some((a, b)) = std::env::var("V9_DEMO_TOCHAT").ok().and_then(|v| v.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))) {
+                    v.demo_to_chat(a, b);
+                }
+                if let Ok(q) = std::env::var("V9_DEMO_SEARCH") {
+                    v.demo_search(&q, std::env::var("V9_DEMO_REPLACE").ok().as_deref());
+                }
+                if let Some(n) = std::env::var("V9_DEMO_CARET").ok().and_then(|n| n.parse().ok()) {
+                    v.demo_caret(n);
+                }
+                if let Some(n) = std::env::var("V9_DEMO_SCROLL").ok().and_then(|n| n.parse().ok()) {
+                    v.demo_scroll(n);
                 }
                 v
             },
@@ -441,6 +489,8 @@ impl App {
             composer_h: 90.0,
             heights: HashMap::new(),
             chat_view: None,
+            chat_marks: Default::default(),
+            jump_to: None,
             estimate_cold: true,
             chat_stats: ChatStats::default(),
             viewing: None,
@@ -464,6 +514,11 @@ impl App {
             pane_open: false,
             pane_max: false,
             changes_open: false,
+            source_open: false,
+            file_open: false,
+            side_file: None,
+            source_counts: Default::default(),
+            scm_project: None,
             terminal_open: false,
             browser_open: false,
             sim_open: false,
@@ -540,6 +595,7 @@ impl eframe::App for App {
         self.drain(ctx, ui.input(|i| !i.focused || i.viewport().minimized == Some(true)));
         self.pay_assist();
         self.send_queued();
+        self.tend_start_thread();
         self.autostart();
         self.reconnect_tick(ui.ctx());
         self.run_demo(ui.ctx());
@@ -569,12 +625,20 @@ impl eframe::App for App {
         if cfg!(windows) {
             window_edges(ui.ctx());
         }
+        // what the file menus asked for in the last frame
+        file_menu::publish_roots(ui.ctx(), self.state.projects.iter().flat_map(|p| p.roots().into_iter().map(std::path::PathBuf::from)).collect());
+        // the keys of the file menu act on the file under the pointer, else the one in front
+        if let Some(path) = file_menu::take_hover(ui.ctx()).or_else(|| self.front_file()) {
+            file_menu::run_keys(ui.ctx(), &path);
+        }
+        for cmd in file_menu::take_cmds(ui.ctx()) {
+            self.on_file_cmd(cmd);
+        }
         self.layout_rules(ui.ctx());
         self.sidebar(ui, &mut actions);
         self.topbar(ui, &mut actions);
-        if self.state.scm_mode {
-            self.scm_panel(ui);
-        } else if self.state.code_mode {
+        if self.state.code_mode {
+            self.code.watch_disk(ui.ctx());
             self.code_explorer_panel(ui);
             self.code_panel(ui, &mut actions);
         } else {
@@ -610,6 +674,7 @@ impl eframe::App for App {
                 a => self.apply(a),
             }
         }
+        self.take_code_folds();
         self.save_soon(false);
         if self.dirty {
             ui.ctx().request_repaint_after(Duration::from_secs(1));

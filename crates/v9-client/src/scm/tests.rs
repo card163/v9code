@@ -192,3 +192,19 @@ fn stash_puts_changes_aside_and_pop_brings_them_back() {
     assert_eq!(v.info().unwrap().changes.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_badge_counts_changed_files_once_per_repository() {
+    let dir = temp("badge");
+    let v = ready(&dir);
+    let _ = v;
+    assert_eq!(count_changes(std::slice::from_ref(&dir)), 0);
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
+    // two folders of one repository are one repository
+    assert_eq!(count_changes(&[dir.clone(), dir.join("sub")]), 2);
+    // a folder that is no repository has no changes
+    let none = temp("badge-none");
+    assert_eq!(count_changes(&[none]), 0);
+}

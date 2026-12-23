@@ -27,6 +27,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 eframe = "0.37.0"
 egui_extras = { version = "0.37.0", default-features = false }
 dirs = "7.0.0"
+regex = "1"
 rfd = "0.18.0"
 vt100 = "0.18.1"
 base64.workspace = true

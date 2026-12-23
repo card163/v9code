@@ -88,25 +88,24 @@ impl App {
         }
     }
 
-    /// The Chat / Code / Source control switch.
+    /// The Chat / Code switch.
     pub(super) fn mode_tabs(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let mode = if self.state.scm_mode { 2 } else if self.state.code_mode { 1 } else { 0 };
-        if let Some(m) = mode_switch(ui, mode, self.scm.change_count(), p) {
+        let mode = self.state.code_mode as usize;
+        if let Some(m) = mode_switch(ui, mode, p) {
             self.state.code_mode = m == 1;
-            self.state.scm_mode = m == 2;
             self.dirty = true;
         }
     }
 
-    /// The strip along the top of the window: sidebar, back and forward, the Chat / Code /
-    /// Source control switch, the thread's title and menu, and the panel buttons on the right.
+    /// The strip along the top of the window: sidebar, back and forward, the Chat / Code
+    /// switch, the thread's title and menu, and the panel buttons on the right.
     pub(super) fn topbar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8, 0));
         egui::Panel::top("topbar").exact_size(BAR_HEIGHT).frame(frame).show(ui, |ui| {
             window_grab(ui);
             let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
-            let chat = !self.state.scm_mode && !(self.state.code_mode && self.code.file_front);
+            let chat = !(self.state.code_mode && self.code.file_front);
             let pane_btn = !self.state.code_mode;
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -174,7 +173,7 @@ impl App {
     /// fills the window.
     pub(super) fn layout_rules(&mut self, ctx: &egui::Context) {
         let screen_w = ctx.content_rect().width();
-        let chat = !self.state.code_mode && !self.state.scm_mode;
+        let chat = !self.state.code_mode;
         let side = if self.sidebar_open { self.side_w } else { 0.0 };
         if self.pane_open != self.prev_pane_open {
             self.prev_pane_open = self.pane_open;
@@ -193,7 +192,7 @@ impl App {
         // As the window narrows the conversation keeps its width: the right side (the pane, or the
         // explorer in code mode) folds first, then the sidebar. They come back, sidebar first, as
         // the window widens again (the pane is only opened by hand).
-        let code = self.state.code_mode && !self.state.scm_mode;
+        let code = self.state.code_mode;
         let narrowing = screen_w < self.last_screen_w - 0.5;
         let widening = screen_w > self.last_screen_w + 0.5;
         self.last_screen_w = screen_w;

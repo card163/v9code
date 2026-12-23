@@ -36,12 +36,17 @@ pub(super) struct MessageList<'a> {
     pub(super) opened: Option<CtxMenu>,
     /// Messages left as a guessed gap this frame.
     pub(super) pending: Vec<usize>,
+    /// The top of the content, for the places in `marks`.
+    pub(super) origin: f32,
+    /// Where each message of the user starts, from the top of the content: item index and place.
+    pub(super) marks: Vec<(usize, f32)>,
 }
 
 impl MessageList<'_> {
     /// Lays out the messages from the first to the last, then measures some of the guessed ones.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let (t, id, p) = (self.thread, self.id, self.p);
+        self.origin = ui.cursor().top();
         let mut n = 0;
         // working steps hidden under a turn's "took" line: (first, last) item index
         let mut folded: Option<(usize, usize)> = None;
@@ -114,6 +119,9 @@ impl MessageList<'_> {
             .flatten()
             .map(|len| (height_key(id, n), len));
         let top = ui.cursor().top();
+        if matches!(t.items[n], Item::User(_)) {
+            self.marks.push((n, top - self.origin));
+        }
         if self.gap_for_far(ui, n, key, top) {
             return;
         }
@@ -132,7 +140,8 @@ impl MessageList<'_> {
             self.stats.laid_out += 1;
             ui.push_id(n, |ui| item_ui(ui, id, &t.items[n], actions, p, col, self.undone))
         };
-        if self.press.is_some_and(|at| shown.response.rect.contains(at)) {
+        // a file in the message answers a right press with its own menu
+        if self.press.is_some_and(|at| shown.response.rect.contains(at)) && !file_menu::claimed(ui.ctx()) {
             self.open_menu(ui, n);
         }
         // hovering a message shows what can be done with it, under it
@@ -186,7 +195,7 @@ impl MessageList<'_> {
     fn open_menu(&mut self, ui: &mut egui::Ui, n: usize) {
         let item = &self.thread.items[n];
         let (plain, markdown) = match item {
-            Item::User(s) => (s.clone(), s.clone()),
+            Item::User(s) => (crate::runtime::attachments::display(s), crate::runtime::attachments::display(s)),
             Item::Agent(s) => (plain_text(s), s.clone()),
             _ => (String::new(), String::new()),
         };
@@ -227,7 +236,7 @@ impl MessageList<'_> {
             }
             if icons::button(&mut bar, icon, tip, false, p).clicked() {
                 let copy_text = match &t.items[n] {
-                    Item::User(s) => s.clone(),
+                    Item::User(s) => crate::runtime::attachments::display(s),
                     Item::Agent(s) => plain_text(s),
                     _ => String::new(),
                 };
@@ -235,7 +244,9 @@ impl MessageList<'_> {
                     Icon::Copy => bar.ctx().copy_text(copy_text),
                     Icon::Branch => actions.push(Action::Fork { thread: id.to_string(), index: n }),
                     Icon::Edit => {
-                        let text = copy_text.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
+                        // the files are not in the edit box: they stay with the message
+                        let raw = if let Item::User(s) = &t.items[n] { crate::runtime::attachments::strip(s) } else { String::new() };
+                        let text = raw.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
                         let pics = match n.checked_sub(1).and_then(|i| t.items.get(i)) {
                             Some(Item::Pics(p)) => p.clone(),
                             _ => Vec::new(),
@@ -297,7 +308,8 @@ fn edit_box(ui: &mut egui::Ui, edit: &mut Editing, item: &Item, col: f32, p: &th
     let (id, n, buf, pics) = edit;
     let (id, n) = (&*id, *n);
     let mut finish: Option<bool> = None; // Some(true): send, Some(false): cancel
-    let original = if let Item::User(s) = item { s.trim().to_string() } else { String::new() };
+    // as it was when the box opened: without the file lines (they stay with the message) and the picture marks
+    let original = if let Item::User(s) = item { crate::runtime::attachments::strip(s).lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n").trim().to_string() } else { String::new() };
     let r = ui.push_id(("edit", n), |ui| {
         ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
             ui.scope(|ui| {

@@ -44,6 +44,7 @@ pub(super) fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::
         (Pane::Changes, Icon::Diff, "Changes", "Cmd+Shift+D"),
         (Pane::Browser, Icon::Globe, "Browser", "Cmd+Shift+B"),
         (Pane::Terminal, Icon::Terminal, "Terminal", "Cmd+J"),
+        (Pane::Source, Icon::Branch, "Source control", ""),
         (Pane::Simulator, Icon::Phone, "iOS Simulator", ""),
     ] {
         if pane == Pane::Simulator && !cfg!(target_os = "macos") {
@@ -86,9 +87,20 @@ pub(crate) fn dialog_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> eg
     let dark = ui.visuals().dark_mode;
     let fg = if dark { Color32::WHITE } else { Color32::BLACK };
     let original = ui.style().clone();
-    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-    let text = RichText::new(label).size(14.0).line_height(Some(20.0)).color(fg);
-    let button = egui::Button::new(text).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(8);
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+    // the button keeps its size under the pointer: no growing or shrinking, so nothing jitters
+    {
+        let w = &mut ui.visuals_mut().widgets;
+        // the same outline in every state: egui trades a changing outline width against the padding, which
+        // made the button a little smaller under the pointer
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.noninteractive] {
+            state.expansion = 0.0;
+            state.bg_stroke = egui::Stroke::new(1.0, p.line);
+        }
+    }
+    // the height is set, not the line height: the text sits in the middle of the button
+    let text = RichText::new(label).size(13.0).color(fg);
+    let button = egui::Button::new(text).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(8).min_size(egui::vec2(0.0, 28.0));
     let button = if dark {
         button.fill(p.card)
     } else {
@@ -114,17 +126,17 @@ pub(super) fn scrim(ctx: &egui::Context, id: &str) -> bool {
     }).inner
 }
 
-pub(super) fn mode_switch(ui: &mut egui::Ui, mode: usize, changes: usize, p: &theme::Palette) -> Option<usize> {
+pub(super) fn mode_switch(ui: &mut egui::Ui, mode: usize, p: &theme::Palette) -> Option<usize> {
     let mut picked = None;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(105.0, theme::TOP_TAB_HEIGHT), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(70.0, theme::TOP_TAB_HEIGHT), egui::Sense::hover());
     let (track, selected, border) = if ui.visuals().dark_mode {
         (p.bubble, Color32::from_rgb(61, 68, 83), Color32::from_rgb(78, 86, 102))
     } else {
         (p.line, p.card, Color32::from_gray(216))
     };
     ui.painter().rect_filled(rect, 8.0, track);
-    for (n, (icon, tip)) in [(Icon::Chat, tr("Chat")), (Icon::ModeCode, tr("Code")), (Icon::Branch, tr("Source control"))].into_iter().enumerate() {
-        let width = rect.width() / 3.0;
+    for (n, (icon, tip)) in [(Icon::Chat, tr("Chat")), (Icon::ModeCode, tr("Code"))].into_iter().enumerate() {
+        let width = rect.width() / 2.0;
         let cell = egui::Rect::from_min_size(rect.min + egui::vec2(n as f32 * width, 0.0), egui::vec2(width, rect.height()));
         let resp = ui.interact(cell, ui.make_persistent_id(("mode", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
         if mode == n {
@@ -133,11 +145,6 @@ pub(super) fn mode_switch(ui: &mut egui::Ui, mode: usize, changes: usize, p: &th
             ui.painter().rect_filled(cell, 8.0, selected.gamma_multiply(0.5));
         }
         icons::paint(ui.painter(), icon, cell, p.text);
-        if n == 2 && changes > 0 {
-            let badge = egui::Rect::from_center_size(cell.right_top() + egui::vec2(-8.0, 7.0), egui::vec2(14.0, 12.0));
-            ui.painter().rect_filled(badge, 6.0, p.accent);
-            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, changes.min(99), egui::FontId::proportional(9.0), egui::Color32::WHITE);
-        }
         if resp.clicked() && mode != n {
             picked = Some(n);
         }

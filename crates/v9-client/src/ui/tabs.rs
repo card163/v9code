@@ -5,9 +5,8 @@ use super::*;
 impl App {
     pub(super) fn show_chat_changes(&mut self) {
         // The changes pane is only rendered in chat, even when chat is visible in Code.
-        if self.state.code_mode || self.state.scm_mode {
+        if self.state.code_mode {
             self.state.code_mode = false;
-            self.state.scm_mode = false;
             self.prev_pane_open = false;
             self.dirty = true;
         }
@@ -31,6 +30,8 @@ impl App {
             }
             Pane::Browser => self.browser_open = true,
             Pane::Simulator => self.sim_open = true,
+            Pane::Source => self.source_open = true,
+            Pane::File => self.file_open = true,
         }
     }
 
@@ -40,11 +41,13 @@ impl App {
             Pane::Terminal => self.terminal_open,
             Pane::Browser => self.browser_open,
             Pane::Simulator => self.sim_open,
+            Pane::Source => self.source_open,
+            Pane::File => self.file_open,
         }
     }
 
     pub(super) fn any_open(&self) -> bool {
-        self.changes_open || self.terminal_open || self.browser_open || self.sim_open
+        self.changes_open || self.terminal_open || self.browser_open || self.sim_open || self.source_open || self.file_open
     }
 
     pub(super) fn close_tab(&mut self, pane: Pane) {
@@ -53,10 +56,15 @@ impl App {
             Pane::Terminal => self.terminal_open = false,
             Pane::Browser => self.browser_open = false,
             Pane::Simulator => self.sim_open = false,
+            Pane::Source => self.source_open = false,
+            Pane::File => {
+                self.file_open = false;
+                self.side_file = None;
+            }
         }
         if self.active == pane {
             // fall back to another open tab
-            if let Some(other) = [Pane::Changes, Pane::Terminal, Pane::Browser, Pane::Simulator].into_iter().find(|p| self.is_open(*p)) {
+            if let Some(other) = [Pane::Changes, Pane::Terminal, Pane::Browser, Pane::Simulator, Pane::Source, Pane::File].into_iter().find(|p| self.is_open(*p)) {
                 self.active = other;
             }
         }

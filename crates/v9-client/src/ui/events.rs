@@ -98,6 +98,10 @@ impl App {
                                 } else {
                                     self.reconnect.insert(thread.clone(), (n + 1, Instant::now() + backoff(n + 1)));
                                 }
+                            } else if self.state.selected.as_deref() == Some(thread.as_str()) && self.state.thread(thread).is_some_and(|t| !t.live) {
+                                // the first start of the thread on screen failed (no network yet, a proxy that is down):
+                                // keep trying, as for a connection that dropped, instead of waiting for the next message
+                                self.reconnect.insert(thread.clone(), (1, Instant::now() + backoff(1)));
                             }
                         }
                         Event::Opened { thread, .. } => {
@@ -149,7 +153,8 @@ impl App {
                     if let Some(id) = resume_turn {
                         // tell the agent on the proxy side to go on with what it was doing
                         let text = "The connection was interrupted and has been restored. Please continue the task you were working on from where it stopped; do not repeat work that is already done.";
-                        self.state.push_user(&id, "Continue");
+                        // not shown as a message: the turn simply goes on after what was already shown
+                        self.state.resume_turn(&id);
                         self.backend.send(Cmd::Prompt { thread: id, text: text.into(), images: vec![] });
                     }
                     if let Some((id, next)) = suggestion {
@@ -178,6 +183,10 @@ impl App {
                         }
                         self.assist(&id, notice);
                     }
+                }
+                Out::Stats { host, result } => {
+                    let asked = self.server_stats.get(&host).map_or_else(Instant::now, |s| s.asked);
+                    self.server_stats.insert(host, trend::ServerStats { asked, result: Some(result) });
                 }
                 Out::Agents { key, result } => {
                     if self.sniffed.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -266,7 +275,6 @@ impl App {
         }
         self.code.file_front = false;
         self.state.code_mode = false;
-        self.state.scm_mode = false;
         self.settings_open = false;
         self.pane_max = false;
         self.apply(Action::Select(id));
@@ -319,7 +327,7 @@ impl App {
     fn assist(&mut self, id: &str, notice: Option<String>) {
         let Some(t) = self.state.thread(id).filter(|t| t.live) else { return };
         let users = t.items.iter().filter(|i| matches!(i, Item::User(_))).count();
-        let user = t.items.iter().rev().find_map(|i| if let Item::User(u) = i { Some(u.clone()) } else { None }).unwrap_or_default();
+        let user = t.items.iter().rev().find_map(|i| if let Item::User(u) = i { Some(crate::runtime::attachments::display(u)) } else { None }).unwrap_or_default();
         let from = t.items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |i| i + 1);
         let agent = t.items[from..].iter().filter_map(|i| if let Item::Agent(a) = i { Some(a.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
         if user.is_empty() || agent.is_empty() {
@@ -343,6 +351,29 @@ impl App {
                 t.assist_owed = false;
             }
             self.assist(&id, None);
+        }
+    }
+
+    /// The folds the editor remembers are saved with the rest of the state.
+    pub(super) fn take_code_folds(&mut self) {
+        // the open files, which one is in front, and the editor's switches
+        let tabs = self.code.tab_memory();
+        let front = self.code.file_front;
+        let active = self.code.active;
+        if tabs != self.state.code_tabs || (active, front) != (self.state.code_active, self.state.code_front) {
+            // a caret that only moved is not worth a write by itself: it goes along with the next one
+            let moved = !tabs.iter().map(|t| &t.0).eq(self.state.code_tabs.iter().map(|t| &t.0)) || (active, front) != (self.state.code_active, self.state.code_front);
+            self.state.code_tabs = tabs;
+            self.state.code_active = active;
+            self.state.code_front = front;
+            self.dirty |= moved;
+        }
+        // the scroll goes along with the files, like a caret that only moved
+        self.state.code_scroll = self.code.scroll_memory();
+        self.code.opts = self.state.editor;
+        if std::mem::take(&mut self.code.fold_memory_dirty) {
+            self.state.code_folds = self.code.fold_memory.clone();
+            self.dirty = true;
         }
     }
 

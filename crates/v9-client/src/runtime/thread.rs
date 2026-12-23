@@ -64,6 +64,11 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
             Some(active) = recovery.recv() => task.emit.out(Out::Recovering { thread: task.thread.clone(), active }),
             cmd = cmds.recv() => match cmd {
                 None => break,
+                Some(ThreadCmd::Forget) => {
+                    let ask = task.client.request("v9/forget_session", json!({"sessionId": task.session}));
+                    let _ = tokio::time::timeout(Duration::from_secs(5), ask).await;
+                    break;
+                }
                 Some(cmd) => task.on_command(cmd),
             },
             ev = incoming.recv() => {
@@ -122,6 +127,7 @@ impl ThreadTask {
     /// What the window asked of this thread.
     fn on_command(&mut self, cmd: ThreadCmd) {
         match cmd {
+            ThreadCmd::Forget => {} // handled in the task loop, which ends after it
             ThreadCmd::Prompt(text, images) => self.prompt(text, images),
             ThreadCmd::Ext(cmd) => {
                 let (client, emit, thread, session, root, shells) = (self.client.clone(), self.emit.clone(), self.thread.clone(), self.session.clone(), self.root.clone(), self.shells.clone());

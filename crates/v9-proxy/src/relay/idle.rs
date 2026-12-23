@@ -9,20 +9,37 @@ pub(super) struct Running {
 }
 
 impl Running {
+    /// Ends the agent now and everything it started (its helpers, the commands it ran), then waits for it.
     pub async fn stop(mut self) {
-        drop(self.lines);
         if let Some(mut child) = self.child.take() {
-            // Signal before wait: the unreaped group leader's PID cannot be reused.
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // SAFETY: spawn_stdio created a new process group with this child's PID.
-                unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                }
-            }
+            kill_group(&child);
             let _ = child.kill().await;
         }
     }
+}
+
+/// An agent that is dropped (the session ended, or its task was cancelled) takes its whole process group with
+/// it: dropping the child alone would end the adapter and leave what it started running.
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(child) = &self.child {
+            kill_group(child);
+        }
+    }
+}
+
+/// SIGKILL to the agent's process group (`spawn_stdio` made one for it). Signal before the child is
+/// reaped: the unreaped group leader's PID cannot be reused, so the signal cannot reach anyone else.
+fn kill_group(child: &Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: spawn_stdio created a new process group with this child's PID.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 enum Request {

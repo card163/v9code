@@ -111,7 +111,7 @@ pub(super) struct SettingsPage {
 
 pub(super) const SETTINGS_PAGES: [SettingsPage; 8] = [
     SettingsPage { title: "Connections", hint: "", icon: Icon::Link, group: 1 },
-    SettingsPage { title: "Usage", hint: "Tokens spent and the models that draw on paid usage credits.", icon: Icon::Diff, group: 1 },
+    SettingsPage { title: "Usage", hint: "Tokens spent and the account quota left.", icon: Icon::Diff, group: 1 },
     SettingsPage { title: "Appearance", hint: "", icon: Icon::Palette, group: 2 },
     SettingsPage { title: "Editor", hint: "", icon: Icon::Code, group: 2 },
     SettingsPage { title: "Terminal", hint: "", icon: Icon::Terminal, group: 2 },

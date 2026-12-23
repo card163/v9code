@@ -55,6 +55,30 @@ impl App {
         self.queue.retain(|_, q| !q.is_empty());
     }
 
+    /// The thread behind the start page: made when no thread is on screen (its agent then starts as for any
+    /// thread on screen), made an ordinary thread once it has a message, and dropped, its agent closed, when
+    /// the user goes elsewhere without having sent one.
+    pub(super) fn tend_start_thread(&mut self) {
+        for t in self.state.threads.iter_mut().filter(|t| t.start && !t.items.is_empty()) {
+            t.start = false;
+        }
+        let on_screen = self.state.selected.clone();
+        let left: Vec<String> = self.state.threads.iter().filter(|t| t.start && on_screen.as_deref() != Some(t.id.as_str())).map(|t| t.id.clone()).collect();
+        for id in left {
+            self.backend.send(Cmd::Close { thread: id.clone() });
+            self.started.remove(&id);
+            self.state.delete_thread(&id);
+        }
+        let nothing_shown = self.state.selected.as_ref().is_none_or(|s| self.state.thread(s).is_none());
+        if nothing_shown && !self.state.code_mode {
+            if let Some(conn) = self.connection_for_new() {
+                let project = self.draft.new_project.clone().filter(|p| self.state.project(p).is_some());
+                self.state.new_start_thread(&conn, project.as_deref());
+                self.focus_box = true;
+            }
+        }
+    }
+
     /// Starts the agent of the thread on screen as soon as it is shown, so its modes and models
     /// are there before the first message. One try per thread: a failure is shown on the thread,
     /// and the next message tries again.
@@ -79,10 +103,11 @@ impl App {
 
     /// Sends an edited message in place of the old one, with the pictures that were kept.
     pub(super) fn edit_send(&mut self, ctx: &egui::Context, thread: &str, index: usize, text: String, pics: Vec<String>) {
-        if self.state.rewind_to(thread, index).is_none() {
-            return;
-        }
+        let Some(old) = self.state.rewind_to(thread, index) else { return };
         self.backend.send(Cmd::Close { thread: thread.to_string() });
+        // the files of the message stay with it
+        self.draft.files = crate::runtime::attachments::files(&old);
+        self.draft.snippets = Self::snippets_of_text(&old);
         self.draft.text = text;
         self.draft.images.clear();
         for data in pics {
@@ -91,8 +116,10 @@ impl App {
             let Ok(img) = attach::decode_bytes(&bytes) else { continue };
             let size = img.size;
             let thumb = Some(ctx.load_texture("edited-image", img.clone(), egui::TextureOptions::LINEAR));
-            let ready = attach::Ready { image: acp::Image { mime_type: "image/jpeg".into(), data }, preview: img, size };
-            self.draft.images.push(Pasted { pending: attach::Pending::done(ready), thumb, size });
+            let mime_type = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" }.to_string();
+            let full = Some(Arc::new(img.clone()));
+            let ready = attach::Ready { original: data.clone(), image: acp::Image { mime_type, data }, preview: img, size };
+            self.draft.images.push(Pasted { pending: attach::Pending::done(ready), thumb, size, full, path: None });
         }
         self.send(thread);
     }
@@ -100,7 +127,7 @@ impl App {
     pub(super) fn send(&mut self, thread: &str) {
         let text = self.draft.text.trim().to_string();
         let Some(t) = self.state.thread(thread) else { return };
-        if (text.is_empty() && self.draft.images.is_empty() && self.draft.files.is_empty()) || t.busy {
+        if (text.is_empty() && self.draft.images.is_empty() && self.draft.files.is_empty() && self.draft.snippets.is_empty()) || t.busy {
             return;
         }
         // client-side slash commands, for agents that do not have them
@@ -111,31 +138,39 @@ impl App {
         }
         let no_text = text.is_empty();
         let (live, connecting, connection, project, resume) = (t.live, t.connecting, t.connection.clone(), t.project.clone(), t.session.clone());
-        // the files in the box lead the message
-        // Word, Excel and text files travel as lines the connection turns into uploads; the others lead the message by path
-        let mut blocks = String::new();
+        // the files in the box lead the message: Word, Excel and text files as lines the conversation shows as
+        // cards and the connection turns into uploads; the others by path
         let text = if self.draft.files.is_empty() {
             text
         } else {
             let files = std::mem::take(&mut self.draft.files);
-            let mut names: Vec<String> = Vec::new();
+            let (mut lead, mut paths) = (String::new(), Vec::new());
             for f in &files {
-                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if crate::doctext::kind(f).is_some() {
-                    blocks.push_str(&crate::runtime::attachments::mark(f));
-                    blocks.push('\n');
-                    names.push(name);
+                    lead.push_str(&crate::runtime::attachments::mark(f));
+                    lead.push('\n');
                 } else {
-                    names.push(f.display().to_string());
+                    paths.push(f.display().to_string());
                 }
             }
-            if text.is_empty() { names.join(" ") } else { format!("{}\n{text}", names.join(" ")) }
+            if !paths.is_empty() {
+                lead.push_str(&paths.join(" "));
+                lead.push('\n');
+            }
+            format!("{lead}{text}").trim_end().to_string()
+        };
+        // the pieces of code from the editor: what they are, then what is asked about them
+        let text = if self.draft.snippets.is_empty() {
+            text
+        } else {
+            let pieces = std::mem::take(&mut self.draft.snippets);
+            let blocks: Vec<String> = pieces.iter().map(|s| self.snippet_of(s).mark()).collect();
+            format!("{}\n{text}", blocks.join("\n")).trim_end().to_string()
         };
         // still (re)connecting: hold the message until the agent is there
         if connecting && !live {
             let images = std::mem::take(&mut self.draft.images);
             self.draft.text.clear();
-            let text = if blocks.is_empty() { text } else { format!("{text}\n\n{}", blocks.trim_end()) };
             self.queue.entry(thread.to_string()).or_default().push((text, images));
             return;
         }
@@ -148,8 +183,7 @@ impl App {
         }
         self.draft.text.clear();
         // a forked or rewound thread's new session starts from the earlier conversation
-        let shown_text = crate::runtime::attachments::display(&text);
-        let text = if blocks.is_empty() { text } else { format!("{text}\n\n{}", blocks.trim_end()) };
+        let shown_text = text.clone();
         let selected = super::composer::plugin_tools().map(|(name, ..)| name)
             .filter(|name| text.split_whitespace().any(|word| word.strip_prefix('@') == Some(*name)))
             .collect::<Vec<_>>();
@@ -160,8 +194,8 @@ impl App {
             Some(history) => format!("Earlier conversation, for context only:\n\n{history}\n\nNew message:\n{text}"),
             None => text,
         };
-        let images: Vec<acp::Image> = std::mem::take(&mut self.draft.images).into_iter().filter_map(|p| p.pending.wait().ok()).collect();
-        self.state.push_pics(thread, images.iter().filter_map(attach::thumbnail).collect());
+        let (images, originals): (Vec<acp::Image>, Vec<String>) = std::mem::take(&mut self.draft.images).into_iter().filter_map(|p| Some((p.pending.wait().ok()?, p.pending.wait_original()?))).unzip();
+        self.state.push_pics(thread, originals);
         // the thread shows "[Image #1]" where an image went, as Claude Code does
         let marks: Vec<String> = (1..=images.len()).map(|n| format!("[Image #{n}]")).collect();
         let shown = [marks.join(" "), shown_text].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");

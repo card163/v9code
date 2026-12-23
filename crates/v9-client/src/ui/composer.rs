@@ -95,21 +95,21 @@ impl BoxFrame {
     /// The button at the right: stop while a turn runs, send (when there is something) otherwise.
     /// `Some(true)` when stop was clicked, `Some(false)` for send.
     fn send_button(&self, ui: &mut egui::Ui, can: bool, p: &theme::Palette) -> Option<bool> {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if self.busy { tr("Stop") } else { tr("Send (Enter)") });
         let c = rect.center();
         if self.busy {
             let phase = ui.input(|i| (i.time % 1.6) as f32) * std::f32::consts::TAU / 1.6;
-            let ring = self.stroke.color;
+            let ring = p.text; // same colour as the stop square
             let painter = ui.painter();
-            painter.circle_stroke(c, 13.0, egui::Stroke::new(1.5, ring.gamma_multiply(0.24)));
+            painter.circle_stroke(c, 11.5, egui::Stroke::new(1.5, ring.gamma_multiply(0.24)));
             let arc: Vec<_> = (0..=24)
-                .map(|i| c + egui::Vec2::angled(phase + i as f32 * 0.1) * 13.0)
+                .map(|i| c + egui::Vec2::angled(phase + i as f32 * 0.1) * 11.5)
                 .collect();
             painter.add(egui::Shape::line(arc.clone(), egui::Stroke::new(4.5, ring.gamma_multiply(0.14))));
             painter.add(egui::Shape::line(arc, egui::Stroke::new(1.8, ring)));
             ui.ctx().request_repaint_after(Duration::from_millis(32));
-            ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), 3.0, p.text);
+            ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(12.0, 12.0)), 3.0, p.text);
         } else {
             let fill = if can { p.accent } else { p.bubble };
             let fill = if resp.hovered() && can { fill.gamma_multiply(0.85) } else { fill };
@@ -174,12 +174,12 @@ impl App {
         self.problem_lines(ui, p);
         let mut bf = BoxFrame { start, busy, box_id, stroke, hint, go: keys.enter || dictated, pick_files: keys.pick_files, pick_folder: false, insert: None };
         // the file open in the editor, offered as a dashed chip above the text (as VS Code does)
-        let open_file: Option<std::path::PathBuf> = if self.state.code_mode && !self.state.scm_mode {
-            self.code.tabs.get(self.code.active).map(|t| t.path.clone()).filter(|f| !self.draft.files.contains(f))
+        let open_file: Option<std::path::PathBuf> = if self.state.code_mode {
+            self.code.tabs.get(self.code.active).map(|t| t.path.clone()).filter(|f| !self.draft.files.contains(f) && !self.draft.snippets.iter().any(|s| s.path == *f))
         } else {
             None
         };
-        let has_chips = open_file.is_some() || !self.draft.files.is_empty();
+        let has_chips = open_file.is_some() || !self.draft.files.is_empty() || !self.draft.snippets.is_empty();
         let boxed = egui::Frame::new().fill(p.card).stroke(bf.stroke).corner_radius(22).inner_margin(if self.composer_multi || !self.draft.images.is_empty() || has_chips { Margin { left: 14, right: 12, top: 14, bottom: 8 } } else { Margin { left: 8, right: 8, top: 6, bottom: 6 } }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.poll_draft_images(ui);
@@ -216,6 +216,12 @@ impl App {
                 self.draft.files = rest;
                 for f in &docs {
                     text.push_str(&format!("\n{}", crate::runtime::attachments::mark(f)));
+                }
+                // the pieces of code go in as they are: the chips cannot wait in the box
+                let pieces = std::mem::take(&mut self.draft.snippets);
+                if !pieces.is_empty() {
+                    let blocks: Vec<String> = pieces.iter().map(|s| self.snippet_of(s).mark()).collect();
+                    text = format!("{}\n{text}", blocks.join("\n"));
                 }
                 if !text.trim().is_empty() || !images.is_empty() {
                     self.queue.entry(id.to_string()).or_default().push((text.trim().to_string(), images));
@@ -475,56 +481,12 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
             for (n, f) in self.draft.files.iter().enumerate().filter(|(_, f)| crate::doctext::kind(f).is_some()) {
-                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let ext = f.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
                 let dir = f.parent().map(|d| match home.as_ref().and_then(|h| d.strip_prefix(h).ok()) {
                     Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
                     Some(rel) => format!("~/{}", rel.display()),
                     None => d.display().to_string(),
                 }).unwrap_or_default();
-                let title_font = egui::FontId::proportional(15.0);
-                let sub_font = egui::FontId::proportional(13.0);
-                let text_w = 190.0;
-                let title = ellipsize(ui, &name, &title_font, text_w);
-                let sub = ellipsize(ui, &dir, &sub_font, text_w);
-                let title_g = ui.painter().layout_no_wrap(title, title_font, p.text);
-                let sub_g = ui.painter().layout_no_wrap(sub, sub_font, p.weak);
-                let w = 8.0 + 38.0 + 12.0 + title_g.size().x.max(sub_g.size().x) + 16.0;
-                let (rect, card) = ui.allocate_exact_size(egui::vec2(w, 62.0), egui::Sense::hover());
-                card.on_hover_text(f.display().to_string());
-                ui.painter().rect_filled(rect, 14, p.bubble);
-                // the badge: a small sheet with the file type under it
-                let badge = egui::Rect::from_min_size(rect.left_top() + egui::vec2(8.0, 8.0), egui::vec2(38.0, 46.0));
-                ui.painter().rect(badge, 8, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-                let art = egui::Rect::from_min_size(badge.left_top() + egui::vec2(6.0, 6.0), egui::vec2(26.0, 22.0));
-                let line = egui::Stroke::new(1.0, p.line);
-                match crate::doctext::kind(f) {
-                    Some(crate::doctext::Kind::Excel) => {
-                        ui.painter().rect_filled(egui::Rect::from_min_size(art.left_top(), egui::vec2(art.width(), 5.0)), 1, p.line);
-                        for k in 1..4 { let y = art.top() + 5.0 + k as f32 * 4.25; ui.painter().line_segment([egui::pos2(art.left(), y), egui::pos2(art.right(), y)], line); }
-                        for k in 0..=3 { let x = art.left() + k as f32 * art.width() / 3.0; ui.painter().line_segment([egui::pos2(x, art.top() + 5.0), egui::pos2(x, art.bottom())], line); }
-                    }
-                    _ => {
-                        for (k, frac) in [1.0f32, 0.85, 1.0, 0.6].into_iter().enumerate() {
-                            let y = art.top() + 3.0 + k as f32 * 5.5;
-                            ui.painter().line_segment([egui::pos2(art.left(), y), egui::pos2(art.left() + art.width() * frac, y)], egui::Stroke::new(1.5, p.line));
-                        }
-                    }
-                }
-                ui.painter().text(egui::pos2(badge.center().x, badge.bottom() - 9.0), egui::Align2::CENTER_CENTER, &ext, egui::FontId::proportional(10.0), p.weak);
-                let tx = badge.right() + 12.0;
-                ui.painter().galley(egui::pos2(tx, rect.center().y - 19.0), title_g, p.text);
-                ui.painter().galley(egui::pos2(tx, rect.center().y + 3.0), sub_g, p.weak);
-                // the close button sits on the card's top-right corner
-                let center = egui::pos2(rect.right() - 2.0, rect.top() + 2.0);
-                let close_rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
-                let close = ui.interact(close_rect, ui.make_persistent_id(("card-close", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove file"));
-                ui.painter().circle(center, 11.0, if close.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
-                let st = egui::Stroke::new(1.4, p.text);
-                for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
-                    ui.painter().line_segment([center - d * 4.0, center + d * 4.0], st);
-                }
-                if close.clicked() {
+                if attachment_card(ui, p, f, &dir, Some(("card-close", n))) {
                     remove = Some(n);
                 }
             }
@@ -540,11 +502,18 @@ impl App {
         let mut add: Option<std::path::PathBuf> = None;
         self.draft_cards(ui, p);
         let files: Vec<(usize, std::path::PathBuf)> = self.draft.files.iter().cloned().enumerate().filter(|(_, f)| crate::doctext::kind(f).is_none()).collect();
-        if open_file.is_none() && files.is_empty() {
+        if open_file.is_none() && files.is_empty() && self.draft.snippets.is_empty() {
             return;
         }
+        let mut drop_piece: Option<usize> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            // pieces of code from the editor lead: `name:29-31`
+            for (n, s) in self.draft.snippets.iter().enumerate() {
+                if snippet_chip(ui, &s.name, &s.path, &if s.first == s.last { s.first.to_string() } else { format!("{}-{}", s.first, s.last) }, ChipLead::Remove, p).clicked() {
+                    drop_piece = Some(n);
+                }
+            }
             let offered = open_file.iter().map(|f| (f, false, 0usize)).chain(files.iter().map(|(i, f)| (f, true, *i)));
             for (f, attached, orig) in offered {
                 let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -553,6 +522,7 @@ impl App {
                 let (rect, chip) = ui.allocate_exact_size(size, egui::Sense::click());
                 let tip = if attached { tr("Remove file") } else { tr("Add file to chat") };
                 let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\n{tip}", f.display()));
+                super::file_menu::attach(&chip, f);
                 if chip.hovered() {
                     ui.painter().rect_filled(rect, 6, p.bubble);
                 }
@@ -584,6 +554,10 @@ impl App {
                 }
             }
         });
+        if let Some(n) = drop_piece {
+            self.draft.snippets.remove(n);
+            self.focus_box = true;
+        }
         if let Some(n) = remove {
             if n < self.draft.files.len() {
                 self.draft.files.remove(n);
@@ -632,7 +606,12 @@ impl App {
             self.draft.images.remove(n);
         }
         if let Some(n) = enlarge {
-            if let Ok(image) = self.draft.images[n].pending.wait() {
+            let pasted = &self.draft.images[n];
+            // the original pixels when there are some (the sent copy is scaled to 2000px)
+            let full = pasted.full.as_deref().cloned().or_else(|| pasted.path.as_deref().and_then(|p| attach::decode_file(p).ok()));
+            if let Some(img) = full.map(attach::fit_texture) {
+                self.viewing = Some(ui.ctx().load_texture("draft-full", img, egui::TextureOptions::LINEAR));
+            } else if let Ok(image) = pasted.pending.wait() {
                 self.viewing = pic_texture(ui.ctx(), ui.make_persistent_id(("draft-view", n, image.data.len())), &image.data);
             }
         }
@@ -645,7 +624,7 @@ impl App {
     fn input_row(&mut self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette, bf: &mut BoxFrame) {
         let (start, busy) = (bf.start, bf.busy);
         // precomputed for the pieces below
-        let typed = !self.draft.text.trim().is_empty() || !self.draft.images.is_empty() || !self.draft.files.is_empty();
+        let typed = !self.draft.text.trim().is_empty() || !self.draft.images.is_empty() || !self.draft.files.is_empty() || !self.draft.snippets.is_empty();
         let can = busy || (typed && (!start || self.connection_for_new().is_some()));
         // one row while the text is one line; with a second line (or pictures) the box opens up:
         // text above, the + menu and the send button in a row beneath it
@@ -663,9 +642,9 @@ impl App {
         let row_h = if multi { 32.0 } else { 30.0 };
         let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
         let at = |l: f32, r: f32| egui::Rect::from_min_max(egui::pos2(l, row.min.y), egui::pos2(r, row.max.y));
-        let stop_w = if busy { 40.0 } else { 0.0 };
+        let stop_w = if busy { 36.0 } else { 0.0 };
         // with the box open the send button sits at the right end of this row, beside the voice buttons
-        let stop_w = if multi { 40.0 } else { stop_w };
+        let stop_w = if multi { 36.0 } else { stop_w };
         let vox = at(row.max.x - stop_w - voice_w, row.max.x - stop_w);
         let vlayout = egui::Layout::left_to_right(egui::Align::Center);
         let plus_rect = at(row.min.x, row.min.x + 32.0);
@@ -673,7 +652,7 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(plus_rect).layout(vlayout), |ui| self.plus_menu(ui, id, actions, p, bf));
             ui.scope_builder(egui::UiBuilder::new().max_rect(vox).layout(if phase == crate::voice::Phase::Idle { vlayout } else { egui::Layout::right_to_left(egui::Align::Center) }), |ui| vact = voice_controls(ui, &vui, p));
             if busy {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(at(row.max.x - 34.0, row.max.x)).layout(vlayout), |ui| clicked = bf.send_button(ui, can, p));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(at(row.max.x - 30.0, row.max.x)).layout(vlayout), |ui| clicked = bf.send_button(ui, can, p));
             }
             let text_rect = egui::Rect::from_min_max(egui::pos2(row.min.x + 36.0, row.min.y), egui::pos2(vox.min.x - 6.0, row.max.y));
             ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
@@ -684,7 +663,7 @@ impl App {
             // text above, then the row of + and the buttons (the text box sits where the row was reserved)
             ui.scope_builder(egui::UiBuilder::new().max_rect(plus_rect).layout(vlayout), |ui| self.plus_menu(ui, id, actions, p, bf));
             ui.scope_builder(egui::UiBuilder::new().max_rect(vox).layout(if phase == crate::voice::Phase::Idle { vlayout } else { egui::Layout::right_to_left(egui::Align::Center) }), |ui| vact = voice_controls(ui, &vui, p));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(at(row.max.x - 34.0, row.max.x)).layout(vlayout), |ui| clicked = bf.send_button(ui, can, p));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(at(row.max.x - 30.0, row.max.x)).layout(vlayout), |ui| clicked = bf.send_button(ui, can, p));
         }
         self.apply_voice_act(vact);
         match clicked {
@@ -990,6 +969,60 @@ impl App {
     }
 }
 
+/// A file as a card: its type on a small sheet, its name, and `sub` under the name. With a `close` id
+/// the card has a round × on its corner; returns whether that was clicked.
+pub(super) fn attachment_card(ui: &mut egui::Ui, p: &theme::Palette, f: &std::path::Path, sub: &str, close: Option<(&str, usize)>) -> bool {
+    // a right-click on the card is the file's menu
+    let mut closed = false;
+    let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = f.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+    let title_font = egui::FontId::proportional(15.0);
+    let sub_font = egui::FontId::proportional(13.0);
+    let text_w = 190.0;
+    let title = ellipsize(ui, &name, &title_font, text_w);
+    let sub = ellipsize(ui, sub, &sub_font, text_w);
+    let title_g = ui.painter().layout_no_wrap(title, title_font, p.text);
+    let sub_g = ui.painter().layout_no_wrap(sub, sub_font, p.weak);
+    let w = 8.0 + 38.0 + 12.0 + title_g.size().x.max(sub_g.size().x) + 16.0;
+    let (rect, card) = ui.allocate_exact_size(egui::vec2(w, 62.0), egui::Sense::click());
+    super::file_menu::attach(&card.on_hover_text(f.display().to_string()), f);
+    ui.painter().rect_filled(rect, 14, p.bubble);
+    // the badge: a small sheet with the file type under it
+    let badge = egui::Rect::from_min_size(rect.left_top() + egui::vec2(8.0, 8.0), egui::vec2(38.0, 46.0));
+    ui.painter().rect(badge, 8, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    let art = egui::Rect::from_min_size(badge.left_top() + egui::vec2(6.0, 6.0), egui::vec2(26.0, 22.0));
+    let line = egui::Stroke::new(1.0, p.line);
+    match crate::doctext::kind(f) {
+        Some(crate::doctext::Kind::Excel) => {
+            ui.painter().rect_filled(egui::Rect::from_min_size(art.left_top(), egui::vec2(art.width(), 5.0)), 1, p.line);
+            for k in 1..4 { let y = art.top() + 5.0 + k as f32 * 4.25; ui.painter().line_segment([egui::pos2(art.left(), y), egui::pos2(art.right(), y)], line); }
+            for k in 0..=3 { let x = art.left() + k as f32 * art.width() / 3.0; ui.painter().line_segment([egui::pos2(x, art.top() + 5.0), egui::pos2(x, art.bottom())], line); }
+        }
+        _ => {
+            for (k, frac) in [1.0f32, 0.85, 1.0, 0.6].into_iter().enumerate() {
+                let y = art.top() + 3.0 + k as f32 * 5.5;
+                ui.painter().line_segment([egui::pos2(art.left(), y), egui::pos2(art.left() + art.width() * frac, y)], egui::Stroke::new(1.5, p.line));
+            }
+        }
+    }
+    ui.painter().text(egui::pos2(badge.center().x, badge.bottom() - 9.0), egui::Align2::CENTER_CENTER, &ext, egui::FontId::proportional(10.0), p.weak);
+    let tx = badge.right() + 12.0;
+    ui.painter().galley(egui::pos2(tx, rect.center().y - 19.0), title_g, p.text);
+    ui.painter().galley(egui::pos2(tx, rect.center().y + 3.0), sub_g, p.weak);
+    let Some((salt, n)) = close else { return closed };
+    // the close button sits on the card's top-right corner
+    let center = egui::pos2(rect.right() - 2.0, rect.top() + 2.0);
+    let close_rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
+    let close = ui.interact(close_rect, ui.make_persistent_id((salt, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove file"));
+    ui.painter().circle(center, 11.0, if close.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
+    let st = egui::Stroke::new(1.4, p.text);
+    for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
+        ui.painter().line_segment([center - d * 4.0, center + d * 4.0], st);
+    }
+    closed = close.clicked();
+    closed
+}
+
 /// `text` cut in the middle with an ellipsis until it fits `max` points wide.
 fn ellipsize(ui: &egui::Ui, text: &str, font: &egui::FontId, max: f32) -> String {
     let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
@@ -1008,4 +1041,44 @@ fn ellipsize(ui: &egui::Ui, text: &str, font: &egui::FontId, max: f32) -> String
         }
     }
     "…".to_string()
+}
+
+/// How a piece-of-code chip starts: a cross that removes it (in the box), or a chevron that opens it (in the chat).
+pub(super) enum ChipLead {
+    Remove,
+    Chevron(bool),
+}
+
+/// A chip for a piece of a file: the lead, the file's icon and `name:29-31`, the lines a little dimmer.
+pub(super) fn snippet_chip(ui: &mut egui::Ui, name: &str, path: &std::path::Path, lines: &str, lead: ChipLead, p: &theme::Palette) -> egui::Response {
+    let font = egui::FontId::proportional(13.5);
+    let name_g = ui.painter().layout_no_wrap(name.to_string(), font.clone(), p.text);
+    let range = ui.painter().layout_no_wrap(format!(":{lines}"), font, p.weak);
+    let size = egui::vec2(8.0 + 14.0 + 6.0 + 16.0 + 6.0 + name_g.size().x + range.size().x + 10.0, 26.0);
+    let (rect, chip) = ui.allocate_exact_size(size, egui::Sense::click());
+    let tip = match lead {
+        ChipLead::Remove => tr("Remove from the message"),
+        ChipLead::Chevron(true) => tr("Hide the code"),
+        ChipLead::Chevron(false) => tr("Show the code"),
+    };
+    let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}:{lines}\n{tip}", path.display()));
+    if chip.hovered() {
+        ui.painter().rect_filled(rect, 6, p.bubble);
+    }
+    ui.painter().rect_stroke(rect.shrink(0.5), 6, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    let c = egui::pos2(rect.left() + 15.0, rect.center().y);
+    match lead {
+        ChipLead::Remove => {
+            for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
+                ui.painter().line_segment([c - d * 4.0, c + d * 4.0], egui::Stroke::new(1.4, p.weak));
+            }
+        }
+        ChipLead::Chevron(open) => icons::paint(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(c, egui::vec2(12.0, 12.0)), p.weak),
+    }
+    crate::code::paint_file_icon(ui.painter(), name, egui::pos2(rect.left() + 36.0, rect.center().y), p);
+    let x = rect.left() + 50.0;
+    let w = name_g.size().x;
+    ui.painter().galley(egui::pos2(x, rect.center().y - name_g.size().y / 2.0), name_g, p.text);
+    ui.painter().galley(egui::pos2(x + w, rect.center().y - range.size().y / 2.0), range, p.weak);
+    chip
 }

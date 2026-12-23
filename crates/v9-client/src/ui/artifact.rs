@@ -8,7 +8,7 @@ pub(super) fn pic_texture(ctx: &egui::Context, key: egui::Id, data: &str) -> Opt
         return t;
     }
     use base64::Engine;
-    let t = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| attach::decode_bytes(&b).ok()).map(|img| ctx.load_texture("sent-pic", img, egui::TextureOptions::LINEAR));
+    let t = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| attach::decode_bytes(&b).ok()).map(|img| ctx.load_texture("sent-pic", attach::fit_texture(img), egui::TextureOptions::LINEAR));
     ctx.data_mut(|d| d.insert_temp(key, t.clone()));
     t
 }
@@ -180,7 +180,7 @@ pub(super) fn fetch_done(thread: &str, path: &str, result: &Result<String, Strin
     }
 }
 
-fn is_image_path(path: &std::path::Path) -> bool {
+pub(super) fn is_image_path(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
 }
@@ -278,7 +278,7 @@ pub(super) fn artifacts_of(ctx: &egui::Context, text: &str, root: Option<&std::p
     found
 }
 
-fn artifact_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
+pub(super) fn artifact_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
@@ -291,7 +291,7 @@ fn artifact_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<egui:
     t
 }
 
-fn file_size_text(bytes: u64) -> String {
+pub(super) fn file_size_text(bytes: u64) -> String {
     if bytes >= 1 << 20 {
         format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
     } else if bytes >= 1 << 10 {
@@ -490,6 +490,12 @@ pub(super) fn artifact_ui(ui: &mut egui::Ui, thread: &str, a: &Artifact, p: &the
         ui.painter().rect(rect, 16.0, if hot { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
         ui.painter().galley(egui::pos2(word.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
         icons::paint(ui.painter(), icons::Icon::ChevronDown, egui::Rect::from_center_size(arrow.center() + egui::vec2(-2.0, 0.0), egui::vec2(14.0, 14.0)), p.weak);
+        // a right-click anywhere on the card is the file's menu
+        for r in [&word_resp, &arrow_resp] {
+            super::file_menu::attach(r, &a.path);
+        }
+        let name_part = egui::Rect::from_min_max(row.min, egui::pos2(rect.left() - 4.0, row.max.y));
+        super::file_menu::attach(&ui.interact(name_part, ui.make_persistent_id(("artifact-name", &a.path)), egui::Sense::click()), &a.path);
         if word_resp.clicked() {
             crate::code::open_external(&a.path, false);
         }

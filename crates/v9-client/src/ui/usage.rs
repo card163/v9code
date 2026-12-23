@@ -148,13 +148,13 @@ pub(super) fn update_button(ui: &mut egui::Ui, u: &crate::update::Update, p: &th
 /// A small ring showing how full the context window is; click it for the numbers.
 pub(super) fn usage_ring(ui: &mut egui::Ui, used: u64, size: u64, p: &theme::Palette) {
     let frac = (used as f32 / size.max(1) as f32).clamp(0.0, 1.0);
-    let color = if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.accent };
+    let color = if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.gauge };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("Context window: {}% used", &[&format!("{}", (frac * 100.0).round() as u32)]));
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.bubble);
     }
-    ring_gauge(ui.painter(), rect.center(), frac, color, p.line);
+    ring_gauge(ui.painter(), rect.center(), frac, color, p.gauge_track);
     if std::env::var_os("V9_DEMO_USAGE").is_some() && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_USAGE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
     }

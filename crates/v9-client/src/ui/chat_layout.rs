@@ -38,7 +38,8 @@ pub(super) fn height_key(thread: &str, n: usize) -> u64 {
 pub(super) fn estimate_height(item: &Item, col: f32) -> f32 {
     let lines = |s: &str, per_line: f32| -> f32 { s.lines().map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum::<f32>().max(1.0) };
     match item {
-        Item::User(s) => lines(s, ((col * 0.82 - 28.0) / 8.0).max(12.0)) * 23.0 + 20.0 + 30.0,
+        // a file line is a card (62 high) rather than a line of text
+        Item::User(s) => lines(&crate::runtime::attachments::strip(s), ((col * 0.82 - 28.0) / 8.0).max(12.0)) * 23.0 + crate::runtime::attachments::files(s).len() as f32 * 68.0 + crate::runtime::attachments::snippets(s).len() as f32 * 32.0 + 20.0 + 30.0,
         Item::Agent(s) => lines(s, (col / 8.0).max(12.0)) * 23.0 + 30.0,
         _ => 30.0,
     }

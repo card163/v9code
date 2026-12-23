@@ -12,13 +12,14 @@ impl App {
         let current = self.target_project(target);
         // search box; focused when the menu opens
         let focus_key = egui::Id::NULL.with("project_search_focus");
-        egui::Frame::new().fill(p.side).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(9).inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| {
-            ui.set_height(30.0);
+        let (fill, stroke, radius) = (ui.visuals().extreme_bg_color, theme::input_stroke(ui), ui.visuals().widgets.inactive.corner_radius);
+        egui::Frame::new().fill(fill).stroke(stroke).corner_radius(radius).inner_margin(Margin { left: 12, right: 8, top: 0, bottom: 0 }).show(ui, |ui| {
+            ui.set_height(32.0);
             ui.horizontal_centered(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                 icons::paint(ui.painter(), Icon::Search, r, p.weak);
-                ui.add_space(4.0);
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.draft.project_search).hint_text(tr("Search folders…")).frame(egui::Frame::new()).desired_width(f32::INFINITY));
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.draft.project_search).hint_text(tr("Search folders…")).frame(egui::Frame::new()).margin(Margin::ZERO).desired_width(f32::INFINITY));
                 if ui.ctx().data_mut(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false) {
                     edit.request_focus();
                     ui.ctx().data_mut(|d| d.insert_temp(focus_key, false));
@@ -220,27 +221,38 @@ impl App {
         }
     }
 
+    /// Adds the project of the dialog (or saves the one being edited). A new one opens on its start page.
+    pub(super) fn save_project(&mut self, editing: Option<String>) {
+        // one project, however many folders it has
+        let mut paths = std::mem::take(&mut self.add_paths).into_iter().map(|d| d.trim().trim_end_matches('/').to_string());
+        let mut pr = self.add_project.clone();
+        pr.id = editing.clone().unwrap_or_else(new_id);
+        pr.path = paths.next().unwrap_or_default();
+        pr.extra = paths.collect();
+        if pr.name.trim().is_empty() {
+            pr.name = pr.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
+        }
+        if let Some(old) = self.state.projects.iter_mut().find(|p| Some(&p.id) == editing.as_ref()) {
+            *old = pr;
+        } else {
+            // the new project is where the next thread goes
+            let id = pr.id.clone();
+            self.draft.new_project = Some(id.clone());
+            self.state.projects.push(pr);
+            // and it opens on its start page, a box ready (not from the code view, which stays where it is)
+            if !self.state.code_mode {
+                self.apply(Action::StartIn(id));
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Create (or Save) and Cancel.
     fn project_buttons(&mut self, ui: &mut egui::Ui, heading: &str, editing: &Option<String>, close: &mut bool) {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), DIALOG_BUTTON_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if editing.is_some() { tr("Save") } else { heading };
             if dialog_button(ui, label, !self.add_paths.is_empty()).clicked() {
-                // one project, however many folders it has
-                let mut paths = std::mem::take(&mut self.add_paths).into_iter().map(|d| d.trim().trim_end_matches('/').to_string());
-                let mut pr = self.add_project.clone();
-                pr.id = editing.clone().unwrap_or_else(new_id);
-                pr.path = paths.next().unwrap_or_default();
-                pr.extra = paths.collect();
-                if pr.name.trim().is_empty() {
-                    pr.name = pr.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("project").to_string();
-                }
-                if let Some(old) = self.state.projects.iter_mut().find(|p| Some(&p.id) == editing.as_ref()) {
-                    *old = pr;
-                } else {
-                    // the new project is where the next thread goes
-                    self.draft.new_project = Some(pr.id.clone());
-                    self.state.projects.push(pr);
-                }
+                self.save_project(editing.clone());
                 self.dirty = true;
                 *close = true;
             }

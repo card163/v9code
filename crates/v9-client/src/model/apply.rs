@@ -188,13 +188,8 @@ impl State {
         }
     }
 
-    /// What the agent offers to pick; the models seen are remembered for Settings.
+    /// What the agent offers to pick.
     fn on_choices(&mut self, thread: &str, choices: Choices) {
-        for o in choices.model.iter().flat_map(|c| &c.options) {
-            if !self.seen_models.iter().any(|(v, _)| *v == o.value) {
-                self.seen_models.push((o.value.clone(), o.name.clone()));
-            }
-        }
         if let Some(t) = self.thread_mut(thread) {
             t.choices = choices;
         }

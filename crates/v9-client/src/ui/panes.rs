@@ -27,7 +27,7 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for (pane, icon, label, open) in [(Pane::Changes, Icon::Diff, "Changes", self.changes_open), (Pane::Browser, Icon::Globe, "Browser", self.browser_open), (Pane::Terminal, Icon::Terminal, "Terminal", self.terminal_open), (Pane::Simulator, Icon::Phone, "iOS Simulator", self.sim_open)] {
+                        for (pane, icon, label, open) in [(Pane::Changes, Icon::Diff, "Changes", self.changes_open), (Pane::Browser, Icon::Globe, "Browser", self.browser_open), (Pane::Terminal, Icon::Terminal, "Terminal", self.terminal_open), (Pane::Simulator, Icon::Phone, "iOS Simulator", self.sim_open), (Pane::Source, Icon::Branch, "Source control", self.source_open), (Pane::File, Icon::File, "File", self.file_open)] {
                             if !open {
                                 continue;
                             }
@@ -62,7 +62,16 @@ impl App {
                                 }
                                 continue;
                             }
-                            match tab(ui, icon, tr(label), self.active == pane, &p) {
+                            // a file's tab carries its name (cut in the middle when long)
+                            let shown = match (pane, &self.side_file) {
+                                (Pane::File, Some(f)) if f.name.chars().count() > 22 => {
+                                    let n: Vec<char> = f.name.chars().collect();
+                                    format!("{}…{}", n[..12].iter().collect::<String>(), n[n.len() - 8..].iter().collect::<String>())
+                                }
+                                (Pane::File, Some(f)) => f.name.clone(),
+                                _ => tr(label).to_string(),
+                            };
+                            match tab(ui, icon, &shown, self.active == pane, &p) {
                                 TabClick::Select => actions.push(Action::OpenTab(pane)),
                                 TabClick::Close => actions.push(Action::CloseTab(pane)),
                                 TabClick::None => {}
@@ -89,6 +98,8 @@ impl App {
                 Pane::Terminal if self.terminal_open => self.terminal_body(ui, actions, &id),
                 Pane::Browser if self.browser_open => self.device_body(ui, devices::Kind::Browser),
                 Pane::Simulator if self.sim_open => self.device_body(ui, devices::Kind::Simulator),
+                Pane::Source if self.source_open => self.source_body(ui),
+                Pane::File if self.file_open => self.side_file_body(ui),
                 _ => {}
             }
         };
@@ -102,6 +113,49 @@ impl App {
                 let r = egui::Panel::right("pane").frame(frame).resizable(true).default_size(pane_w).size_range(PANE_MIN..=max_w).show(ui, body);
                 self.pane_w = r.response.rect.width();
             }
+        }
+    }
+
+    /// The project whose source control the tab shows: the one chosen from the sidebar, else the open thread's, else the first.
+    fn source_project(&self) -> Option<crate::model::Project> {
+        let valid = |id: &String| self.state.project(id).is_some();
+        let id = self.scm_project.clone().filter(valid).or_else(|| self.state.selected.as_ref().and_then(|t| self.state.thread(t)).and_then(|t| t.project.clone()).filter(valid)).or_else(|| self.state.projects.first().map(|p| p.id.clone()));
+        id.and_then(|id| self.state.project(&id).cloned())
+    }
+
+    /// Source control in the side pane: the project's changes above, and under them the diff of the chosen one.
+    fn source_body(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let Some(project) = self.source_project() else {
+            ui.label(RichText::new(tr("Add a project to see its source control.")).color(p.weak));
+            return;
+        };
+        self.scm.set_dirs(project.roots().into_iter().map(std::path::PathBuf::from).collect());
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(RichText::new(&project.name).size(14.0).bold()).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Refresh, tr("Refresh"), false, &p).clicked() {
+                    self.scm.refresh();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let height = ui.available_height();
+        let width = ui.available_width();
+        if self.scm.has_selection() {
+            ui.allocate_ui(egui::vec2(width, height * 0.45), |ui| self.scm.sidebar(ui, &p));
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            self.scm.panel(ui, &p);
+        } else {
+            ui.allocate_ui(egui::vec2(width, height), |ui| self.scm.sidebar(ui, &p));
+        }
+        // a file the user asked to open goes to the editor
+        if let Some(f) = self.scm.open_request.take() {
+            self.code.open(&f);
+            self.state.code_mode = true;
+            self.dirty = true;
         }
     }
 
@@ -135,7 +189,7 @@ impl App {
                 if !ui.memory(|m| m.has_focus(id)) {
                     self.browser_url = v.url.clone();
                 }
-                let out = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(id).hint_text(tr("Type a URL")).desired_width(f32::INFINITY));
+                let out = crate::theme::input(ui, egui::TextEdit::singleline(&mut self.browser_url).id(id).hint_text(tr("Type a URL")).desired_width(f32::INFINITY));
                 if out.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.browser_url.trim().is_empty() {
                     devices::user(kind, Input::Navigate(self.browser_url.clone()));
                 }
@@ -356,11 +410,17 @@ impl App {
                                             ui.label(RichText::new(badge).small().bold().color(color));
                                         });
                                         let (dir, name) = f.path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), f.path.clone()));
+                                        // the file's menu on its name and its counts
+                                        let full = changed_path(ui, &id, &f.path);
+                                        let touch = |ui: &mut egui::Ui, label: egui::Label| {
+                                            let r = ui.add(label.sense(egui::Sense::click()).selectable(false));
+                                            file_menu::attach(&r, &full);
+                                        };
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(RichText::new(format!("-{}", f.deletions)).small().color(p.bad));
-                                            ui.label(RichText::new(format!("+{}", f.additions)).small().color(p.ok));
+                                            touch(ui, egui::Label::new(RichText::new(format!("-{}", f.deletions)).small().color(p.bad)));
+                                            touch(ui, egui::Label::new(RichText::new(format!("+{}", f.additions)).small().color(p.ok)));
                                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                ui.add(egui::Label::new(RichText::new(format!("{dir}{name}"))).truncate());
+                                                touch(ui, egui::Label::new(RichText::new(format!("{dir}{name}"))).truncate());
                                             });
                                         });
                                     }

@@ -49,11 +49,20 @@ impl CodeView {
 
     fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, cx: &mut TreeCx) {
         let p = cx.p;
+        if !self.listings.contains_key(dir) {
+            // the folder as it is before it is read: a change after that shows up as one
+            self.watch.note_dir(dir);
+        }
         let entries = self.listings.entry(dir.to_path_buf()).or_insert_with(|| std::rc::Rc::new(list_dir(dir))).clone();
         for e in entries.iter() {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 28.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let selected = cx.active.as_deref() == Some(e.path.as_path());
+            let revealed = self.reveal.as_deref() == Some(e.path.as_path());
+            if revealed && self.reveal_scroll {
+                self.reveal_scroll = false;
+                resp.scroll_to_me(Some(egui::Align::Center));
+            }
+            let selected = revealed || cx.active.as_deref() == Some(e.path.as_path());
             if selected {
                 ui.painter().rect_filled(rect, 6.0, p.bubble);
             } else if resp.hovered() {
@@ -87,6 +96,7 @@ impl CodeView {
                 }
             }
             if resp.clicked() {
+                self.reveal = None;
                 if e.dir {
                     if !self.expanded.remove(&e.path) {
                         self.expanded.insert(e.path.clone());

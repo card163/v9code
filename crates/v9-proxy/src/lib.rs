@@ -4,7 +4,9 @@ pub mod collab;
 pub mod config;
 pub mod fence;
 pub mod files;
+pub mod forget;
 pub mod relay;
+pub mod stats;
 pub mod workspace;
 
 pub use config::{Agent, Config, Kind};

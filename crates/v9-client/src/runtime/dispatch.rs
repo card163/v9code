@@ -42,11 +42,37 @@ pub(super) async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) 
             Cmd::Close { thread } => {
                 threads.remove(&thread);
             }
+            // the task asks the proxy to forget the session and ends; a thread that is not connected has nothing to ask
+            Cmd::Forget { thread } => {
+                if let Some(t) = threads.remove(&thread) {
+                    let _ = t.send(ThreadCmd::Forget);
+                }
+            }
             Cmd::ListAgents { key, link } => {
                 let emit = emit.clone();
                 tokio::spawn(async move {
                     let result = list_agents(&link).await;
                     emit.out(Out::Agents { key, result });
+                });
+            }
+            Cmd::Stats { host, link } => {
+                let emit = emit.clone();
+                tokio::spawn(async move {
+                    let result = v9_core::transport::fetch_stats(&link).await.map(|v| {
+                        v["samples"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|s| {
+                                        let n = s.as_array()?;
+                                        let at = |i: usize| n.get(i).and_then(Value::as_u64);
+                                        Some([at(0)?, at(1)?, at(2)?, at(3)?, at(4)?])
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    emit.out(Out::Stats { host, result });
                 });
             }
             Cmd::Probe { connection, link } => {

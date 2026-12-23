@@ -181,14 +181,14 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
             let fill = if ui.visuals().dark_mode { Color32::from_rgb(25, 29, 37) } else { p.card };
             egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, border)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(tr("Permission requested")).small().bold().color(p.text));
+                ui.label(RichText::new(tr("Permission requested")).size(13.0).bold().color(p.text));
                 ui.add_space(2.0);
-                let request = RichText::new(title).color(p.text).line_height(Some(20.0));
+                let request = RichText::new(title).size(13.0).color(p.text).line_height(Some(20.0));
                 ui.add(egui::Label::new(request).wrap().selectable(true));
                 ui.add_space(2.0);
                 match answer {
                     Some(a) => {
-                        ui.label(RichText::new(trf("Answered: {}", &[tr(a)])).color(p.weak));
+                        ui.label(RichText::new(trf("Answered: {}", &[tr(a)])).size(13.0).color(p.weak));
                     }
                     None => {
                         ui.horizontal_wrapped(|ui| {
@@ -214,15 +214,33 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
 }
 
 /// The user's message: a bubble that hugs its text at the right edge. The pictures are shown
-/// above it; the "[Image #n]" marks stay in the text but are not drawn.
+/// above it, then a card for each attached file; the "[Image #n]" marks stay in the text but are not drawn.
 fn user_bubble(ui: &mut egui::Ui, text: &str, p: &theme::Palette, col: f32) {
-    let shown = text.lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
+    let files = crate::runtime::attachments::files(text);
+    let pieces = crate::runtime::attachments::snippets(text);
+    let shown = crate::runtime::attachments::strip(text).lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
     let t = &shown;
-    if t.trim().is_empty() {
+    if t.trim().is_empty() && files.is_empty() && pieces.is_empty() {
         return;
     }
-    // the bubble hugs its text and sits at the right edge; the text is a label, so it can be selected
     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for f in &files {
+            // its type and size, as the agent's files show them; the size is read once
+            let size = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(ui_key(("attached-size", f.clone())), || std::fs::metadata(f).ok().map(|m| m.len())));
+            let ext = f.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+            let sub = match size {
+                Some(n) if !ext.is_empty() => format!("{ext} · {}", file_size_text(n)),
+                Some(n) => file_size_text(n),
+                None => ext,
+            };
+            super::composer::attachment_card(ui, p, f, &sub, None);
+        }
+        snippet_chips(ui, text, &pieces, p, col);
+        if t.trim().is_empty() {
+            return;
+        }
+        // the bubble hugs its text and sits at the right edge; the text is a label, so it can be selected
         ui.scope(|ui| {
             ui.set_max_width((col * 0.82).max(80.0));
             egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
@@ -231,6 +249,31 @@ fn user_bubble(ui: &mut egui::Ui, text: &str, p: &theme::Palette, col: f32) {
             });
         });
     });
+}
+
+/// The pieces of code a message holds, as chips (`name:29-31`) at the right edge; a click opens the code under its chip.
+fn snippet_chips(ui: &mut egui::Ui, text: &str, pieces: &[crate::runtime::attachments::Snippet], p: &theme::Palette, col: f32) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let key = h.finish();
+    for (k, s) in pieces.iter().enumerate() {
+        let id = ui.make_persistent_id(("snippet-open", key, k));
+        let open = ui.ctx().data_mut(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let name = std::path::Path::new(&s.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| s.shown.clone());
+        if super::composer::snippet_chip(ui, &name, std::path::Path::new(&s.path), &s.lines(), super::composer::ChipLead::Chevron(open), p).clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+        }
+        if open {
+            ui.scope(|ui| {
+                ui.set_max_width((col * 0.82).max(120.0));
+                egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.label(RichText::new(format!("{}:{}", s.shown, s.lines())).small().color(p.weak));
+                    super::markdown::code_block(ui, &s.lang.to_lowercase(), &s.code, p);
+                });
+            });
+        }
+    }
 }
 
 /// The agent's text, then the files and pictures it mentions.
@@ -301,10 +344,10 @@ fn changes_one_file(ui: &mut egui::Ui, thread: &str, checkpoint: &str, f: &crate
             icons::paint(ui.painter(), Icon::Diff, icon, p.weak);
             ui.add_space(2.0);
             let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-            ui.add(egui::Label::new(RichText::new(name).size(CHANGE_FONT_SIZE).color(if gone { p.weak } else { p.text })).truncate());
+            ui.add(egui::Label::new(RichText::new(name).size(CHANGE_FONT_SIZE).color(if gone { p.weak } else { p.text })).truncate().selectable(false));
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new(format!("+{adds}")).size(CHANGE_FONT_SIZE).color(p.ok));
-            ui.label(RichText::new(format!("\u{2212}{dels}")).size(CHANGE_FONT_SIZE).color(p.bad));
+            ui.add(egui::Label::new(RichText::new(format!("+{adds}")).size(CHANGE_FONT_SIZE).color(p.ok)).selectable(false));
+            ui.add(egui::Label::new(RichText::new(format!("\u{2212}{dels}")).size(CHANGE_FONT_SIZE).color(p.bad)).selectable(false));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if gone {
                     ui.label(RichText::new(tr("Undone")).size(CHANGE_FONT_SIZE).color(p.weak));
@@ -314,7 +357,9 @@ fn changes_one_file(ui: &mut egui::Ui, thread: &str, checkpoint: &str, f: &crate
             });
         });
     });
-    if ui.interact(row.response.rect, ui.make_persistent_id(("one_file", checkpoint)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let resp = ui.interact(row.response.rect, ui.make_persistent_id(("one_file", checkpoint)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    super::file_menu::attach(&resp, &changed_path(ui, thread, &f.path));
+    if resp.clicked() {
         actions.push(Action::ShowFile { checkpoint: checkpoint.to_string(), path: f.path.clone() });
     }
 }
@@ -330,7 +375,7 @@ fn changes_many_files(ui: &mut egui::Ui, thread: &str, checkpoint: &str, files: 
         changes_header(ui, thread, checkpoint, files, gone, actions, p);
         let shown = if expanded { files.len() } else { files.len().min(CHANGES_SHOWN) };
         for f in &files[..shown] {
-            changed_file_row(ui, checkpoint, f, gone, actions, p);
+            changed_file_row(ui, thread, checkpoint, f, gone, actions, p);
         }
         if files.len() > CHANGES_SHOWN {
             let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
@@ -380,7 +425,14 @@ fn changes_header(ui: &mut egui::Ui, thread: &str, checkpoint: &str, files: &[cr
 }
 
 /// One changed file under the header: the folder greyed, the name, and -/+ at the right.
-fn changed_file_row(ui: &mut egui::Ui, checkpoint: &str, f: &crate::model::FileRow, gone: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
+/// Where a file named in a turn's changes is on this computer: the project folder with the file's relative path.
+pub(super) fn changed_path(ui: &egui::Ui, thread: &str, rel: &str) -> std::path::PathBuf {
+    let root: Option<std::path::PathBuf> = ui.ctx().data_mut(|d| d.get_temp(ui_key(("root", thread.to_string()))));
+    let rel = std::path::Path::new(rel);
+    if rel.is_absolute() { rel.to_path_buf() } else { root.unwrap_or_default().join(rel) }
+}
+
+fn changed_file_row(ui: &mut egui::Ui, thread: &str, checkpoint: &str, f: &crate::model::FileRow, gone: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
     let rule = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 1.0));
     ui.painter().rect_filled(rule, 0.0, p.line);
     let row = egui::Frame::new().inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
@@ -390,15 +442,16 @@ fn changed_file_row(ui: &mut egui::Ui, checkpoint: &str, f: &crate::model::FileR
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new(format!("\u{2212}{}", f.deletions)).color(p.bad));
-                ui.label(RichText::new(format!("+{}", f.additions)).color(p.ok));
+                ui.add(egui::Label::new(RichText::new(format!("\u{2212}{}", f.deletions)).color(p.bad)).selectable(false));
+                ui.add(egui::Label::new(RichText::new(format!("+{}", f.additions)).color(p.ok)).selectable(false));
                 // long paths are cut from the left of the folder part, the file name stays
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let font = egui::TextStyle::Body.resolve(ui.style());
                     let mut job = egui::text::LayoutJob::default();
                     job.append(&dir, 0.0, egui::TextFormat::simple(font.clone(), p.weak));
                     job.append(name, 0.0, egui::TextFormat::simple(font, if gone { p.weak } else { p.text }));
-                    ui.add(egui::Label::new(job).truncate());
+                    // a row that is clicked and has a menu: its text is not for selecting
+                    ui.add(egui::Label::new(job).truncate().selectable(false));
                 });
             });
         });
@@ -407,6 +460,7 @@ fn changed_file_row(ui: &mut egui::Ui, checkpoint: &str, f: &crate::model::FileR
     if resp.hovered() {
         ui.painter().rect_filled(resp.rect, 0.0, p.text.gamma_multiply(0.05));
     }
+    super::file_menu::attach(&resp, &changed_path(ui, thread, &f.path));
     if resp.clicked() {
         actions.push(Action::ShowFile { checkpoint: checkpoint.to_string(), path: f.path.clone() });
     }

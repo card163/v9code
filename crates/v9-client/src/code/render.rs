@@ -8,22 +8,48 @@ pub(super) const EDITOR_LINE: f32 = if cfg!(target_os = "macos") { 21.0 } else {
 
 /// The text as a layout job: plain between the coloured runs, never wrapped.
 pub(super) fn layout_job(text: &str, runs: &[(usize, usize, Kind)], font: &egui::FontId, plain: Color32, dark: bool) -> LayoutJob {
+    layout_job_folded(text, runs, font, plain, dark, &[])
+}
+
+/// [`layout_job`] with the byte ranges `hidden` (sorted, whole lines: those of folded blocks) laid
+/// out with no height and no colour. They stay in the text, so offsets, selection and search are
+/// the same; their rows are simply not there.
+pub(super) fn layout_job_folded(text: &str, runs: &[(usize, usize, Kind)], font: &egui::FontId, plain: Color32, dark: bool, hidden: &[(usize, usize)]) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let fmt = |color| TextFormat { font_id: font.clone(), color, line_height: Some(EDITOR_LINE), ..Default::default() };
+    let gone = TextFormat { font_id: font.clone(), color: Color32::TRANSPARENT, line_height: Some(0.0), ..Default::default() };
+    let put = |job: &mut LayoutJob, from: usize, to: usize, color: Color32| {
+        let mut at = from;
+        for &(hs, he) in &hidden[hidden.partition_point(|h| h.1 <= from)..] {
+            if hs >= to {
+                break;
+            }
+            if hs > at {
+                job.append(&text[at..hs], 0.0, fmt(color));
+                at = hs;
+            }
+            let stop = he.min(to);
+            job.append(&text[at..stop], 0.0, gone.clone());
+            at = stop;
+        }
+        if at < to {
+            job.append(&text[at..to], 0.0, fmt(color));
+        }
+    };
     let mut at = 0;
     for &(s, e, kind) in runs {
         if s < at || e > text.len() || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
             continue;
         }
         if s > at {
-            job.append(&text[at..s], 0.0, fmt(plain));
+            put(&mut job, at, s, plain);
         }
-        job.append(&text[s..e], 0.0, fmt(kind_color(kind, dark)));
+        put(&mut job, s, e, if kind == Kind::Html { plain } else { kind_color(kind, dark) });
         at = e;
     }
     if at < text.len() {
-        job.append(&text[at..], 0.0, fmt(plain));
+        put(&mut job, at, text.len(), plain);
     }
     job
 }
@@ -34,6 +60,8 @@ pub(super) struct SourceStyle<'a> {
     pub(super) font: &'a egui::FontId,
     pub(super) plain: Color32,
     pub(super) dark: bool,
+    /// The folded blocks: their lines are laid out with no height.
+    pub(super) folds: &'a Folds,
 }
 
 // TextEdit keeps the entire source for undo, clipboard and IME. Outside the
@@ -44,12 +72,14 @@ pub(super) fn source_viewport(
     caret: usize, viewport: egui::Rect, style: SourceStyle,
 ) -> std::sync::Arc<egui::Galley> {
     use std::sync::Arc;
-    let SourceStyle { font, plain, dark } = style;
+    let SourceStyle { font, plain, dark, folds } = style;
     let scale = ui.ctx().pixels_per_point();
     let format = TextFormat { font_id: font.clone(), color: plain, line_height: Some(EDITOR_LINE), ..Default::default() };
     let job = LayoutJob::simple_format(text.to_owned(), format.clone());
+    let gone = TextFormat { line_height: Some(0.0), ..format.clone() };
     ui.fonts_mut(|fonts| {
         let mut blanks = HashMap::new();
+        let mut folded = HashMap::new();
         let mut rows = Vec::new();
         let mut byte = 0;
         let mut character = 0;
@@ -58,7 +88,10 @@ pub(super) fn source_viewport(
             let count = line.chars().count();
             let at_caret = (character..=character + count).contains(&caret);
             let end = byte + line.len();
-            let row = if visible.contains(&i) || at_caret || after_caret {
+            let row = if folds.hidden(i) {
+                // a folded line keeps its characters but takes no height
+                Arc::clone(folded.entry(count).or_insert_with(|| fonts.layout_job(LayoutJob::simple_format(" ".repeat(count), gone.clone()))))
+            } else if visible.contains(&i) || at_caret || after_caret {
                 // Minified ASCII has fixed advances. Shape only the horizontal
                 // window, retaining all hit-test positions for Home/End/selection.
                 let wide = count > 16_384 && line.is_ascii() && !line.contains('\t');

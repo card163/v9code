@@ -53,7 +53,7 @@ fn locate(text: &str, s: usize, e: usize, msg: String) -> Diag {
 fn mask(text: &str, runs: &[(usize, usize, Kind)]) -> Vec<u8> {
     let mut b = text.as_bytes().to_vec();
     for &(s, e, k) in runs {
-        if matches!(k, Kind::Str | Kind::Comment) {
+        if matches!(k, Kind::Str | Kind::Regex | Kind::Comment | Kind::Html) {
             for x in &mut b[s..e.min(text.len())] {
                 if *x != b'\n' {
                     *x = b' ';

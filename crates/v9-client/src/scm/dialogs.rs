@@ -61,7 +61,7 @@ impl RepoView {
             let (mut go, mut cancel) = (false, false);
             egui::Window::new(tr("Create new branch…")).id(egui::Id::NULL.with(("scm_branch", self.idx))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(300.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).hint_text(tr("Branch name")));
+                let r = crate::theme::input(ui, egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).hint_text(tr("Branch name")));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty() {
                     go = true;
                 }
@@ -86,7 +86,7 @@ impl RepoView {
             egui::Window::new(tr("Publish to GitHub")).id(egui::Id::NULL.with(("scm_publish", self.idx))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(340.0);
                 ui.label(RichText::new(tr("Repository name")).small().color(p.weak));
-                ui.add(egui::TextEdit::singleline(&mut pubs.name).desired_width(f32::INFINITY));
+                crate::theme::input(ui, egui::TextEdit::singleline(&mut pubs.name).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut pubs.private, true, tr("Private"));

@@ -1,0 +1,276 @@
+//! The right-click menu every file in the window shares: open it beside the conversation, find it in the
+//! explorer or the file manager, copy its path. The menu is drawn where the file is (a card, a tab, a row);
+//! what needs the app (the side pane, the explorer) goes into a queue the app empties once a frame.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+
+use crate::i18n::tr;
+
+/// What the menu asks the app to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileCmd {
+    /// Show the file in the side pane (in the editor when the side pane is not there).
+    OpenSide(PathBuf),
+    /// Switch to the explorer and select the file in its tree.
+    RevealInExplorer(PathBuf),
+}
+
+fn roots_id() -> egui::Id {
+    egui::Id::NULL.with("v9-file-menu-roots")
+}
+
+fn queue_id() -> egui::Id {
+    egui::Id::NULL.with("v9-file-menu-queue")
+}
+
+/// The folders of all projects, so that a menu can tell which project a file is in.
+pub fn publish_roots(ctx: &egui::Context, roots: Vec<PathBuf>) {
+    ctx.data_mut(|d| d.insert_temp(roots_id(), roots));
+}
+
+/// The path of `path` inside the project folder that holds it.
+pub fn relative(ctx: &egui::Context, path: &Path) -> Option<PathBuf> {
+    let roots: Vec<PathBuf> = ctx.data_mut(|d| d.get_temp(roots_id())).unwrap_or_default();
+    // the deepest folder wins when projects are nested
+    roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.components().count()).and_then(|r| path.strip_prefix(r).ok()).map(Path::to_path_buf)
+}
+
+pub fn request(ctx: &egui::Context, cmd: FileCmd) {
+    ctx.data_mut(|d| d.get_temp_mut_or_insert_with::<Vec<FileCmd>>(queue_id(), Vec::new).push(cmd));
+}
+
+pub fn take_cmds(ctx: &egui::Context) -> Vec<FileCmd> {
+    ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_insert_with::<Vec<FileCmd>>(queue_id(), Vec::new)))
+}
+
+fn hover_id() -> egui::Id {
+    egui::Id::NULL.with("v9-file-menu-hover")
+}
+
+/// Ctrl+Enter (⌃⏎).
+pub fn open_side_key() -> KeyboardShortcut {
+    KeyboardShortcut::new(Modifiers::CTRL, Key::Enter)
+}
+
+/// Alt+Cmd+R (⌥⌘R).
+pub fn reveal_key() -> KeyboardShortcut {
+    KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::COMMAND), Key::R)
+}
+
+/// Alt+Cmd+C (⌥⌘C).
+pub fn copy_path_key() -> KeyboardShortcut {
+    KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::COMMAND), Key::C)
+}
+
+/// Alt+Shift+Cmd+C (⌥⇧⌘C).
+pub fn copy_relative_key() -> KeyboardShortcut {
+    KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::SHIFT).plus(Modifiers::COMMAND), Key::C)
+}
+
+/// Notes that the pointer is over the file of `resp` this frame: the keys of the menu act on it.
+pub fn hover(resp: &egui::Response, path: &Path) {
+    if resp.hovered() {
+        resp.ctx.data_mut(|d| d.insert_temp(hover_id(), path.to_path_buf()));
+    }
+}
+
+/// The file the pointer was over in the last frame (read once).
+pub fn take_hover(ctx: &egui::Context) -> Option<PathBuf> {
+    ctx.data_mut(|d| {
+        let v = d.get_temp::<PathBuf>(hover_id());
+        d.remove::<PathBuf>(hover_id());
+        v
+    })
+}
+
+fn press_id() -> egui::Id {
+    egui::Id::NULL.with("v9-file-menu-press")
+}
+
+fn claim_id() -> egui::Id {
+    egui::Id::NULL.with("v9-file-menu-claim")
+}
+
+/// The conversation opens its own message menu on a right press. It tells here where the press was, so that a
+/// file under it can answer with its own menu instead (see `claimed`); each frame starts without a claim.
+pub fn publish_press(ctx: &egui::Context, at: Option<egui::Pos2>) {
+    ctx.data_mut(|d| {
+        d.insert_temp(press_id(), at);
+        d.insert_temp(claim_id(), false);
+    });
+}
+
+/// Whether a file took the press of this frame: the message menu then stays shut.
+pub fn claimed(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.get_temp::<bool>(claim_id())).unwrap_or(false)
+}
+
+/// A file's menu on `resp`, and the file noted for the keys. A right press on a file in the conversation
+/// opens it at once, and keeps the message menu from opening over it.
+pub fn attach(resp: &egui::Response, path: &Path) {
+    hover(resp, path);
+    let ctx = &resp.ctx;
+    let press: Option<egui::Pos2> = ctx.data_mut(|d| d.get_temp::<Option<egui::Pos2>>(press_id())).flatten();
+    let pressed_here = press.is_some_and(|at| resp.rect.contains(at) && resp.contains_pointer());
+    if pressed_here {
+        ctx.data_mut(|d| d.insert_temp(claim_id(), true));
+    }
+    let command = if resp.secondary_clicked() || pressed_here {
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if resp.clicked() {
+        // a click on the file itself puts the menu away
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    egui::Popup::menu(resp).open_memory(command).at_pointer_fixed().show(|ui| file_menu(ui, path));
+}
+
+/// Does what the keys of the menu say to `path`; true when one was pressed (and is taken from the input).
+pub fn run_keys(ctx: &egui::Context, path: &Path) -> bool {
+    // Return in a text box is a new line: its keys are left alone while one is being typed in
+    let typing = ctx.egui_wants_keyboard_input();
+    // the longer chord first: Alt+Cmd+C is part of Alt+Shift+Cmd+C
+    if ctx.input_mut(|i| i.consume_shortcut(&copy_relative_key())) {
+        if let Some(r) = relative(ctx, path) {
+            ctx.copy_text(r.display().to_string());
+        }
+        return true;
+    }
+    if ctx.input_mut(|i| i.consume_shortcut(&copy_path_key())) {
+        ctx.copy_text(path.display().to_string());
+        return true;
+    }
+    if ctx.input_mut(|i| i.consume_shortcut(&reveal_key())) {
+        crate::code::open_external(path, true);
+        return true;
+    }
+    if !typing && ctx.input_mut(|i| i.consume_shortcut(&open_side_key())) {
+        request(ctx, FileCmd::OpenSide(path.to_path_buf()));
+        return true;
+    }
+    false
+}
+
+/// The menu of a file: put it in `response.context_menu(|ui| file_menu(ui, &path))`.
+pub fn file_menu(ui: &mut egui::Ui, path: &Path) {
+    ui.set_min_width(260.0);
+    let ctx = ui.ctx().clone();
+    let rel = relative(&ctx, path);
+    let item = |ui: &mut egui::Ui, text: &str, key: Option<KeyboardShortcut>, enabled: bool| -> bool {
+        let mut button = egui::Button::new(text);
+        if let Some(k) = key {
+            button = button.shortcut_text(ctx.format_shortcut(&k));
+        }
+        ui.add_enabled(enabled, button).clicked()
+    };
+    if item(ui, tr("Open to the side"), Some(open_side_key()), true) {
+        request(&ctx, FileCmd::OpenSide(path.to_path_buf()));
+        ui.close();
+    }
+    if item(ui, tr("Reveal in Explorer view"), None, rel.is_some()) {
+        request(&ctx, FileCmd::RevealInExplorer(path.to_path_buf()));
+        ui.close();
+    }
+    if item(ui, if cfg!(target_os = "macos") { tr("Reveal in Finder") } else { tr("Reveal in file manager") }, Some(reveal_key()), true) {
+        crate::code::open_external(path, true);
+        ui.close();
+    }
+    ui.separator();
+    if item(ui, tr("Copy path"), Some(copy_path_key()), true) {
+        ctx.copy_text(path.display().to_string());
+        ui.close();
+    }
+    if item(ui, tr("Copy relative path"), Some(copy_relative_key()), rel.is_some()) {
+        if let Some(r) = &rel {
+            ctx.copy_text(r.display().to_string());
+        }
+        ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_relative_to_the_deepest_project_folder_that_holds_it() {
+        let ctx = egui::Context::default();
+        publish_roots(&ctx, vec![PathBuf::from("/w"), PathBuf::from("/w/app"), PathBuf::from("/other")]);
+        assert_eq!(relative(&ctx, Path::new("/w/app/src/a.rs")), Some(PathBuf::from("src/a.rs")));
+        assert_eq!(relative(&ctx, Path::new("/w/readme.md")), Some(PathBuf::from("readme.md")));
+        assert_eq!(relative(&ctx, Path::new("/elsewhere/a.rs")), None);
+    }
+
+    #[test]
+    fn the_keys_are_the_ones_the_menu_shows() {
+        let ctx = egui::Context::default();
+        // the fonts exist after the first frame
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let shown: Vec<String> = [open_side_key(), reveal_key(), copy_path_key(), copy_relative_key()].iter().map(|k| ctx.format_shortcut(k)).collect();
+        assert!(shown.iter().all(|s| !s.is_empty()));
+        // four different chords, the long one told from the short one
+        let mut all = shown.clone();
+        all.dedup();
+        assert_eq!(all.len(), 4, "{shown:?}");
+    }
+
+    #[test]
+    fn the_key_copies_the_path_of_the_file_under_the_pointer() {
+        let ctx = egui::Context::default();
+        publish_roots(&ctx, vec![PathBuf::from("/w")]);
+        let press = |ctx: &egui::Context, k: KeyboardShortcut| {
+            let ev = egui::Event::Key { key: k.logical_key, physical_key: None, pressed: true, repeat: false, modifiers: k.modifiers };
+            let input = egui::RawInput { events: vec![ev], ..Default::default() };
+            let mut copied = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = ui;
+                run_keys(ui.ctx(), Path::new("/w/src/a.rs"));
+            });
+            out.textures_delta.clear();
+            for c in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(t) = c {
+                    copied = Some(t.clone());
+                }
+            }
+            copied
+        };
+        assert_eq!(press(&ctx, copy_path_key()).as_deref(), Some("/w/src/a.rs"));
+        assert_eq!(press(&ctx, copy_relative_key()).as_deref(), Some("src/a.rs"));
+    }
+
+    #[test]
+    fn a_right_press_on_a_file_in_the_conversation_is_the_files_to_answer() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(40.0, 30.0);
+        let screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0)));
+        let frame = |events: Vec<egui::Event>, press: Option<egui::Pos2>| {
+            let mut claimed = false;
+            let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: screen, ..Default::default() }, |ui| {
+                publish_press(ui.ctx(), press);
+                let (_, resp) = ui.allocate_exact_size(egui::vec2(120.0, 60.0), egui::Sense::click());
+                attach(&resp, Path::new("/w/a.txt"));
+                claimed = super::claimed(ui.ctx());
+            });
+            out.textures_delta.clear();
+            claimed
+        };
+        // the pointer is over the file; a press elsewhere is none of its business
+        frame(vec![egui::Event::PointerMoved(at)], None);
+        assert!(!frame(vec![], Some(egui::pos2(250.0, 190.0))));
+        assert!(!frame(vec![], None));
+        // the press on it is taken
+        assert!(frame(vec![], Some(at)));
+    }
+
+    #[test]
+    fn requests_come_out_once_in_order() {
+        let ctx = egui::Context::default();
+        request(&ctx, FileCmd::OpenSide("/a".into()));
+        request(&ctx, FileCmd::RevealInExplorer("/b".into()));
+        assert_eq!(take_cmds(&ctx), vec![FileCmd::OpenSide("/a".into()), FileCmd::RevealInExplorer("/b".into())]);
+        assert!(take_cmds(&ctx).is_empty());
+    }
+}

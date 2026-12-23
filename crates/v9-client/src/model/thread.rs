@@ -7,7 +7,7 @@ pub(super) fn transcript(items: &[Item]) -> Option<String> {
     let mut out = String::new();
     for i in items {
         match i {
-            Item::User(t) => out.push_str(&format!("User: {t}\n\n")),
+            Item::User(t) => out.push_str(&format!("User: {}\n\n", crate::runtime::attachments::display(t))),
             Item::Agent(t) => out.push_str(&format!("Assistant: {t}\n\n")),
             _ => {}
         }
@@ -20,6 +20,10 @@ pub(super) fn transcript(items: &[Item]) -> Option<String> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Thread {
     pub id: String,
+    /// The thread behind the start page: its agent runs so that the modes and models are there, it is not
+    /// listed, and it is dropped when left without a message. The first message makes it an ordinary thread.
+    #[serde(default)]
+    pub start: bool,
     pub title: String,
     pub project: Option<String>,
     pub connection: String,

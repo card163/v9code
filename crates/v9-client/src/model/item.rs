@@ -29,7 +29,7 @@ pub struct OptionRow {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Item {
     User(String),
-    /// Pictures sent with the message that follows: base64 JPEG thumbnails (see `attach::thumbnail`).
+    /// Pictures sent with the message that follows: base64 PNGs at their original size.
     Pics(Vec<String>),
     Agent(String),
     Thought(String),

@@ -95,6 +95,23 @@ async fn streams_a_reply_through_the_proxy() {
 }
 
 #[tokio::test]
+async fn the_memory_history_is_one_answer_that_needs_the_token_and_no_agent() {
+    // the agent would fail to start: only a stats connection can succeed
+    let p = start(&["--agent", "Gone=/nonexistent/agent", "--no-collab"]).await;
+    let v = v9_core::transport::fetch_stats(&ProxyLink::new(p.addr.to_string(), TOKEN)).await.unwrap();
+    assert_eq!(v["intervalSecs"], 300);
+    let samples = v["samples"].as_array().unwrap();
+    // where there is /proc the answer ends with a reading from now
+    if std::path::Path::new("/proc/self/status").exists() {
+        let last = samples.last().unwrap().as_array().unwrap();
+        assert_eq!(last.len(), 5);
+        assert!(last[1].as_u64().unwrap() > 0);
+    }
+    let bad = v9_core::transport::fetch_stats(&ProxyLink::new(p.addr.to_string(), "wrong-token-wrong-token")).await.unwrap_err();
+    assert!(bad.contains("401"), "{bad}");
+}
+
+#[tokio::test]
 async fn refuses_bad_tokens_and_unknown_agents() {
     let p = start(&["--agent", &mock_agent(), "--no-collab"]).await;
     let bad = open(ProxyLink::new(p.addr.to_string(), "wrong-token-wrong-token")).await.err().unwrap();

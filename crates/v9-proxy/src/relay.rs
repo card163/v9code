@@ -29,6 +29,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<Config>, collab: Option<Arc<C
     let registry = streams::Registry::default();
     let slots = Arc::new(Semaphore::new(cfg.max_conn));
     crate::files::start_cleanup(cfg.artifact_ttl_hours);
+    crate::stats::start();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
@@ -79,18 +80,33 @@ async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: 
     let admitted = Arc::new(Mutex::new(None));
     let cell = admitted.clone();
     let callback_cfg = cfg.clone();
+    let stats_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stats_flag = stats_only.clone();
     let handshake = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, mut resp: Response| {
         let a = admit(req, &callback_cfg, peer)?;
+        // a client asking for the memory history (`?stats=1`): answered below, no agent is started for it
+        if query_param(req.uri().query().unwrap_or(""), "stats").as_deref() == Some("1") {
+            stats_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(resp);
+        }
         let route = streams::route(req, &mut resp, &a, streams, slots)?;
         *cell.lock().unwrap() = Some((a, route));
         Ok(resp)
     });
     let Ok(Ok(ws)) = tokio::time::timeout(std::time::Duration::from_secs(15), handshake).await else { return };
+    if stats_only.load(std::sync::atomic::Ordering::Relaxed) {
+        use futures_util::SinkExt;
+        let mut ws = ws;
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::text(crate::stats::report())).await;
+        let _ = ws.close(None).await;
+        return;
+    }
     let Some((Admitted { agent, depth }, route)) = admitted.lock().unwrap().take() else { return };
     let (registration, _slot) = match route {
         Route::Attach(tx) => { let _ = tx.try_send(ws); return; }
         Route::New(reg, permit) => (reg, permit),
     };
+    let _counted = crate::stats::Connected::new();
     log!("{peer}: session started (agent {}, depth {depth})", agent.name);
     match open_agent(&cfg, &agent, depth).await {
         Ok((lines, child)) => {
@@ -167,6 +183,20 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                 if local {
                     if let Some(reply) = crate::files::upload(&text).await {
                         if client.tx.forward(reply).await.is_err() { break; }
+                        continue;
+                    }
+                }
+                // the client deleted the thread: stop the agent, then remove what it kept of the session
+                if local {
+                    if let Some((id, session)) = crate::forget::request(&text) {
+                        if let Some(r) = running.take() { r.stop().await; }
+                        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                        let removed = match home {
+                            Some(h) => tokio::task::spawn_blocking(move || crate::forget::forget(&h, &session)).await.unwrap_or_else(|_| Err("failed".into())),
+                            None => Err("no home folder".into()),
+                        };
+                        log!("{}: forget session: {removed:?}", target.name);
+                        if client.tx.forward(crate::forget::reply(id, removed)).await.is_err() { break; }
                         continue;
                     }
                 }

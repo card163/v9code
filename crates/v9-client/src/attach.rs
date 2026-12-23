@@ -17,22 +17,24 @@ pub struct Encoded {
     pub size: [usize; 2],
 }
 
-/// The longest side of the copy kept in the conversation record.
-const THUMB_SIDE: u32 = 720;
+/// The largest side a texture may have (GPUs commonly stop at 8192).
+pub const MAX_TEXTURE_SIDE: usize = 8192;
 
-/// A small JPEG (base64) of a sent image, kept in the thread so it can be shown again later.
-pub fn thumbnail(img: &acp::Image) -> Option<String> {
-    let bytes = STANDARD.decode(&img.data).ok()?;
-    let mut rgb = image::load_from_memory(&bytes).ok()?.to_rgb8();
-    let (w, h) = rgb.dimensions();
+/// The picture itself when it fits in a texture, else scaled down to fit.
+pub fn fit_texture(img: egui::ColorImage) -> egui::ColorImage {
+    let [w, h] = img.size;
     let long = w.max(h);
-    if long > THUMB_SIDE {
-        let (nw, nh) = ((w * THUMB_SIDE / long).max(1), (h * THUMB_SIDE / long).max(1));
-        rgb = imageops::resize(&rgb, nw, nh, imageops::FilterType::Triangle);
+    if long <= MAX_TEXTURE_SIDE || w == 0 || h == 0 {
+        return img;
     }
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82).encode_image(&rgb).ok()?;
-    Some(STANDARD.encode(out))
+    let mut raw = Vec::with_capacity(w * h * 4);
+    for px in &img.pixels {
+        raw.extend_from_slice(&px.to_srgba_unmultiplied());
+    }
+    let Some(rgba) = RgbaImage::from_raw(w as u32, h as u32, raw) else { return img };
+    let (nw, nh) = ((w * MAX_TEXTURE_SIDE / long).max(1) as u32, (h * MAX_TEXTURE_SIDE / long).max(1) as u32);
+    let small = imageops::resize(&rgba, nw, nh, imageops::FilterType::Triangle);
+    egui::ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], small.as_raw())
 }
 
 /// A picture being prepared off the UI thread: decoded, scaled, encoded and given a small preview.
@@ -42,6 +44,8 @@ pub struct Ready {
     pub preview: egui::ColorImage,
     /// Pixel size of the original (for the shape of the preview).
     pub size: [usize; 2],
+    /// The picture at its original size (base64 PNG), kept in the conversation record.
+    pub original: String,
 }
 
 /// The outcome of the work (once there is one) and the signal that wakes whoever waits for it.
@@ -72,6 +76,15 @@ impl Pending {
         self.0 .0.lock().unwrap().as_ref().map(f)
     }
 
+    /// The picture at its original size (base64), waiting for the thread like `wait`.
+    pub fn wait_original(&self) -> Option<String> {
+        let mut g = self.0 .0.lock().unwrap();
+        while g.is_none() {
+            g = self.0 .1.wait(g).unwrap();
+        }
+        g.as_ref().unwrap().as_ref().ok().map(|r| r.original.clone())
+    }
+
     /// The encoded picture, waiting for the thread if it is still at it (sending needs it).
     pub fn wait(&self) -> Result<acp::Image, String> {
         let mut g = self.0 .0.lock().unwrap();
@@ -98,7 +111,8 @@ pub fn prepare(img: &egui::ColorImage) -> Result<Ready, String> {
     } else {
         img.clone()
     };
-    Ok(Ready { image: e.image, preview, size: [w, h] })
+    let original = if e.size == [w, h] { e.image.data.clone() } else { encode_within(img, u32::MAX)?.image.data };
+    Ok(Ready { image: e.image, preview, size: [w, h], original })
 }
 
 /// The largest file taken from a drop.
@@ -126,6 +140,11 @@ pub fn decode_file(path: &std::path::Path) -> Result<egui::ColorImage, String> {
 
 /// Encodes a clipboard image (egui's premultiplied pixels) as a base64 PNG.
 pub fn encode(img: &egui::ColorImage) -> Result<Encoded, String> {
+    encode_within(img, MAX_SIDE)
+}
+
+/// Like `encode`, scaling down only when the long side exceeds `max_side`.
+fn encode_within(img: &egui::ColorImage, max_side: u32) -> Result<Encoded, String> {
     let [w, h] = img.size;
     if w == 0 || h == 0 {
         return Err("empty image".into());
@@ -136,8 +155,8 @@ pub fn encode(img: &egui::ColorImage) -> Result<Encoded, String> {
     }
     let mut rgba = RgbaImage::from_raw(w as u32, h as u32, raw).ok_or("bad image size")?;
     let longest = w.max(h) as u32;
-    if longest > MAX_SIDE {
-        let (nw, nh) = ((w as u32 * MAX_SIDE / longest).max(1), (h as u32 * MAX_SIDE / longest).max(1));
+    if longest > max_side {
+        let (nw, nh) = ((w as u32 * max_side / longest).max(1), (h as u32 * max_side / longest).max(1));
         rgba = imageops::resize(&rgba, nw, nh, imageops::FilterType::Triangle);
     }
     let (w, h) = rgba.dimensions();
@@ -163,11 +182,18 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_is_a_small_jpeg_that_decodes_again() {
-        let big = egui::ColorImage::filled([3000, 1500], egui::Color32::from_rgb(200, 50, 50));
-        let t = thumbnail(&encode(&big).unwrap().image).unwrap();
-        let img = decode_bytes(&STANDARD.decode(t).unwrap()).unwrap();
-        assert_eq!(img.size, [720, 360]);
+    fn the_history_copy_keeps_the_original_size() {
+        let big = std::sync::Arc::new(egui::ColorImage::filled([3000, 1500], egui::Color32::from_rgb(200, 50, 50)));
+        let pending = Pending::spawn(move || prepare(&big));
+        assert_eq!(decode_bytes(&STANDARD.decode(pending.wait_original().unwrap()).unwrap()).unwrap().size, [3000, 1500]);
+        assert_eq!(decode_bytes(&STANDARD.decode(pending.wait().unwrap().data).unwrap()).unwrap().size, [2000, 1000]);
+    }
+
+    #[test]
+    fn a_huge_picture_is_scaled_to_fit_a_texture() {
+        let img = egui::ColorImage::filled([10000, 2000], egui::Color32::from_rgb(1, 2, 3));
+        assert_eq!(fit_texture(img).size, [8192, 1638]);
+        assert_eq!(fit_texture(egui::ColorImage::filled([800, 600], egui::Color32::WHITE)).size, [800, 600]);
     }
 
     #[test]

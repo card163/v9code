@@ -119,13 +119,13 @@ impl App {
         if let Some(t) = self.state.thread(id) {
             // right to left: the mode sits next to the agent mark, then the effort, then the model
             if let Some(c) = t.choices.get(ChoiceKind::Mode) {
-                choice_menu(ui, id, ChoiceKind::Mode, c, &self.state, actions, p);
+                choice_menu(ui, id, ChoiceKind::Mode, c, actions, p);
             }
             if let Some(e) = t.choices.effort.as_ref() {
-                effort_menu(ui, id, e, &self.state, actions, p);
+                effort_menu(ui, id, e, actions, p);
             }
             if let Some(c) = t.choices.get(ChoiceKind::Model) {
-                choice_menu(ui, id, ChoiceKind::Model, c, &self.state, actions, p);
+                choice_menu(ui, id, ChoiceKind::Model, c, actions, p);
             }
         }
     }

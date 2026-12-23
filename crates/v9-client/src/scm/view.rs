@@ -162,7 +162,10 @@ impl RepoView {
         if ui.memory(|m| m.has_focus(message_id)) {
             crate::ui::multiline_shortcuts(ui);
         }
-        let edit = ui.add(egui::TextEdit::multiline(&mut self.message).id(message_id).desired_rows(3).desired_width(f32::INFINITY).hint_text(tr("Message (Cmd+Enter to commit)")));
+        // room round the box: above it from the branch row, below it from the button
+        ui.add_space(6.0);
+        let edit = crate::theme::input_with(ui, egui::TextEdit::multiline(&mut self.message).id(message_id).desired_rows(3).desired_width(f32::INFINITY).hint_text(tr("Message (Cmd+Enter to commit)")), egui::Margin { left: 14, right: 14, top: 12, bottom: 12 });
+        ui.add_space(8.0);
         let can = !self.message.trim().is_empty() && !info.changes.is_empty() && self.job.is_none();
         let quick = edit.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         if (crate::ui::primary_button(ui, tr("Commit"), can, p) || quick) && can {
@@ -323,9 +326,13 @@ impl RepoView {
             self.select(c, staged);
         }
         let path = c.path.clone();
-        if c.conflicted() {
-            let mut pick: Option<&str> = None;
-            resp.context_menu(|ui| {
+        let full = self.root().map(|r| r.join(&c.path));
+        let mut pick: Option<&str> = None;
+        if let Some(full) = &full {
+            crate::ui::file_menu::hover(&resp, full);
+        }
+        resp.context_menu(|ui| {
+            if c.conflicted() {
                 if ui.button(tr("Accept current change (ours)")).clicked() {
                     pick = Some("--ours");
                     ui.close();
@@ -338,17 +345,21 @@ impl RepoView {
                     pick = Some("");
                     ui.close();
                 }
-            });
-            match pick {
-                Some("") => self.act(&["add", "--", &path]),
-                Some(side) => {
-                    self.act(&["checkout", side, "--", &path]);
-                    if self.notice.is_none() {
-                        self.act(&["add", "--", &path]);
-                    }
-                }
-                None => {}
+                ui.separator();
             }
+            if let Some(full) = &full {
+                crate::ui::file_menu::file_menu(ui, full);
+            }
+        });
+        match pick {
+            Some("") => self.act(&["add", "--", &path]),
+            Some(side) => {
+                self.act(&["checkout", side, "--", &path]);
+                if self.notice.is_none() {
+                    self.act(&["add", "--", &path]);
+                }
+            }
+            None => {}
         }
         if hovered {
             let mut x = rect.right() - 36.0;
@@ -398,11 +409,11 @@ fn section(ui: &mut egui::Ui, open: &mut bool, title: &str, count: usize, action
     let galley = ui.painter().layout_no_wrap(title.to_string(), egui::TextStyle::Body.resolve(ui.style()), p.text);
     let w = galley.size().x;
     ui.painter().galley(egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
-    let number = ui.painter().layout_no_wrap(count.to_string(), egui::TextStyle::Small.resolve(ui.style()), p.text);
+    let number = ui.painter().layout_no_wrap(count.to_string(), egui::TextStyle::Small.resolve(ui.style()), egui::Color32::WHITE);
     let size = egui::vec2((number.size().x + 10.0).max(22.0), 18.0);
     let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 30.0 + w + size.x / 2.0, rect.center().y), size);
-    ui.painter().rect_filled(badge, 9.0, p.accent.gamma_multiply(0.28));
-    ui.painter().galley(badge.center() - number.size() / 2.0, number, p.text);
+    ui.painter().rect_filled(badge, 9.0, p.badge);
+    ui.painter().galley(badge.center() - number.size() / 2.0, number, egui::Color32::WHITE);
     let mut clicked = false;
     let mut toggled = resp.clicked();
     if let Some((icon, tip)) = action {

@@ -10,6 +10,22 @@ impl App {
         match action {
             Action::NewThread => self.on_new_thread(None),
             Action::NewThreadIn(project) => self.on_new_thread(Some(project)),
+            Action::StartIn(project) => {
+                // the start page, its box ready, the project chosen; its agent is started behind it
+                self.draft.new_project = Some(project.clone());
+                match self.state.threads.iter().find(|t| t.start).map(|t| t.id.clone()) {
+                    Some(id) => {
+                        self.state.selected = Some(id.clone());
+                        self.set_target(&id, Some(Some(project)), None);
+                    }
+                    // none yet: `tend_start_thread` makes it
+                    None => self.state.selected = None,
+                }
+                self.state.code_mode = false;
+                self.pane_max = false;
+                self.focus_box = true;
+                self.dirty = true;
+            }
             Action::PinProject(id) => {
                 if let Some(pr) = self.state.projects.iter_mut().find(|p| p.id == id) {
                     pr.pinned = !pr.pinned;
@@ -35,10 +51,6 @@ impl App {
             // needs the window context for the pictures: see `edit_send`
             Action::EditSend { .. } => {}
             Action::AttachMessage(text) => self.on_attach_message(&text),
-            Action::SetCreditModel { value, name, on } => {
-                self.state.set_credit_model(&value, &name, on);
-                self.dirty = true;
-            }
             Action::SetChoice { thread, kind, via, value } => self.backend.send(Cmd::SetChoice { thread, kind, via, value }),
             Action::Answer { thread, req, option, label } => self.on_answer(thread, req, option, label),
             Action::Send(thread) => self.send(&thread),
@@ -59,6 +71,16 @@ impl App {
             }
             Action::TogglePaneMax => self.pane_max = !self.pane_max,
             Action::OpenTab(pane) => self.show_tab(pane),
+            Action::OpenSource(project) => {
+                self.scm_project = Some(project.clone());
+                // the pane belongs to a thread: with none open, the project's latest one
+                if self.state.selected.as_ref().is_none_or(|s| self.state.thread(s).is_none()) {
+                    if let Some(id) = self.state.threads.iter().rev().find(|t| t.project.as_deref() == Some(project.as_str())).map(|t| t.id.clone()) {
+                        self.apply(Action::Select(id));
+                    }
+                }
+                self.show_tab(Pane::Source);
+            }
             Action::CloseTab(pane) => self.close_tab(pane),
             Action::TermRestart(thread, id) => {
                 if let Some(t) = self.state.thread_mut(&thread) {
@@ -150,7 +172,7 @@ impl App {
         self.live_questions.remove(&id);
         self.permission_notices.remove(&id);
         self.questions.remove(&id);
-        self.backend.send(Cmd::Close { thread: id.clone() });
+        self.backend.send(Cmd::Forget { thread: id.clone() });
         crate::local::drop_shells(&id);
         self.state.delete_thread(&id);
     }
@@ -178,7 +200,9 @@ impl App {
     fn on_rewind(&mut self, thread: String, index: usize) {
         if let Some(text) = self.state.rewind_to(&thread, index) {
             self.backend.send(Cmd::Close { thread });
-            self.draft.text = text;
+            self.draft.files = crate::runtime::attachments::files(&text);
+            self.draft.snippets = Self::snippets_of_text(&text);
+            self.draft.text = crate::runtime::attachments::strip(&text).trim().to_string();
             self.draft.images.clear();
             self.dirty = true;
             self.save_soon(true);
@@ -253,11 +277,13 @@ impl App {
             "terminal" => Ok(Pane::Terminal),
             "browser" => Ok(Pane::Browser),
             "simulator" => Ok(Pane::Simulator),
-            other => Err(format!("unknown pane {other:?}: use changes, terminal, browser or simulator")),
+            "source" => Ok(Pane::Source),
+            "file" => Ok(Pane::File),
+            other => Err(format!("unknown pane {other:?}: use changes, terminal, browser, simulator or source")),
         };
         let panes = |s: &Self| {
-            json!({"changes": s.changes_open, "terminal": s.terminal_open, "browser": s.browser_open, "simulator": s.sim_open, "side_panel_visible": s.pane_open,
-                   "front": match s.active { Pane::Changes => "changes", Pane::Terminal => "terminal", Pane::Browser => "browser", Pane::Simulator => "simulator" }})
+            json!({"changes": s.changes_open, "terminal": s.terminal_open, "browser": s.browser_open, "simulator": s.sim_open, "source": s.source_open, "file": s.file_open, "side_panel_visible": s.pane_open,
+                   "front": match s.active { Pane::Changes => "changes", Pane::Terminal => "terminal", Pane::Browser => "browser", Pane::Simulator => "simulator", Pane::Source => "source", Pane::File => "file" }})
         };
         match op {
             "state" => {
@@ -268,7 +294,7 @@ impl App {
                     "thread": sel, "title": t.map(|t| t.title.clone()), "busy": t.is_some_and(|t| t.busy),
                     "project": project.map(|p| json!({"id": p.id, "name": p.name, "path": p.path})),
                     "panes": panes(self),
-                    "view": if self.state.scm_mode { "source control" } else if self.state.code_mode { "code" } else { "chat" },
+                    "view": if self.state.code_mode { "code" } else { "chat" },
                     "message_box": self.draft.text,
                     "threads": self.state.threads.iter().take(40).map(|t| json!({"id": t.id, "title": t.title, "project": t.project})).collect::<Vec<_>>(),
                 }))
@@ -306,7 +332,6 @@ impl App {
                     return Err(format!("{path} is not a file"));
                 }
                 self.state.code_mode = true;
-                self.state.scm_mode = false;
                 self.code.open(&real);
                 self.dirty = true;
                 Ok(json!({"opened": real.to_string_lossy()}))

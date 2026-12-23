@@ -15,6 +15,7 @@
 //! It offers a permission mode and a model; `--config-options` offers them as session config
 //! options instead of the older `modes` / `models` fields, `--no-choices` offers neither.
 //! `--no-images` does not advertise `promptCapabilities.image`.
+//! `--helper` starts a long `sleep 31337` in its process group, as a real agent starts helpers and commands.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -99,6 +100,9 @@ fn main() {
     let mut lines = stdin.lock().lines();
     let mut servers = Value::Null;
     // `--load-only`: advertise session/load but not session/resume
+    if std::env::args().any(|a| a == "--helper") {
+        let _ = std::process::Command::new("sleep").arg("31337").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn();
+    }
     let load_only = std::env::args().any(|a| a == "--load-only");
     let reject_restore = std::env::args().any(|a| a == "--reject-restore");
     let no_restore = std::env::args().any(|a| a == "--no-restore");

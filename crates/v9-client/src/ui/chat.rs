@@ -13,9 +13,14 @@ impl App {
         let p = theme::pal(ui);
         let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
         let Some(id) = selected else {
-            self.start_page(ui, actions, &p, gutter);
+            self.start_page(ui, "", actions, &p, gutter);
             return;
         };
+        // the thread behind the start page shows as the page, until a message makes it a conversation
+        if self.state.thread(&id).is_some_and(|t| t.start) {
+            self.start_page(ui, &id, actions, &p, gutter);
+            return;
+        }
 
         // the box floats over the bottom of the conversation, which scrolls behind it
         let avail = ui.available_rect_before_wrap();
@@ -23,6 +28,7 @@ impl App {
         self.floating_composer(ui, &id, actions, &p, avail, col);
 
         let stick = std::mem::take(&mut self.scroll_down);
+        let jump_y = self.jump_offset(ui.ctx(), &id);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(gutter, 8));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let Some(t) = self.state.thread(&id) else { return };
@@ -36,6 +42,7 @@ impl App {
             // "jump to latest": scroll to the end of the content (an enormous offset breaks the layout maths)
             let jump = std::mem::take(&mut self.jump_bottom);
             let press = self.secondary_pos.take().or_else(|| ui.input(|i| i.pointer.secondary_pressed().then(|| i.pointer.interact_pos()).flatten()));
+            file_menu::publish_press(ui.ctx(), press);
             let mut list = MessageList {
                 thread: t,
                 id: &id,
@@ -51,10 +58,18 @@ impl App {
                 editing: self.editing.take(),
                 opened: None,
                 pending: Vec::new(),
+                origin: 0.0,
+                marks: Vec::new(),
             };
             let room = 24.0 + self.composer_h;
             let out = area.show(ui, |ui| {
                 ui.set_width(width);
+                // the outline asked to go to a message: its place (from the content's top) is scrolled to the top of the view.
+                // An explicit scroll, so that the view leaves the end it sticks to.
+                if let Some(y) = jump_y {
+                    let origin = ui.cursor().min;
+                    ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + y), egui::vec2(1.0, 1.0)), Some(egui::Align::TOP));
+                }
                 if stick {
                     ui.ctx().request_repaint();
                 }
@@ -71,7 +86,8 @@ impl App {
                     });
                 });
             });
-            let (editing, opened) = (list.editing, list.opened);
+            let (editing, opened, marks) = (list.editing, list.opened, std::mem::take(&mut list.marks));
+            self.chat_marks = (id.clone(), marks);
             self.chat_rect = Some(out.inner_rect);
             self.chat_view = Some(ChatView { thread: id.clone(), offset: out.state.clamped_offset().y, content: out.content_size.y, view: out.inner_rect.height() });
             self.editing = editing;
@@ -79,6 +95,7 @@ impl App {
                 self.ctx_menu = opened;
             }
             self.message_menu(ui.ctx(), ui.make_persistent_id("message_menu"), &p, actions);
+            self.message_rail(ui, &id, out.inner_rect, col, &p);
             // away from the end of a long conversation: a way back
             let away = out.content_size.y - (out.state.unclamped_offset().y + out.inner_rect.height()) > 80.0;
             if away {
@@ -87,29 +104,25 @@ impl App {
         });
     }
 
-    /// No thread open: the start page, with the message box once there is a connection to send to.
-    fn start_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, gutter: i8) {
-        if !self.state.connections.is_empty() {
-            let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(gutter, 10));
-            egui::Panel::bottom("composer").frame(frame).show_separator_line(false).show(ui, |ui| {
-                let col = ui.available_width().min(COLUMN);
-                ui.vertical_centered(|ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, "", actions, p));
-                });
-            });
-        }
-        egui::CentralPanel::default().show(ui, |ui| {
+    /// No thread open: the start page. The message box sits right under the greeting, with where to work
+    /// below it (the project and the connection); without a connection it asks for one.
+    fn start_page(&mut self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette, gutter: i8) {
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(gutter, 10));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let col = ui.available_width().min(COLUMN);
             ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() / 3.0 - 40.0).max(20.0));
+                ui.add_space((ui.available_height() / 3.0 - 50.0).max(20.0));
                 ui.label(RichText::new(tr("What should we build?")).size(30.0));
+                ui.add_space(18.0);
                 if self.state.connections.is_empty() {
-                    ui.add_space(14.0);
                     ui.label(RichText::new(tr("Add a connection first: the proxy address and its access token.")).color(p.weak));
                     ui.add_space(8.0);
                     if primary_button(ui, tr("Add a connection"), true, p) {
                         self.settings_open = true;
                     }
+                    return;
                 }
+                ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| self.composer(ui, id, actions, p));
             });
         });
     }

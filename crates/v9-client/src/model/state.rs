@@ -13,6 +13,25 @@ impl State {
     }
 }
 
+/// What the code editor shows; all on unless switched off in Settings.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct EditorOpts {
+    #[serde(default = "yes")]
+    pub minimap: bool,
+    #[serde(default = "yes")]
+    pub sticky_scroll: bool,
+    #[serde(default = "yes")]
+    pub indent_guides: bool,
+    #[serde(default = "yes")]
+    pub bracket_colours: bool,
+}
+
+impl Default for EditorOpts {
+    fn default() -> Self {
+        EditorOpts { minimap: true, sticky_scroll: true, indent_guides: true, bracket_colours: true }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct State {
     /// Last non-maximized client area in logical window units.
@@ -40,12 +59,6 @@ pub struct State {
     /// Dictation records only while the microphone button is held down.
     #[serde(default)]
     pub voice_hold: bool,
-    /// Models (their id or their name, any case) the user marked as drawing on paid usage credits.
-    #[serde(default)]
-    pub credit_models: Vec<String>,
-    /// Every model an agent has offered so far, `(id, name)`, so Settings can list them offline.
-    #[serde(default)]
-    pub seen_models: Vec<(String, String)>,
     /// The account quota each connection's agent last reported.
     #[serde(default)]
     pub limits: Vec<(String, Vec<QuotaWindow>)>,
@@ -55,9 +68,24 @@ pub struct State {
     /// The window shows the code editor instead of the chat.
     #[serde(default)]
     pub code_mode: bool,
-    /// The window shows source control (the git state of the project).
+    /// The blocks left folded in files of the code editor, per path, the files used last at the end: each
+    /// fold is the line it opens on and a fingerprint of that line's text, so a file that changed
+    /// since is not folded in the wrong place.
     #[serde(default)]
-    pub scm_mode: bool,
+    pub code_folds: Vec<(String, Vec<(u32, u64)>)>,
+    /// The files open in the code editor, each with its caret (a character offset), which one is in
+    /// front, and whether a file (not the conversation) was showing.
+    #[serde(default)]
+    pub code_tabs: Vec<(String, usize)>,
+    #[serde(default)]
+    pub code_active: usize,
+    /// How far each of those files is scrolled, in pixels.
+    #[serde(default)]
+    pub code_scroll: Vec<f32>,
+    #[serde(default)]
+    pub code_front: bool,
+    #[serde(default)]
+    pub editor: EditorOpts,
     /// The editor greys in a prediction of the code that follows the caret, written by a connected agent.
     #[serde(default)]
     pub inline_suggest: bool,
@@ -109,23 +137,6 @@ impl State {
         self.daily.iter().filter(|(d, _)| *d == today).map(|(_, n)| n).sum()
     }
 
-    /// Whether an option carries the "requires usage credits" tag: the agent said so, or the user did.
-    pub fn needs_credits(&self, o: &v9_core::acp::ChoiceOption) -> bool {
-        o.credits || self.credit_models.iter().any(|m| m.eq_ignore_ascii_case(&o.value) || m.eq_ignore_ascii_case(&o.name))
-    }
-
-    /// Turns the mark on or off for a model, by its id.
-    pub fn set_credit_model(&mut self, value: &str, name: &str, on: bool) {
-        let hit = |m: &String| m.eq_ignore_ascii_case(value) || m.eq_ignore_ascii_case(name);
-        if on {
-            if !self.credit_models.iter().any(hit) {
-                self.credit_models.push(value.to_string());
-            }
-        } else {
-            self.credit_models.retain(|m| !hit(m));
-        }
-    }
-
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
@@ -140,6 +151,15 @@ impl State {
             ..Default::default()
         });
         self.selected = Some(id.clone());
+        id
+    }
+
+    /// The thread of the start page (see `Thread::start`), on screen.
+    pub fn new_start_thread(&mut self, connection: &str, project: Option<&str>) -> String {
+        let id = self.new_thread(connection, project);
+        if let Some(t) = self.thread_mut(&id) {
+            t.start = true;
+        }
         id
     }
 
@@ -253,6 +273,15 @@ impl State {
     }
 
     /// Adds the user's message; the first one names the thread.
+    /// An interrupted turn goes on after a reconnect: the thread is busy again, but nothing is added to the
+    /// conversation and the turn keeps its start, so what the agent does next follows what was already shown.
+    pub fn resume_turn(&mut self, thread: &str) {
+        let Some(t) = self.thread_mut(thread) else { return };
+        t.suggestion = None;
+        t.busy = true;
+        t.turn_started.get_or_insert_with(std::time::Instant::now);
+    }
+
     pub fn push_user(&mut self, thread: &str, text: &str) {
         let Some(t) = self.thread_mut(thread) else { return };
         if t.items.iter().all(|i| !matches!(i, Item::User(_))) {

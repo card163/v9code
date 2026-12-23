@@ -10,7 +10,13 @@ pub fn default_path() -> PathBuf {
 }
 
 pub fn load(path: &Path) -> State {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(State::fresh)
+    let mut state: State = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(State::fresh);
+    // a start page's thread that was left empty (the app quit on it) is not a conversation
+    state.threads.retain(|t| !(t.start && t.items.is_empty()));
+    if state.selected.as_ref().is_some_and(|s| state.thread(s).is_none()) {
+        state.selected = state.threads.last().map(|t| t.id.clone());
+    }
+    state
 }
 
 /// Writes are serialised, so a slow one never overtakes a newer one.

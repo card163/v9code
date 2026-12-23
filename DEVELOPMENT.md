@@ -29,6 +29,8 @@ docs 与规范    README.md（产品与用法）、DEVELOPMENT.md（本文）
 
 界面层可以依赖逻辑层，反过来不行。
 
+带外框的文本输入框一律用 `theme::input(ui, egui::TextEdit::…)` 添加（所有输入框共用同一圈静态描边和 `INPUT_MARGIN` 内边距；自己要不同内边距的用 `theme::input_with`）；自己画外框、`TextEdit` 用 `.frame(…)` 去掉外框的除外。`theme::tests` 里有一条测试扫描源码，直接 `ui.add(egui::TextEdit::…)` 且没有 `.frame(` 的会让测试失败。
+
 ### `ui/` 目录
 
 `ui/mod.rs`（约 580 行）只放 `App`/`Action` 等核心类型、构造和帧循环（`eframe::App`），以及模块声明与重导出。其余按职责分文件：
@@ -58,7 +60,7 @@ docs 与规范    README.md（产品与用法）、DEVELOPMENT.md（本文）
 
 ### `code/` 目录（代码模式）
 
-`code/mod.rs` 放 `CodeView` 的定义与标签页基本操作，并 `pub use` 对外接口；`files`（目录与文件图标）、`openfile`（打开的文件）、`lang`（语言与语法扫描）、`render`（文本到布局）、`explorer`（文件树）、`tabs`（标签栏）、`editor`（编辑器）、`fileops`（新建/重命名/删除等）、`tests`。
+`code/mod.rs` 放 `CodeView` 的定义与标签页基本操作，并 `pub use` 对外接口；`files`（目录与文件图标）、`openfile`（打开的文件）、`lang`（语言与语法扫描）、`scopes`（块结构：粘性滚动用的作用域、缩进线用的缩进、连续两行以上的 import 区、`#region` / `#endregion` 注释（含 `// region:`、`#pragma region`、`<editor-fold>`；区域也是一种作用域，粘性滚动和面包屑都能看到）、多行块注释的折叠范围，以及「按层级折叠」；不引用 `egui`）、`brackets`（括号配对：按深度着色、光标处的配对框；不引用 `egui`）、`search`（项目内查找替换：遍历文件、各级 `.gitignore`（通配符、`**`、取反）、文件过滤、正则/全词/大小写匹配、保留大小写的替换；用 `regex` 库；不引用 `egui`）、`searchview`（侧栏的搜索面板，样式照 VS Code：开关在输入框内、替换行、文件过滤、带数量的文件行、替换预览）、`gitdiff`（和 git 暂存区版本的逐行差异：新增/修改/删除，边栏竖条和概览标尺用；不引用 `egui`。版本由 `scm::index_text` 在后台线程里用 `git show :./文件` 取，每 5 秒更新一次）、`watch`（和磁盘保持同步：每秒用 `stat` 看一次资源管理器里列过的目录和打开的文件，不起监听线程；目录变了就丢掉列表缓存重读，文件变了就重读或在标签页上提示；不引用外部库）、`symbols`（符号：类、函数、方法、markdown 标题、JSON/YAML 键、TOML 表及其嵌套，单行声明也算，面包屑用；不引用 `egui`）、`folds`（折叠：哪些块折叠了，以及折叠后行与行位置的换算、折叠行的指纹；不引用 `egui`。折叠按文件路径记在 `State::code_folds`，每项是开头行号加该行去掉缩进后的文本指纹，打开文件时只恢复指纹仍对得上的块，最多记 200 个文件；`CodeView::fold_memory` 与之同步，窗口每帧末尾写回 `State`。打开的标签页、各自光标、前台标签存在 `State::code_tabs/code_active/code_front`，设置页的四个开关存在 `State::editor`（`EditorOpts`），启动时由 `CodeView::restore_tabs` 恢复，`App::take_code_folds` 每帧同步）、`render`（文本到布局）、`explorer`（文件树）、`tabs`（标签栏）、`editor`（编辑器）、`fileops`（新建/重命名/删除等）、`tests`。
 
 借用技巧：方法里需要“当前文件 + 视图其他字段”时，用 `let file = &mut self.tabs[self.active];` 只借 `tabs` 字段，而不要把文件作为参数传给 `&mut self` 方法；帧内各段共享的局部变量收进一个小结构体（见 `code/editor.rs` 的 `EditorFrame`）。
 

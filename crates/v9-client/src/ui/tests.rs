@@ -43,10 +43,10 @@ fn notification_opens_its_own_chat() {
 #[test]
 fn notification_for_missing_chat_preserves_selection() {
     let (mut app, ctx, id) = chat_app(1, false);
-    app.state.scm_mode = true;
+    app.state.code_mode = true;
     app.open_notice(&ctx, "deleted".into());
     assert_eq!(app.state.selected.as_ref(), Some(&id));
-    assert!(app.state.scm_mode);
+    assert!(app.state.code_mode);
 }
 
 /// An app with one thread of `turns` question/answer pairs, selected, and the window to draw it in.
@@ -720,4 +720,339 @@ fn documents_become_chips_not_text() {
     assert_eq!(app.draft.files, vec![f]);
     assert!(app.draft.text.is_empty());
     assert!(app.paste_error.is_none());
+}
+
+#[test]
+fn an_attached_file_shows_as_a_card_and_its_name_is_not_text() {
+    let (mut app, ctx, id) = chat_app(0, false);
+    let file = std::env::temp_dir().join(format!("v9-card-{}.docx", std::process::id()));
+    std::fs::write(&file, vec![0u8; 2048]).unwrap();
+    let text = format!("{}\nstamp it", crate::runtime::attachments::mark(&file));
+    app.state.thread_mut(&id).unwrap().items.push(Item::User(text.clone()));
+    let mut w = Window { time: 0.0 };
+    w.settle(&mut app, &ctx, 8);
+    // laid out without trouble, and the file line is no text of the bubble
+    let out = w.frame(&mut app, &ctx, vec![]);
+    let drawn: String = out.shapes.iter().filter_map(|s| if let egui::epaint::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>().join("\n");
+    assert!(drawn.contains("stamp it") && drawn.contains(file.file_name().unwrap().to_str().unwrap()), "{drawn}");
+    assert!(!drawn.contains('\u{1}'), "the marker is never drawn");
+    assert!(drawn.contains("DOCX"), "the card says what it is: {drawn}");
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn open_to_the_side_shows_the_file_in_the_side_pane() {
+    let (mut app, ctx, id) = chat_app(1, false);
+    app.state.selected = Some(id);
+    let file = std::env::temp_dir().join(format!("v9-side-{}.txt", std::process::id()));
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    app.on_file_cmd(file_menu::FileCmd::OpenSide(file.clone()));
+    assert!(app.pane_open && app.file_open && app.active == Pane::File);
+    let shown = app.side_file.as_ref().unwrap();
+    assert_eq!(shown.name, file.file_name().unwrap().to_string_lossy());
+    // text and code go to the editor (coloured, editable), kept as one of its tabs
+    assert!(matches!(shown.body, side_file::Body::Code));
+    assert_eq!(app.code.tabs.last().map(|t| t.path.clone()), Some(file.clone()));
+    assert!(!app.code.file_front, "the conversation stays in front in the code view");
+    // closing the tab lets the file go
+    app.close_tab(Pane::File);
+    assert!(!app.file_open && app.side_file.is_none());
+    // a picture is no code: it is shown as it is
+    let pic = std::env::temp_dir().join(format!("v9-side-{}.png", std::process::id()));
+    std::fs::write(&pic, b"not really a png").unwrap();
+    app.on_file_cmd(file_menu::FileCmd::OpenSide(pic.clone()));
+    assert!(matches!(app.side_file.as_ref().unwrap().body, side_file::Body::Image));
+    app.close_tab(Pane::File);
+    let _ = std::fs::remove_file(&pic);
+    // a picture of no picture format is not text: nothing to show, and it says so
+    let bin = std::env::temp_dir().join(format!("v9-side-{}.bin", std::process::id()));
+    std::fs::write(&bin, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    app.on_file_cmd(file_menu::FileCmd::OpenSide(bin.clone()));
+    assert!(matches!(app.side_file.as_ref().unwrap().body, side_file::Body::Nothing(_)));
+    let _ = (std::fs::remove_file(&file), std::fs::remove_file(&bin));
+    let _ = ctx;
+}
+
+#[test]
+fn refresh_reads_the_side_file_again_unless_it_has_unsaved_changes() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.selected = Some(id);
+    let file = std::env::temp_dir().join(format!("v9-refresh-{}.rs", std::process::id()));
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+    app.on_file_cmd(file_menu::FileCmd::OpenSide(file.clone()));
+    let text = |app: &App| app.code.tabs.iter().find(|t| t.path == file).unwrap().text.clone();
+    assert_eq!(text(&app), "fn a() {}\n");
+    // changed on the disk: refreshing shows it
+    std::fs::write(&file, "fn b() {}\n").unwrap();
+    assert!(app.code.reload(&file) && text(&app) == "fn b() {}\n");
+    // typed in the editor: refreshing would lose it, so it does not
+    app.code.tabs.iter_mut().find(|t| t.path == file).unwrap().text.push_str("// mine\n");
+    std::fs::write(&file, "fn c() {}\n").unwrap();
+    assert!(app.code.is_dirty(&file) && !app.code.reload(&file));
+    assert!(text(&app).contains("// mine"));
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn an_empty_project_opens_the_start_page_with_an_agent_behind_it() {
+    let (mut app, ctx, first) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p-new".into(), name: "PAP".into(), path: "/tmp/pap".into(), extra: vec![], pinned: false });
+    app.state.selected = Some(first.clone());
+    app.apply(Action::StartIn("p-new".into()));
+    app.tend_start_thread();
+    // a thread of its own, in that project, not one of the conversations
+    let start = app.state.selected.clone().unwrap();
+    assert_ne!(start, first);
+    let t = app.state.thread(&start).unwrap();
+    assert!(t.start && t.items.is_empty() && t.project.as_deref() == Some("p-new"));
+    // the page draws, with the greeting
+    let mut w = Window { time: 0.0 };
+    let out = w.frame(&mut app, &ctx, vec![]);
+    let drawn: String = out.shapes.iter().filter_map(|s| if let egui::epaint::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>().join("\n");
+    assert!(drawn.contains("What should we build?"), "{drawn}");
+    // asking again for another project keeps the one thread and moves it
+    app.state.projects.push(crate::model::Project { id: "p-two".into(), name: "PEP".into(), path: "/tmp/pep".into(), extra: vec![], pinned: false });
+    app.apply(Action::StartIn("p-two".into()));
+    app.tend_start_thread();
+    assert_eq!(app.state.threads.iter().filter(|t| t.start).count(), 1);
+    assert_eq!(app.state.thread(&start).unwrap().project.as_deref(), Some("p-two"));
+    // leaving without a word: the thread goes, and with it its agent
+    app.apply(Action::Select(first.clone()));
+    app.tend_start_thread();
+    assert!(app.state.thread(&start).is_none() && app.state.threads.iter().all(|t| !t.start));
+    assert_eq!(app.state.selected.as_deref(), Some(first.as_str()));
+    // the first message makes it a conversation, listed like the others
+    app.apply(Action::StartIn("p-new".into()));
+    app.tend_start_thread();
+    let start = app.state.selected.clone().unwrap();
+    app.draft.text = "hello".into();
+    app.apply(Action::Send(start.clone()));
+    app.tend_start_thread();
+    let t = app.state.thread(&start).expect("kept");
+    assert!(!t.start && !t.items.is_empty() && t.project.as_deref() == Some("p-new"));
+}
+
+#[test]
+fn a_new_project_opens_on_its_start_page_but_an_edited_one_does_not() {
+    let (mut app, _ctx, first) = chat_app(1, false);
+    app.state.selected = Some(first.clone());
+    app.add_paths = vec!["/tmp/brand-new/".into()];
+    app.add_project = crate::model::Project::default();
+    app.save_project(None);
+    let pid = app.state.projects.last().unwrap().id.clone();
+    assert_eq!(app.state.projects.last().unwrap().name, "brand-new");
+    app.tend_start_thread();
+    let on_screen = app.state.thread(app.state.selected.as_ref().unwrap()).unwrap();
+    assert!(on_screen.start && on_screen.project.as_deref() == Some(pid.as_str()));
+    // saving changes to it is not a reason to leave what the user is doing
+    app.apply(Action::Select(first.clone()));
+    app.tend_start_thread();
+    app.add_paths = vec!["/tmp/brand-new".into(), "/tmp/another".into()];
+    app.add_project = app.state.project(&pid).unwrap().clone();
+    app.save_project(Some(pid.clone()));
+    app.tend_start_thread();
+    assert_eq!(app.state.selected.as_deref(), Some(first.as_str()));
+    assert!(app.state.threads.iter().all(|t| !t.start));
+    // from the code view, adding a project does not pull the window out of it
+    app.state.code_mode = true;
+    app.add_paths = vec!["/tmp/in-code".into()];
+    app.add_project = crate::model::Project::default();
+    app.save_project(None);
+    app.tend_start_thread();
+    assert!(app.state.code_mode && app.state.threads.iter().all(|t| !t.start));
+}
+
+#[test]
+fn the_outline_takes_the_view_to_a_message_of_the_user() {
+    let (mut app, ctx, id) = chat_app(200, false);
+    let mut w = Window { time: 0.0 };
+    w.settle(&mut app, &ctx, 40);
+    assert!(at_end(&app), "a conversation opens at its end");
+    // every message of the user has a place
+    assert_eq!(app.chat_marks.0, id);
+    let users: Vec<usize> = app.state.thread(&id).unwrap().items.iter().enumerate().filter(|(_, i)| matches!(i, Item::User(_))).map(|(n, _)| n).collect();
+    assert_eq!(app.chat_marks.1.len(), users.len());
+    assert!(app.chat_marks.1.windows(2).all(|p| p[0].1 < p[1].1), "in order, top to bottom");
+    // asked to go to the 20th: the view is put at it, and stays there
+    let target = users[20];
+    app.jump_to = Some((id.clone(), target, 8));
+    for _ in 0..16 {
+        w.frame(&mut app, &ctx, vec![]);
+    }
+    let (_, y) = app.chat_marks.1.iter().copied().find(|(i, _)| *i == target).unwrap();
+    let v = app.chat_view.as_ref().unwrap();
+    assert!(!at_end(&app));
+    assert!((v.offset - (y - 12.0)).abs() < 4.0, "the message is at the top of the view: offset {} for a message at {y}", v.offset);
+    assert!(app.jump_to.is_none(), "and the jump is done");
+}
+
+#[test]
+fn the_folds_of_the_editor_are_loaded_at_start_and_saved_with_the_state() {
+    let path = std::env::temp_dir().join(format!("v9-folds-{}-{}.json", std::process::id(), crate::model::new_id()));
+    let saved = State { language: "en".into(), code_folds: vec![("/p/a.rs".into(), vec![(3, 99)])], ..Default::default() };
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut app = App::new(egui::Context::default(), path.clone());
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(app.code.fold_memory, saved.code_folds);
+    // nothing changed: nothing to save
+    app.dirty = false;
+    app.take_code_folds();
+    assert!(!app.dirty);
+    app.code.fold_memory.push(("/p/b.rs".into(), vec![(1, 2)]));
+    app.code.fold_memory_dirty = true;
+    app.take_code_folds();
+    assert!(app.dirty && !app.code.fold_memory_dirty);
+    assert_eq!(app.state.code_folds.len(), 2);
+}
+
+#[test]
+fn the_open_files_and_switches_travel_through_the_state() {
+    let path = std::env::temp_dir().join(format!("v9-tabs-{}-{}.json", std::process::id(), crate::model::new_id()));
+    let file = std::env::temp_dir().join(format!("v9-tabs-{}-{}.rs", std::process::id(), crate::model::new_id()));
+    std::fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
+    let saved = State {
+        language: "en".into(),
+        code_tabs: vec![(file.to_string_lossy().into_owned(), 12)],
+        code_front: true,
+        editor: crate::model::EditorOpts { minimap: false, ..Default::default() },
+        ..Default::default()
+    };
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut app = App::new(egui::Context::default(), path.clone());
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(app.code.tabs.len(), 1);
+    assert!(app.code.file_front && !app.code.opts.minimap && app.code.opts.sticky_scroll);
+    // a file opened or a switch changed is carried into the state, and a caret that only moved waits
+    app.dirty = false;
+    app.take_code_folds();
+    assert!(!app.dirty);
+    app.code.tabs[0].caret_at = 3;
+    app.take_code_folds();
+    assert!(!app.dirty && app.state.code_tabs[0].1 == 3);
+    app.code.file_front = false;
+    app.take_code_folds();
+    assert!(app.dirty && !app.state.code_front);
+    app.state.editor.sticky_scroll = false;
+    app.take_code_folds();
+    assert!(!app.code.opts.sticky_scroll);
+    let old = serde_json::to_value(State::default()).unwrap();
+    let mut old = old;
+    for k in ["code_tabs", "code_active", "code_scroll", "code_front", "editor"] {
+        old.as_object_mut().unwrap().remove(k);
+    }
+    let loaded: State = serde_json::from_value(old).unwrap();
+    assert!(loaded.code_tabs.is_empty() && loaded.editor == crate::model::EditorOpts::default());
+    std::fs::remove_file(file).ok();
+}
+
+fn piece(first: usize, last: usize) -> crate::code::ToChat {
+    crate::code::ToChat { path: "/work/proj/src/a.rs".into(), name: "a.rs".into(), lang: "Rust".into(), first, last, text: "fn a() {}\n".into() }
+}
+
+#[test]
+fn adding_code_to_the_chat_brings_the_conversation_to_the_front() {
+    let (mut app, ctx, _) = chat_app(1, false);
+    let file = std::env::temp_dir().join(format!("v9-tochat-{}-{}.rs", std::process::id(), crate::model::new_id()));
+    std::fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
+    app.state.code_mode = true;
+    app.code.open(&file);
+    assert!(app.code.file_front);
+    app.draft.text = "look at this".into();
+    app.code.to_chat = Some(piece(1, 1));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() }, |ui| {
+        let mut actions = Vec::new();
+        app.code_panel(ui, &mut actions);
+    });
+    out.textures_delta.clear();
+    assert!(!app.code.file_front, "the conversation is in front");
+    // the code is a chip, not text in the box
+    assert_eq!(app.draft.text, "look at this");
+    assert_eq!(app.draft.snippets, vec![piece(1, 1)]);
+    assert!(app.focus_box, "the message box takes the keyboard");
+    assert!(app.code.to_chat.is_none());
+    std::fs::remove_file(file).ok();
+}
+
+#[test]
+fn a_piece_of_code_is_a_chip_with_its_lines_and_goes_with_the_message_as_a_block() {
+    let (mut app, ctx, id) = chat_app(0, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "p".into(), path: "/work/proj".into(), ..Default::default() });
+    app.insert_code_into_chat(piece(29, 31));
+    app.insert_code_into_chat(piece(29, 31));
+    app.insert_code_into_chat(piece(5, 5));
+    assert_eq!(app.draft.snippets.len(), 2, "the same lines once");
+    // the chips: the name and the lines, as the box shows them
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 4);
+    let out = window.frame(&mut app, &ctx, vec![]);
+    let texts: Vec<String> = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+        _ => None,
+    }).collect();
+    assert!(texts.iter().any(|t| t == ":29-31") && texts.iter().any(|t| t == ":5") && texts.iter().filter(|t| *t == "a.rs").count() >= 2, "{texts:?}");
+    // sent: the message carries the piece; the agent gets where it is and the code, then what is asked
+    app.draft.snippets.remove(1);
+    app.draft.text = "what does it do?".into();
+    app.send(&id);
+    let sent = app.state.thread(&id).unwrap().items.iter().rev().find_map(|i| match i {
+        crate::model::Item::User(t) => Some(t.clone()),
+        _ => None,
+    }).unwrap();
+    assert_eq!(crate::runtime::attachments::expand_code(&sent), "src/a.rs:29-31\n```rust\nfn a() {}\n```\nwhat does it do?");
+    assert_eq!(crate::runtime::attachments::strip(&sent), "what does it do?");
+    assert_eq!(crate::runtime::attachments::snippets(&sent).len(), 1);
+    assert!(app.draft.snippets.is_empty() && app.draft.text.is_empty());
+    // a piece alone is a message
+    app.insert_code_into_chat(piece(1, 2));
+    assert_eq!(app.snippet_of(&app.draft.snippets[0].clone()).fenced(), "src/a.rs:1-2\n```rust\nfn a() {}\n```");
+}
+
+#[test]
+fn a_message_with_code_shows_a_chip_and_the_code_opens_on_a_click() {
+    let (mut app, ctx, id) = chat_app(0, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "p".into(), path: "/work/proj".into(), ..Default::default() });
+    app.insert_code_into_chat(piece(29, 31));
+    app.draft.text = "what does it do?".into();
+    app.send(&id);
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 4);
+    let texts = |out: &egui::FullOutput| -> Vec<(String, egui::Pos2)> {
+        out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos)),
+            _ => None,
+        }).collect()
+    };
+    let out = window.frame(&mut app, &ctx, vec![]);
+    let shown = texts(&out);
+    // the chip: the name and the lines; the question in the bubble; no code, no marks
+    let chip = shown.iter().find(|t| t.0 == ":29-31").expect("a chip with the lines").1;
+    assert!(shown.iter().any(|t| t.0 == "what does it do?"));
+    assert!(!shown.iter().any(|t| t.0.contains("fn a()") || t.0.contains('\u{2}')), "{shown:?}");
+    // a click on it opens the code, a second one closes it
+    let at = chip + egui::vec2(10.0, 8.0);
+    let click = |window: &mut Window, app: &mut App| {
+        window.frame(app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        window.frame(app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        window.frame(app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        let out = window.frame(app, &ctx, vec![]);
+        texts(&out)
+    };
+    let opened = click(&mut window, &mut app);
+    assert!(opened.iter().any(|t| t.0.contains("fn a()")), "{opened:?}");
+    assert!(opened.iter().any(|t| t.0 == "src/a.rs:29-31"));
+    let closed = click(&mut window, &mut app);
+    assert!(!closed.iter().any(|t| t.0.contains("fn a()")));
+}
+
+#[test]
+fn a_message_is_edited_with_its_chips_back_in_the_box() {
+    let (mut app, _ctx, _id) = chat_app(0, false);
+    app.insert_code_into_chat(piece(3, 4));
+    let mark = app.snippet_of(&app.draft.snippets[0].clone()).mark();
+    app.draft.snippets.clear();
+    let text = format!("{mark}\nexplain");
+    let back = App::snippets_of_text(&text);
+    // the code comes back without the line end it was cut at
+    assert_eq!(back, vec![crate::code::ToChat { text: "fn a() {}".into(), ..piece(3, 4) }]);
+    assert_eq!(crate::runtime::attachments::strip(&text), "explain");
 }

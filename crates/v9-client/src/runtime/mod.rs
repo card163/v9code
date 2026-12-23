@@ -50,6 +50,8 @@ pub enum Cmd {
     /// `None` declines (cancels) the request.
     Answer { thread: String, req: String, option: Option<String> },
     Close { thread: String },
+    /// The thread was deleted: the proxy removes what its agent kept of the session (`v9/forget_session`), then the connection closes.
+    Forget { thread: String },
     /// Refreshes the checkpoint list.
     Checkpoints { thread: String },
     CreateCheckpoint { thread: String, label: String },
@@ -64,6 +66,8 @@ pub enum Cmd {
     Fetch { thread: String, path: String },
     /// Connects, initializes and reports who answered, without opening a session.
     Probe { connection: String, link: ProxyLink },
+    /// Asks the proxy for the history of its memory (`host` identifies the server).
+    Stats { host: String, link: ProxyLink },
     /// Asks the proxy which agents it offers (the form's address and token, `key` identifies the ask).
     ListAgents { key: String, link: ProxyLink },
     /// Changes the permission mode or the model of the session.
@@ -82,12 +86,15 @@ pub enum Out {
     Question { thread: String, question: String, options: Vec<String>, reply: tokio::sync::oneshot::Sender<String> },
     Event(Event),
     Probe { connection: String, result: Result<String, String> },
+    /// A proxy's memory history: unix seconds, process KiB, service MiB, connections, agents.
+    Stats { host: String, result: Result<Vec<[u64; 5]>, String> },
     /// The agents a proxy offers and its default one.
     Agents { key: String, result: Result<(Vec<String>, Option<String>), String> },
 }
 
 enum ThreadCmd {
     Ext(Cmd),
+    Forget,
     Prompt(String, Vec<acp::Image>),
     Cancel,
     Answer(String, Option<String>),

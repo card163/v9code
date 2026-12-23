@@ -38,7 +38,7 @@ impl CodeView {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 ui.label(trf(if path.is_dir() { "Delete {} and everything in it? This cannot be undone." } else { "Delete {}? This cannot be undone." }, &[&name]));
             } else {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.op_text).desired_width(f32::INFINITY).hint_text(tr("Name")));
+                let r = crate::theme::input(ui, egui::TextEdit::singleline(&mut self.op_text).desired_width(f32::INFINITY).hint_text(tr("Name")));
                 if self.op_focus {
                     r.request_focus();
                     self.op_focus = false;

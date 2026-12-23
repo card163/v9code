@@ -92,28 +92,6 @@ fn context_growth_is_counted_per_thread_and_per_day() {
 }
 
 #[test]
-fn the_user_can_mark_models_that_need_credits() {
-    use v9_core::acp::{parse_choices, ChoiceOption};
-    let (mut s, id) = state();
-    let opt = |v: &str, n: &str, credits| ChoiceOption { value: v.into(), name: n.into(), description: String::new(), credits };
-    assert!(!s.needs_credits(&opt("fable", "Fable 5.2", false)));
-    s.set_credit_model("fable", "Fable 5.2", true);
-    s.set_credit_model("fable", "Fable 5.2", true);
-    assert_eq!(s.credit_models, vec!["fable"]);
-    assert!(s.needs_credits(&opt("fable", "Fable 5.2", false)));
-    assert!(s.needs_credits(&opt("FABLE", "x", false)), "matches the id in any case");
-    s.set_credit_model("Haiku 5.5", "Haiku 5.5", true);
-    assert!(s.needs_credits(&opt("haiku", "haiku 5.5", false)), "a name typed by hand matches the name in any case");
-    assert!(s.needs_credits(&opt("x", "X", true)), "the agent's own mark counts");
-    s.set_credit_model("fable", "Fable 5.2", false);
-    assert_eq!(s.credit_models, vec!["Haiku 5.5"]);
-    let offered = parse_choices(&serde_json::json!({"configOptions": [{"id": "model", "category": "model", "currentValue": "a", "options": [{"value": "a", "name": "A"}]}]}));
-    s.apply(Event::Choices { thread: id.clone(), choices: offered.clone() });
-    s.apply(Event::Choices { thread: id, choices: offered });
-    assert_eq!(s.seen_models, vec![("a".to_string(), "A".to_string())]);
-}
-
-#[test]
 fn choices_follow_the_agent() {
     use v9_core::acp::{parse_choices, Update};
     let (mut s, id) = state();
@@ -318,4 +296,17 @@ fn compacting_carries_only_the_summary() {
     assert!(t.carry.as_deref().unwrap().ends_with("the summary") && !t.carry.as_deref().unwrap().contains("first"));
     assert!(t.session.is_none() && !t.live);
     assert!(matches!(t.items.last(), Some(Item::Notice(_))));
+}
+
+#[test]
+fn resuming_an_interrupted_turn_adds_no_message_and_keeps_its_start() {
+    let (mut s, id) = state();
+    s.push_user(&id, "do it");
+    let started = s.thread(&id).unwrap().turn_started;
+    s.thread_mut(&id).unwrap().busy = false; // the connection dropped
+    s.resume_turn(&id);
+    let t = s.thread(&id).unwrap();
+    assert!(t.busy);
+    assert_eq!(t.items.len(), 1);
+    assert_eq!(t.turn_started, started);
 }

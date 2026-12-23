@@ -64,6 +64,28 @@ pub async fn connect_ws(link: &ProxyLink) -> Result<Lines, String> {
     Ok(Lines { tx: out_tx, rx: in_rx })
 }
 
+/// The memory history a proxy keeps (`?stats=1`): one message, no agent started. An older proxy
+/// ignores the parameter and starts its agent, so this gives up on anything but a quick answer.
+pub async fn fetch_stats(link: &ProxyLink) -> Result<serde_json::Value, String> {
+    let url = format!("{}&stats=1", link.url()?);
+    let ask = async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(connect_error)?;
+        let reply = loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => break t.to_string(),
+                Some(Ok(Message::Close(_))) | None => return Err("the proxy sent no history".to_string()),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.to_string()),
+            }
+        };
+        let _ = ws.close(None).await;
+        serde_json::from_str::<serde_json::Value>(&reply).map_err(|_| "not a history".to_string())
+    };
+    let v = tokio::time::timeout(std::time::Duration::from_secs(10), ask).await.map_err(|_| "timed out".to_string())??;
+    // an older proxy answers with its own protocol messages instead
+    v.get("samples").is_some().then_some(v).ok_or_else(|| "this proxy does not keep a history yet".to_string())
+}
+
 pub struct Spawn<'a> {
     pub program: &'a str,
     pub args: &'a [String],

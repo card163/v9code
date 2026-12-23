@@ -2,6 +2,45 @@
 
 use super::*;
 
+/// What the sidebar knows of each project's uncommitted files. Asking runs git, so it happens on a
+/// thread, every few seconds (sooner for the project under the pointer).
+pub(super) struct SourceCounts {
+    counts: HashMap<String, usize>,
+    asked: HashMap<String, Instant>,
+    tx: std::sync::mpsc::Sender<(String, usize)>,
+    rx: std::sync::mpsc::Receiver<(String, usize)>,
+}
+
+impl Default for SourceCounts {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self { counts: HashMap::new(), asked: HashMap::new(), tx, rx }
+    }
+}
+
+impl SourceCounts {
+    fn take_answers(&mut self) {
+        while let Ok((id, n)) = self.rx.try_recv() {
+            self.counts.insert(id, n);
+        }
+    }
+
+    /// The count known for a project; asks again when it is old (sooner under the pointer).
+    fn get(&mut self, ctx: &egui::Context, id: &str, dirs: Vec<std::path::PathBuf>, hovered: bool) -> usize {
+        let every = Duration::from_secs(if hovered { 3 } else { 10 });
+        ctx.request_repaint_after(every);
+        if self.asked.get(id).is_none_or(|t| t.elapsed() >= every) {
+            self.asked.insert(id.to_string(), Instant::now());
+            let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), id.to_string());
+            std::thread::spawn(move || {
+                let _ = tx.send((id, crate::scm::count_changes(&dirs)));
+                ctx.request_repaint();
+            });
+        }
+        self.counts.get(id).copied().unwrap_or(0)
+    }
+}
+
 impl App {
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         if !self.sidebar_open {
@@ -10,7 +49,7 @@ impl App {
         let p = theme::pal(ui);
         let frame = egui::Frame::new().fill(p.side).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: ((BAR_HEIGHT - icons::LABELLED_ROW_HEIGHT) / 2.0) as i8 });
         let screen_w = ui.ctx().content_rect().width();
-        let pane_w = if self.pane_open && !self.state.code_mode && !self.state.scm_mode && !self.pane_max { self.pane_w } else { 0.0 };
+        let pane_w = if self.pane_open && !self.state.code_mode && !self.pane_max { self.pane_w } else { 0.0 };
         let max_w = (screen_w - CENTER_MIN - pane_w).clamp(SIDE_MIN + 10.0, 520.0);
         let sidebar_resp = egui::Panel::left(("sidebar", self.side_gen)).resizable(true).default_size(310.0).size_range(SIDE_MIN - 80.0..=max_w).frame(frame).show(ui, |ui| {
             // the sidebar runs up to the top of the window: its top strip holds the window controls
@@ -20,10 +59,6 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.mode_tabs(ui, &p));
             });
             ui.add_space(6.0);
-            if self.state.scm_mode {
-                self.code_sidebar(ui, &p);
-                return;
-            }
             let has_connection = self.connection_for_new().is_some();
             self.new_thread_row(ui, actions, &p, has_connection);
             ui.add_space(6.0);
@@ -58,7 +93,7 @@ impl App {
 
     /// The thread search box, with a cross that clears it.
     fn search_box(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let search = ui.add(egui::TextEdit::singleline(&mut self.draft.search).hint_text(tr("Search threads")).desired_width(f32::INFINITY).margin(Margin { left: 32, right: 28, top: 7, bottom: 7 }));
+        let search = crate::theme::input_with(ui, egui::TextEdit::singleline(&mut self.draft.search).hint_text(tr("Search threads")).desired_width(f32::INFINITY), Margin { left: 32, right: 28, top: 8, bottom: 8 });
         icons::paint(ui.painter(), Icon::Search, egui::Rect::from_center_size(egui::pos2(search.rect.left() + 17.0, search.rect.center().y), egui::vec2(16.0, 16.0)), p.weak);
         if !self.draft.search.is_empty() {
             let x = egui::Rect::from_center_size(egui::pos2(search.rect.right() - 16.0, search.rect.center().y), egui::vec2(20.0, 20.0));
@@ -99,6 +134,7 @@ impl App {
         if r.clicked() {
             self.adding_project = true;
         }
+        self.source_counts.take_answers();
         let mut projects: Vec<(String, String, bool)> = self.state.projects.iter().map(|p| (p.id.clone(), p.name.clone(), p.pinned)).collect();
         projects.sort_by_key(|p| !p.2); // pinned first, otherwise as added
         fold.show_body_unindented(ui, |ui| {
@@ -115,13 +151,41 @@ impl App {
                     ui.painter().rect_filled(row, 8.0, p.bubble.gamma_multiply(0.55));
                 }
                 if resp.clicked() {
-                    open.toggle(ui);
+                    // a project with no conversation has nothing to unfold: it opens the start page instead
+                    if self.state.threads.iter().any(|t| t.project.as_deref() == Some(id.as_str())) {
+                        open.toggle(ui);
+                    } else {
+                        actions.push(Action::StartIn(id.clone()));
+                    }
                 }
                 let is_open = open.is_open();
                 let icon = if is_open { Icon::FolderOpen } else { Icon::Folder };
                 icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(row.left() + 18.0, row.center().y), egui::vec2(18.0, 18.0)), p.weak);
                 ui.painter().text(egui::pos2(row.left() + 40.0, row.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(15.0), p.text);
                 // hovering the row reveals a + that starts a thread in this project
+                // the count of changed files: always known, so its badge stays on while there are some
+                let dirs: Vec<std::path::PathBuf> = self.state.project(&id).map(|pr| pr.roots().into_iter().map(std::path::PathBuf::from).collect()).unwrap_or_default();
+                let hovered = ui.rect_contains_pointer(row);
+                let changes = self.source_counts.get(ui.ctx(), &id, dirs, hovered);
+                if hovered || changes > 0 {
+                    // source control of the project, in the side pane, beside the +
+                    let g = egui::Rect::from_center_size(egui::pos2(row.right() - if has_connection { 42.0 } else { 14.0 }, row.center().y), egui::vec2(22.0, 22.0));
+                    let r = ui.interact(g, ui.make_persistent_id(("group_source", &pid)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Source control"));
+                    if r.hovered() {
+                        ui.painter().rect_filled(g, 6.0, p.bubble);
+                    }
+                    icons::paint(ui.painter(), Icon::Branch, egui::Rect::from_center_size(g.center(), egui::vec2(15.0, 15.0)), if r.hovered() { p.text } else { p.weak });
+                    if changes > 0 {
+                        let text = changes.min(99).to_string();
+                        let w = 8.0 + 5.5 * text.len() as f32;
+                        let badge = egui::Rect::from_center_size(g.right_top() + egui::vec2(-1.0, 4.0), egui::vec2(w, 12.0));
+                        ui.painter().rect_filled(badge, 6.0, p.badge);
+                        ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(9.0), egui::Color32::WHITE);
+                    }
+                    if r.clicked() {
+                        actions.push(Action::OpenSource(id.clone()));
+                    }
+                }
                 if has_connection && ui.rect_contains_pointer(row) {
                     let b = egui::Rect::from_center_size(egui::pos2(row.right() - 14.0, row.center().y), egui::vec2(22.0, 22.0));
                     let r = ui.interact(b, ui.make_persistent_id(("group_add", &pid)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("New thread"));
@@ -188,7 +252,7 @@ impl App {
             if ring.hovered() {
                 ui.painter().rect_filled(spot, 8.0, p.bubble);
             }
-            ring_gauge(ui.painter(), spot.center(), frac, if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.accent }, p.line);
+            ring_gauge(ui.painter(), spot.center(), frac, if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.gauge }, p.gauge_track);
             if ring.clicked() {
                 self.settings_page = SETTINGS_PAGES.iter().position(|pg| pg.title == "Usage").unwrap_or(0);
                 self.settings_open = true;
@@ -245,20 +309,37 @@ impl App {
         }
     }
 
-    /// The project and its files (the explorer in code mode, the changes list in source control).
+    /// The project and its files: the explorer in code mode.
     fn code_sidebar(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let project = self.code_project();
-        let scm = self.state.scm_mode;
         ui.horizontal(|ui| {
             ui.set_height(30.0);
             ui.spacing_mut().item_spacing.x = 3.0;
-            ui.label(RichText::new(if scm { tr("Source control") } else { tr("Explorer") }).size(14.0).bold().color(p.weak));
+            let searching = self.code.search_open();
+            ui.label(RichText::new(if searching { tr("Search") } else { tr("Explorer") }).size(14.0).bold().color(p.weak));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Search, tr("Find in files"), searching, p).clicked() {
+                    self.code.set_search_open(!searching);
+                }
+                if searching {
+                    // right to left: re-run, clear, collapse all
+                    if icons::button(ui, Icon::Refresh, tr("Refresh"), false, p).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.code.search_rerun(&ctx);
+                    }
+                    if icons::button(ui, Icon::Close, tr("Clear results"), false, p).clicked() {
+                        self.code.search_clear();
+                    }
+                    if icons::button(ui, Icon::Shrink, tr("Collapse all"), false, p).clicked() {
+                        self.code.search_fold_all();
+                    }
+                    return;
+                }
                 if icons::button(ui, Icon::Refresh, tr("Refresh"), false, p).clicked() {
                     self.code.refresh();
                     self.scm.refresh();
                 }
-                if let (false, Some(pr)) = (scm, &project) {
+                if let Some(pr) = &project {
                     let root = std::path::PathBuf::from(&pr.path);
                     if icons::button(ui, Icon::FolderPlus, tr("New folder"), false, p).clicked() {
                         self.code.begin(crate::code::FileOp::NewDir(root.clone()));
@@ -270,6 +351,20 @@ impl App {
             });
         });
         ui.add_space(4.0);
+        // Cmd+Shift+F, and the search panel in the place of the tree
+        self.code.search_key(ui);
+        if self.code.search_open() {
+            match &project {
+                Some(pr) => {
+                    let roots: Vec<std::path::PathBuf> = pr.roots().into_iter().map(std::path::PathBuf::from).collect();
+                    self.code.search_panel(ui, &roots, p);
+                }
+                None => {
+                    ui.label(RichText::new(tr("Add a project to browse its files.")).color(p.weak));
+                }
+            }
+            return;
+        }
         // which project's folder
         let name = project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| tr("No project").to_string());
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
@@ -326,16 +421,6 @@ impl App {
         ui.add_space(8.0);
         self.scm.set_dirs(project.as_ref().map(|pr| pr.roots().into_iter().map(std::path::PathBuf::from).collect()).unwrap_or_default());
         match &project {
-            Some(_) if scm => {
-                let h = (ui.available_height() - BAR_HEIGHT).max(60.0);
-                ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| self.scm.sidebar(ui, p));
-                if let Some(f) = self.scm.open_request.take() {
-                    self.code.open(&f);
-                    self.state.scm_mode = false;
-                    self.state.code_mode = true;
-                    self.dirty = true;
-                }
-            }
             Some(pr) => {
                 let roots: Vec<std::path::PathBuf> = pr.roots().into_iter().map(std::path::PathBuf::from).collect();
                 let ctx = ui.ctx().clone();
@@ -347,21 +432,6 @@ impl App {
                 ui.label(RichText::new(tr("Add a project to browse its files.")).color(p.weak));
             }
         }
-        if !scm {
-            return;
-        }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            if icons::labelled_row(ui, Icon::Gear, tr("Settings"), p).on_hover_text(tr("Settings (Cmd+,)")).clicked() {
-                self.settings_open = true;
-            }
-        });
-    }
-
-    /// Source control, centre: the diff of the chosen file.
-    pub(super) fn scm_panel(&mut self, ui: &mut egui::Ui) {
-        let p = theme::pal(ui);
-        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 });
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| self.scm.panel(ui, &p));
     }
 
     /// The connected agent that predicts code: the open thread's if it is live, else a live one of the
@@ -397,12 +467,10 @@ impl App {
         if let (Some(thread), Some(r)) = (thread, self.code.completion_req.take()) {
             self.backend.send(Cmd::Complete { thread, id: r.id, name: r.name, lang: r.lang, prefix: r.prefix, suffix: r.suffix });
         }
-        if let Some((name, lang, text)) = self.code.to_chat.take() {
-            let lang = if lang.eq_ignore_ascii_case("plain text") || lang.eq_ignore_ascii_case("text") { String::new() } else { lang.to_lowercase() };
-            if !self.draft.text.is_empty() && !self.draft.text.ends_with('\n') {
-                self.draft.text.push('\n');
-            }
-            self.draft.text.push_str(&format!("{name}:\n```{lang}\n{}\n```\n", text.trim_end_matches('\n')));
+        // "Add to chat": the code goes into the message box and the conversation comes to the front
+        if let Some(piece) = self.code.to_chat.take() {
+            self.insert_code_into_chat(piece);
+            self.code.file_front = false;
         }
         self.code.dialogs(ui.ctx(), &p);
     }
@@ -410,7 +478,7 @@ impl App {
 
 /// Whether a thread of `project` belongs in the list for this search (empty: all of them).
 fn thread_matches(t: &crate::model::Thread, project: &Option<String>, needle: &str) -> bool {
-    t.project == *project && (needle.is_empty() || t.title.to_lowercase().contains(needle))
+    !t.start && t.project == *project && (needle.is_empty() || t.title.to_lowercase().contains(needle))
 }
 
 /// A row for each thread: select on a click, delete from the trash icon or the context menu.

@@ -81,13 +81,15 @@ impl App {
                 ui.set_width(nav_w - 32.0);
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
                 // search
-                egui::Frame::new().fill(p.bubble).corner_radius(8).inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
-                    ui.set_height(28.0);
+                // the look of every field: its fill and stroke, the rounding, and room round the text
+                let (fill, stroke, radius) = (ui.visuals().extreme_bg_color, theme::input_stroke(ui), ui.visuals().widgets.inactive.corner_radius);
+                egui::Frame::new().fill(fill).stroke(stroke).corner_radius(radius).inner_margin(Margin { left: 12, right: 8, top: 0, bottom: 0 }).show(ui, |ui| {
+                    ui.set_height(32.0);
                     ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                         icons::paint(ui.painter(), Icon::Search, r, p.weak);
-                        ui.add_space(14.0);
-                        ui.add(egui::TextEdit::singleline(&mut self.settings_search).hint_text(tr("Search")).frame(egui::Frame::new()).desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut self.settings_search).hint_text(tr("Search")).frame(egui::Frame::new()).margin(Margin::ZERO).desired_width(f32::INFINITY));
                     });
                 });
                 ui.add_space(10.0);
@@ -176,6 +178,24 @@ impl App {
                     self.state.inline_suggest = on;
                     self.dirty = true;
                 }
+                let o = self.state.editor;
+                let rows = [
+                    (tr("Minimap"), tr("A small picture of the whole file at the right edge; click or drag to scroll."), o.minimap),
+                    (tr("Sticky scroll"), tr("Keeps the lines of the classes, functions and blocks around the top line pinned at the top of the editor."), o.sticky_scroll),
+                    (tr("Indent guides"), tr("Vertical lines at each indent level; the block with the caret is brighter."), o.indent_guides),
+                    (tr("Bracket colours"), tr("Colours brackets by nesting depth, and unmatched ones red."), o.bracket_colours),
+                ];
+                for (i, (title, desc, cur)) in rows.into_iter().enumerate() {
+                    if let Some(on) = toggle_row(ui, p, title, desc, cur) {
+                        match i {
+                            0 => self.state.editor.minimap = on,
+                            1 => self.state.editor.sticky_scroll = on,
+                            2 => self.state.editor.indent_guides = on,
+                            _ => self.state.editor.bracket_colours = on,
+                        }
+                        self.dirty = true;
+                    }
+                }
             }
             _ => {
                 let mut lang = self.state.language.clone();
@@ -226,23 +246,6 @@ impl App {
         }
         if !any {
             setting_row(ui, p, tr("Account quota left"), tr("Shown once an agent that reports it (Claude Code) has answered."), |ui| weak(ui, "—"));
-        }
-        ui.add_space(18.0);
-        ui.label(RichText::new(tr("Usage credits")).size(15.0).bold());
-        ui.label(RichText::new(tr("Tick the models that draw on paid usage credits. They get a \"Requires usage credits\" tag in the model menu.")).color(p.weak));
-        ui.add_space(6.0);
-        let rows: Vec<(String, String)> = self.state.seen_models.clone();
-        if rows.is_empty() {
-            ui.add_space(6.0);
-            weak(ui, tr("Models appear here once a connection has offered them."));
-        }
-        for (value, name) in rows {
-            let marked = self.state.credit_models.iter().any(|m| m.eq_ignore_ascii_case(&value) || m.eq_ignore_ascii_case(&name));
-            let desc = if name != value { value.clone() } else { String::new() };
-            if let Some(on) = toggle_row(ui, p, &name, &desc, marked) {
-                self.state.set_credit_model(&value, &name, on);
-                self.dirty = true;
-            }
         }
     }
 
@@ -312,6 +315,7 @@ impl App {
 
     fn settings_connections(&mut self, ui: &mut egui::Ui, p: &theme::Palette, probe: &mut Option<String>) {
         self.connection_rows(ui, p, probe);
+        self.server_trends(ui, p);
         self.connection_form(ui, p);
     }
 
@@ -323,8 +327,8 @@ impl App {
         ui.add_space(3.0);
         ui.label(RichText::new(tr("Each connection is a V9 proxy address plus its access token.")).small().color(p.weak));
         ui.add_space(12.0);
-        field(ui, p, tr("Name"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.name).hint_text(tr("Home server")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
-        field(ui, p, tr("Address"), |ui| ui.add(egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+        field(ui, p, tr("Name"), |ui| crate::theme::input(ui, egui::TextEdit::singleline(&mut self.add_connection.name).hint_text(tr("Home server")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
+        field(ui, p, tr("Address"), |ui| crate::theme::input(ui, egui::TextEdit::singleline(&mut self.add_connection.address).hint_text("192.168.1.8:8765").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6))));
         // say why an address cannot work as soon as it is typed, not after a failed handshake
         let address_error = if self.add_connection.address.trim().is_empty() { None } else { v9_core::link::check_address(&self.add_connection.address).err() };
         if let Some(e) = &address_error {
@@ -355,7 +359,7 @@ impl App {
                     ui.ctx().data_mut(|d| d.insert_temp(key, !shown));
                 }
                 let w = ui.available_width();
-                input = Some(ui.add(egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6))));
+                input = Some(crate::theme::input(ui, egui::TextEdit::singleline(&mut self.add_connection.token).password(!shown).hint_text(tr("Token")).desired_width(w).margin(Margin::symmetric(8, 6))));
             });
             input.unwrap()
         });
@@ -421,7 +425,7 @@ impl App {
                     ui.label(RichText::new(agent.as_str()).small().color(p.bad));
                 }
             } else {
-                ui.add(egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+                crate::theme::input(ui, egui::TextEdit::singleline(&mut self.add_connection.agent).hint_text(tr("The proxy's default agent")).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
                 if let Some((text, color)) = &note {
                     ui.add_space(3.0);
                     ui.label(RichText::new(text).small().color(*color));
@@ -484,7 +488,7 @@ pub(super) fn thread_markdown(t: &crate::model::Thread) -> String {
     let mut out = format!("# {}\n\n", t.title);
     for i in &t.items {
         match i {
-            Item::User(u) => out.push_str(&format!("## You\n\n{u}\n\n")),
+            Item::User(u) => out.push_str(&format!("## You\n\n{}\n\n", crate::runtime::attachments::display(u))),
             Item::Agent(a) => out.push_str(&format!("## Assistant\n\n{a}\n\n")),
             _ => {}
         }

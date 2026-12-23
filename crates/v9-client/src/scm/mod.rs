@@ -22,6 +22,18 @@ mod dialogs;
 mod repo;
 mod status;
 mod view;
+/// The text of the file as git has it in the index (what was staged last, else the last commit), for
+/// the margin of the editor. None for a file git does not know, or when there is no git here.
+pub fn index_text(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    let out = cmd::raw(dir, "git", &["show", &format!(":./{name}")]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -79,6 +91,21 @@ pub struct RepoView {
 }
 
 
+/// How many files have changes in the repositories of these folders (a repository counts once, however
+/// many of the folders are in it; a folder that is not a repository counts none). Runs git: not for the UI thread.
+pub fn count_changes(dirs: &[PathBuf]) -> usize {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        if let Ok(top) = git(d, &["rev-parse", "--show-toplevel"]) {
+            let top = PathBuf::from(top.trim());
+            if !roots.contains(&top) {
+                roots.push(top);
+            }
+        }
+    }
+    roots.iter().map(|r| parse_status(&git(r, &["status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"]).unwrap_or_default()).4.len()).sum()
+}
+
 /// The source control of a project: one view for each of its folders.
 #[derive(Default)]
 pub struct Scm {
@@ -99,7 +126,12 @@ impl Scm {
         }
     }
 
-    /// The number shown on the mode switch: files with changes, over all folders.
+    /// Whether a change is chosen, so that its diff has something to show.
+    pub fn has_selection(&self) -> bool {
+        self.views.iter().any(|v| v.selected.is_some())
+    }
+
+    /// The number of files with changes, over all folders.
     pub fn change_count(&self) -> usize {
         self.views.iter().filter_map(|v| v.info()).map(|i| i.changes.len()).sum()
     }
