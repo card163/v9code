@@ -4,6 +4,7 @@
 use eframe::egui::{self, pos2, vec2, Color32, CursorIcon, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui};
 
 use crate::theme::Palette;
+use crate::theme::Tip;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Icon {
@@ -125,12 +126,16 @@ fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
 }
 
 const ICON_STROKE: f32 = 1.25;
+const ACTIVITY_ICON_SCALE: f32 = 1.4;
 
 /// Draws `icon` centred in `r`, about 16 units across.
 pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
-    let c = r.center();
-    let s = Stroke::new(ICON_STROKE, color);
-    let at = |x: f32, y: f32| pos2(c.x + x, c.y + y);
+    paint_icon(p, icon, r.center(), color, 1.0);
+}
+
+fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
+    let s = Stroke::new(ICON_STROKE * scale, color);
+    let at = |x: f32, y: f32| c + vec2(x, y) * scale;
     match icon {
         Icon::ChevronRight => line(p, &[at(-2.5, -5.0), at(2.5, 0.0), at(-2.5, 5.0)], s),
         Icon::ChevronLeft => line(p, &[at(2.5, -5.0), at(-2.5, 0.0), at(2.5, 5.0)], s),
@@ -219,12 +224,13 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
                 let mid = k as f32 * std::f32::consts::FRAC_PI_3;
                 for (da, rad) in [(-24.0f32, 5.6f32), (-12.0, 7.6), (12.0, 7.6), (24.0, 5.6)] {
                     let a = mid + da.to_radians();
-                    pts.push(c + vec2(a.cos(), a.sin()) * rad);
+                    pts.push(at(a.cos() * rad, a.sin() * rad));
                 }
             }
             pts.push(pts[0]);
-            line(p, &pts, Stroke::new(1.2, color));
-            p.circle_stroke(c, 2.6, Stroke::new(1.2, color));
+            let stroke = Stroke::new(1.2 * scale, color);
+            line(p, &pts, stroke);
+            p.circle_stroke(c, 2.6 * scale, stroke);
         }
         Icon::Copy => {
             p.rect_stroke(Rect::from_min_size(at(-6.0, -3.0), vec2(8.5, 9.0)), 2.0, s, StrokeKind::Inside);
@@ -369,14 +375,14 @@ pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
             // Leave the back bubble open where the smaller bubble overlaps it.
             let mut back: Vec<_> = (0..=24).map(|i| {
                 let angle = (-26.0 - 194.0 * i as f32 / 24.0).to_radians();
-                at(-1.6, -1.5) + vec2(angle.cos(), angle.sin()) * 5.65
+                at(-1.6 + 5.65 * angle.cos(), -1.5 + 5.65 * angle.sin())
             }).collect();
             back.extend([at(-7.0, 4.2), at(-2.2, 4.2)]);
             p.add(Shape::line(back, s));
 
             let mut front: Vec<_> = (0..=30).map(|i| {
                 let angle = (90.0 + 306.0 * i as f32 / 30.0).to_radians();
-                at(3.8, 2.65) + vec2(angle.cos(), angle.sin()) * 3.8
+                at(3.8 + 3.8 * angle.cos(), 2.65 + 3.8 * angle.sin())
             }).collect();
             front.push(at(7.6, 6.45));
             p.add(Shape::closed_line(front, s));
@@ -565,8 +571,21 @@ pub fn spinner(color: Color32) -> impl egui::Widget {
 
 /// A square, icon-only button with a hover background, tooltip and pointer cursor.
 pub fn button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -> Response {
+    button_with_scale(ui, icon, tip, selected, p, 1.0)
+}
+
+/// An icon button with a larger glyph for the activity bar.
+pub fn activity_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -> Response {
+    let scale = match icon {
+        Icon::Plus | Icon::Chat | Icon::ModeCode | Icon::Branch | Icon::Gear => ACTIVITY_ICON_SCALE,
+        _ => 1.0,
+    };
+    button_with_scale(ui, icon, tip, selected, p, scale)
+}
+
+fn button_with_scale(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette, scale: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).tip(tip);
     let fill = if selected {
         Some(p.accent.gamma_multiply(0.2))
     } else if resp.is_pointer_button_down_on() {
@@ -579,8 +598,8 @@ pub fn button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -
     if let Some(f) = fill {
         ui.painter().rect_filled(rect, 8.0, f);
     }
-    let color = if selected { p.accent } else if resp.hovered() { p.text } else { p.weak };
-    paint(ui.painter(), icon, rect, color);
+    let color = if selected { p.selected_icon } else if resp.hovered() { p.text } else { p.weak };
+    paint_icon(ui.painter(), icon, rect.center(), color, scale);
     resp
 }
 

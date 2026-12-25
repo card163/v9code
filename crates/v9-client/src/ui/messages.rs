@@ -231,7 +231,7 @@ impl MessageList<'_> {
             if t.busy && matches!(icon, Icon::Edit | Icon::Undo) {
                 let (rect, resp) = bar.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
                 icons::paint(bar.painter(), icon, rect, p.weak.gamma_multiply(0.45));
-                resp.on_hover_text(tr("Not available while the agent is working."));
+                resp.tip(tr("Not available while the agent is working."));
                 continue;
             }
             if icons::button(&mut bar, icon, tip, false, p).clicked() {
@@ -327,7 +327,7 @@ fn edit_box(ui: &mut egui::Ui, edit: &mut Editing, item: &Item, col: f32, p: &th
                                 let img = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * sc, h as f32 * sc)).corner_radius(8));
                                 // a small cross on the corner takes the picture out
                                 let cross = egui::Rect::from_center_size(egui::pos2(img.rect.right() - 9.0, img.rect.top() + 9.0), egui::vec2(18.0, 18.0));
-                                let resp = ui.interact(cross, ui.make_persistent_id(("edit-pic-x", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove image"));
+                                let resp = ui.interact(cross, ui.make_persistent_id(("edit-pic-x", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Remove image"));
                                 ui.painter().circle_filled(cross.center(), 9.0, p.card);
                                 icons::paint(ui.painter(), Icon::Close, cross.shrink(3.0), p.text);
                                 if resp.clicked() {

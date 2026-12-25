@@ -86,6 +86,34 @@ so it can drive `ssh`, `vim`, a REPL or a dev server together with you. The shel
 time. Every `send` / `key` shows a question first (*Allow*, *Allow for this thread*, *Deny*). For one-off commands the agent
 keeps using `run_command`.
 
+### Skills on the client
+
+A skill is a folder with a `SKILL.md` (a name and a description in its front matter, then the instructions) that tells an
+agent how to do one kind of task. The agents run on the proxy's machine, which cannot read the client's folders, so the
+skills stay on the client: **Settings > Skills** lists those of the project (`.claude/skills`, `.agents/skills`,
+`.codex/skills`), the ones added through V9 (`~/.v9/skills`), the user's own (`~/.agents/skills`, `~/.claude/skills`,
+`~/.codex/skills`) and Codex's system ones (`~/.codex/skills/.system`, off until switched on), each with a switch.
+*Add* takes a folder, a `.zip` file, a GitHub link (a repository, or a folder in it) or makes a new skill; only the skills
+added through V9 can be removed there.
+
+A skill is for the agent whose folder it lives in: what is really in `.claude/skills` is for Claude, what is in
+`.codex/skills` (and Codex's system skills) for Codex, and what is in `.agents/skills` or was added through V9 for every
+agent (a link in `.claude/skills` to a skill kept in `.agents/skills` counts as shared). Each row's label (*All agents*,
+*Claude*, *Codex*) says so and can be changed. An agent is told about, can load, and is offered with `@` only the skills
+that are for it: the agent is the one named by the connection's *Agent name*, and a connection with none (or another
+agent than Claude and Codex) gets the skills that are for all. Two skills with one name can be for different agents; for
+one agent the first (the project's before the user's) wins.
+
+The client names the enabled skills (name and description, at most 60) in its `initialize` (`_meta.v9.computer.skills`).
+The proxy lists them on its `skill` tool, and an agent calls `skill {name}` to load one: the client answers with the
+`SKILL.md`, the skill's folder and its files, and `skill {name, file}` reads one of those files (text, inside the folder).
+A script of a skill runs through the usual `run_command`. Changes apply to sessions opened or reconnected afterwards.
+
+In a conversation an agent loads a skill by itself when the task matches its description. To make it use one, type `@` and
+the name (the list after `@` shows the tools and then the skills that are on; Tab or Enter takes one), or pick it from the
+**+** menu > *Skills*. A message that names skills is sent with a first line telling the agent to load them with the `skill`
+tool; the conversation shows the message as typed.
+
 ### Lock-down (the client cannot reach the proxy's machine)
 
 A client is not trusted with the proxy's machine. For agents that run on the proxy, every session is sealed

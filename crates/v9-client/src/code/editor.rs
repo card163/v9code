@@ -6,6 +6,7 @@
 //! within a frame lives in [`EditorFrame`].
 
 use super::*;
+use crate::theme::Tip;
 
 /// What the parts of one editor frame share.
 struct EditorFrame {
@@ -41,7 +42,7 @@ struct Metrics {
 }
 
 impl CodeView {
-    /// The editor: tabs, the path of the file, its text with line numbers, a status line.
+    /// The editor: tabs, the path of the file, and its text with line numbers.
     pub fn editor(&mut self, ui: &mut egui::Ui, roots: &[PathBuf], p: &Palette) {
         self.editor_shortcuts(ui);
         if self.active >= self.tabs.len() {
@@ -54,7 +55,7 @@ impl CodeView {
         let mut fr = EditorFrame {
             ctx: ui.ctx().clone(),
             dark: ui.visuals().dark_mode,
-            font: egui::FontId::monospace(EDITOR_FONT),
+            font: editor_font(),
             edit_id: ui.make_persistent_id(("code_edit", &self.tabs[self.active].path)),
             prim: Sel::at(0),
             prim_before: Sel::at(0),
@@ -111,8 +112,10 @@ impl CodeView {
             state.store(&fr.ctx, fr.edit_id);
         }
 
-        // status line first, so the text gets what is left
-        let (diags, goto_problem) = self.status_line(ui, p, &fr);
+        let file = &mut self.tabs[self.active];
+        file.refresh(&fr.ctx, self.opts.bracket_colours);
+        file.update_changes(&fr.ctx);
+        let diags = file.diags.clone();
         self.restore_folds();
         self.sync_folds(&fr);
         self.remember_folds();
@@ -123,10 +126,6 @@ impl CodeView {
             self.minimap(ui, p, &fr, &mt);
         }
         self.text_area(ui, p, &fr, &mt, &diags);
-        if let Some(at) = goto_problem {
-            self.select = Some((at, at));
-            self.jump = Some(at);
-        }
     }
 
     /// Cmd+S saves, Cmd+F opens find, Cmd+W closes the tab (asking first when it has changes).
@@ -134,7 +133,6 @@ impl CodeView {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_active();
         }
-        self.search_key(ui);
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) && !self.tabs.is_empty() {
             self.find.open = true;
             self.find.focus = true;
@@ -568,7 +566,7 @@ impl CodeView {
                         nav = Some((shift, false));
                         r.request_focus();
                     }
-                    if ui.selectable_label(self.find.case, "Aa").on_hover_text(tr("Match case")).clicked() {
+                    if ui.selectable_label(self.find.case, "Aa").tip(tr("Match case")).clicked() {
                         self.find.case = !self.find.case;
                     }
                     let here = self.matches.iter().position(|m| *m == prim.range());
@@ -807,40 +805,37 @@ impl CodeView {
         fr.typed = typed;
     }
 
-    /// Re-checks the text and draws the status line (caret, problems, carets, language, line
-    /// ends). Returns the problems and, when their count was clicked, where the next one starts.
-    fn status_line(&mut self, ui: &mut egui::Ui, p: &Palette, fr: &EditorFrame) -> (Vec<crate::check::Diag>, Option<usize>) {
-        let prim = fr.prim;
-        let file = &mut self.tabs[self.active];
-        // ---- problems found in the text
-        file.refresh(&fr.ctx, self.opts.bracket_colours);
-        file.update_changes(&fr.ctx);
-        let diags: Vec<crate::check::Diag> = file.diags.clone();
-        let mut goto_problem = None;
-        let (cursor_ln, cursor_col) = (self.cursor.0.max(1), self.cursor.1.max(1));
-        let carets = 1 + self.extras.len();
-        egui::Panel::bottom("code_status").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 0 })).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(trf("Ln {}, Col {}", &[&cursor_ln.to_string(), &cursor_col.to_string()])).small().color(p.weak));
-                if diags.is_empty() {
-                    ui.label(RichText::new(tr("No problems")).small().color(p.weak));
-                } else {
-                    let caret = prim.range().0;
-                    let next = diags.iter().find(|d| d.start > caret).or(diags.first()).map(|d| d.start);
-                    let r = ui.add(egui::Label::new(RichText::new(trf("{} problems", &[&diags.len().to_string()])).small().color(p.bad)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(diags.iter().take(1).map(|d| format!("{}:{}  {}", d.line, d.col, d.msg)).collect::<String>());
-                    if r.clicked() {
-                        goto_problem = next;
-                    }
-                }
-                if carets > 1 {
-                    ui.label(RichText::new(trf("{} cursors", &[&carets.to_string()])).small().color(p.accent));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{}   UTF-8   {}", file.lang.label(), if file.text.contains("\r\n") { "CRLF" } else { "LF" })).small().color(p.weak));
-                });
-            });
-        });
-        (diags, goto_problem)
+    /// Shows the front file's editor details in the window status bar.
+    pub(crate) fn status_items(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(file) = self.tabs.get(self.active) else { return };
+        let line_end = if file.text.contains("\r\n") { "CRLF" } else { "LF" };
+        ui.label(RichText::new(format!("{}   UTF-8   {line_end}", file.lang.label())).small().color(p.weak));
+        if file.lang == Lang::Markdown && file.markdown_mode == MarkdownMode::Preview {
+            return;
+        }
+        let same_file = self.extras_file.as_ref() == Some(&file.path);
+        let (line, column) = if same_file { self.cursor } else { line_and_column(&file.text, file.caret_at) };
+        ui.label(RichText::new(trf("Ln {}, Col {}", &[&line.max(1).to_string(), &column.max(1).to_string()])).small().color(p.weak));
+        if same_file && !self.extras.is_empty() {
+            let count = 1 + self.extras.len();
+            ui.label(RichText::new(trf("{} cursors", &[&count.to_string()])).small().color(p.accent));
+        }
+        if file.diags.is_empty() {
+            ui.label(RichText::new(tr("No problems")).small().color(p.weak));
+        } else if let Some(first) = file.diags.first() {
+            let count = file.diags.len();
+            let label = RichText::new(trf("{} problems", &[&count.to_string()])).small().color(p.bad);
+            let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .tip(format!("{}:{}  {}", first.line, first.col, first.msg));
+            if response.clicked() {
+                let caret = file.caret_at.min(file.anchor_at);
+                let next = file.diags.iter().find(|diag| diag.start > caret).unwrap_or(first);
+                self.select = Some((next.start, next.start));
+                self.jump = Some(next.start);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     /// The sizes of the text area. Also decides whether the text field is used yet: on a newly
@@ -893,8 +888,8 @@ impl CodeView {
             let painter = ui.painter_at(rect);
             // as the file is tall as the window, or 1:1 when it is shorter
             let scale = rect.height() / ch.max(vh).max(1.0);
-            let y_of = |line: usize| rect.top() + folds.row(line) as f32 * EDITOR_LINE * scale;
-            let h = (EDITOR_LINE * scale).max(2.0);
+            let y_of = |line: usize| rect.top() + folds.row(line) as f32 * editor_line() * scale;
+            let h = (editor_line() * scale).max(2.0);
             let lane = |n: f32| rect.left() + 1.0 + n * 3.0;
             let mark = |lane_n: f32, line: usize, lines: usize, color: Color32| {
                 let top = y_of(line);
@@ -1036,9 +1031,9 @@ impl CodeView {
         }
         let sa = area.show_viewport(ui, |ui, viewport| {
             // rows are not lines when blocks are folded
-            let first = folds.line(((viewport.top() / EDITOR_LINE).floor() as usize).saturating_sub(1)).min(lines - 1);
-            let end = folds.line((viewport.bottom() / EDITOR_LINE).ceil() as usize + 2).min(lines).max(first + 1);
-            let top = folds.row(first) as f32 * EDITOR_LINE;
+            let first = folds.line(((viewport.top() / editor_line()).floor() as usize).saturating_sub(1)).min(lines - 1);
+            let end = folds.line((viewport.bottom() / editor_line()).ceil() as usize + 2).min(lines).max(first + 1);
+            let top = folds.row(first) as f32 * editor_line();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let origin = ui.cursor().min;
@@ -1299,12 +1294,12 @@ fn empty_editor(ui: &mut egui::Ui, p: &Palette) {
 /// when the pointer is pressed on it, so the caller shows the real text field instead.
 fn paint_still_text(ui: &mut egui::Ui, file: &OpenFile, fr: &EditorFrame, mt: &Metrics, plain: Color32, rows: (usize, usize), viewport: egui::Rect) -> bool {
     let (first, end) = rows;
-    let top = first as f32 * EDITOR_LINE;
+    let top = first as f32 * editor_line();
     let (font, dark, edit_id) = (&fr.font, fr.dark, fr.edit_id);
     let (lines, char_w) = (mt.lines, mt.char_w);
     let runs = &file.tokens;
     let origin = ui.cursor().min;
-    let size = egui::vec2((file.max_columns as f32 * char_w).max(ui.available_width()), lines as f32 * EDITOR_LINE);
+    let size = egui::vec2((file.max_columns as f32 * char_w).max(ui.available_width()), lines as f32 * editor_line());
     let rect = egui::Rect::from_min_size(origin, size);
     let pressed = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos()
         .is_some_and(|pos| rect.intersect(ui.clip_rect()).contains(pos)));
@@ -1340,6 +1335,7 @@ fn paint_still_text(ui: &mut egui::Ui, file: &OpenFile, fr: &EditorFrame, mt: &M
 fn context_menu(resp: &egui::Response, sel: (usize, usize)) -> Option<MenuAct> {
     let mut act = None;
     resp.context_menu(|ui| {
+        crate::theme::menu_look(ui);
         let has = sel.1 > sel.0;
         if ui.add_enabled(has, egui::Button::new(tr("Cut"))).clicked() {
             act = Some(MenuAct::Cut);
@@ -1426,7 +1422,7 @@ fn paint_problems(ui: &egui::Ui, out: &egui::text_edit::TextEditOutput, starts: 
             }
             pts.push(egui::pos2(r.right(), y));
             ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.2, p.bad)));
-            ui.interact(r, ui.make_persistent_id(("diag", n)), egui::Sense::hover()).on_hover_text(RichText::new(&d.msg).color(p.bad));
+            ui.interact(r, ui.make_persistent_id(("diag", n)), egui::Sense::hover()).tip(d.msg.clone());
         }
     }
 }
@@ -1506,11 +1502,11 @@ fn symbol_color(kind: SymKind, p: &Palette) -> Color32 {
 /// returned with whether it is a folder.
 fn dir_list(resp: &egui::Response, dir: &Path, current: &Path, picked: &mut Option<(PathBuf, bool)>) {
     let _ = egui::Popup::menu(resp).show(|ui| {
-        ui.set_min_width(200.0);
+        crate::theme::menu_look(ui);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             for e in list_dir(dir).into_iter().take(500) {
                 let name = if e.dir { format!("{}/", e.name) } else { e.name.clone() };
-                if ui.selectable_label(e.path == current, name).clicked() {
+                if crate::theme::menu_option(ui, name, e.path == current).clicked() {
                     *picked = Some((e.path.clone(), e.dir));
                     ui.close();
                 }
@@ -1521,12 +1517,12 @@ fn dir_list(resp: &egui::Response, dir: &Path, current: &Path, picked: &mut Opti
 
 fn symbol_list(resp: &egui::Response, symbols: &Symbols, items: Vec<usize>, nested: bool, current: &[usize], goto: &mut Option<usize>) {
     let _ = egui::Popup::menu(resp).show(|ui| {
-        ui.set_min_width(200.0);
+        crate::theme::menu_look(ui);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             for k in items.into_iter().take(500) {
                 let s = symbols.get(k);
                 let indent = if nested { "    ".repeat(symbols.depth(k)) } else { String::new() };
-                if ui.selectable_label(current.contains(&k), format!("{indent}{}", s.name)).clicked() {
+                if crate::theme::menu_option(ui, format!("{indent}{}", s.name), current.contains(&k)).clicked() {
                     *goto = Some(s.line as usize);
                     ui.close();
                 }
@@ -1571,7 +1567,7 @@ fn change_color(kind: gitdiff::Change) -> Color32 {
 /// from git (green added, blue changed) and a small triangle where lines were removed.
 fn paint_changes(ui: &egui::Ui, file: &OpenFile, rows: (usize, usize), geo: &Geo) {
     let x = geo.origin.x + geo.gutter_w + 1.0;
-    let y_of = |line: usize| geo.origin.y + file.folds.row(line) as f32 * EDITOR_LINE;
+    let y_of = |line: usize| geo.origin.y + file.folds.row(line) as f32 * editor_line();
     for m in &file.changes {
         let (a, b) = (m.start as usize, (m.start + m.len) as usize);
         let color = change_color(m.kind);
@@ -1585,7 +1581,7 @@ fn paint_changes(ui: &egui::Ui, file: &OpenFile, rows: (usize, usize), geo: &Geo
         for line in a.max(rows.0)..b.min(rows.1) {
             if !file.folds.hidden(line) {
                 let top = y_of(line);
-                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(3.0, EDITOR_LINE)), 0.0, color);
+                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(3.0, editor_line())), 0.0, color);
             }
         }
     }
@@ -1605,7 +1601,7 @@ fn paint_fold_arrows(ui: &mut egui::Ui, file: &OpenFile, rows: (usize, usize), g
         if !folded && file.scopes.fold_at(line).is_none() {
             continue;
         }
-        let rect = egui::Rect::from_min_size(egui::pos2(geo.origin.x + geo.gutter_w, geo.origin.y + file.folds.row(line) as f32 * EDITOR_LINE), egui::vec2(FOLD_COL, EDITOR_LINE));
+        let rect = egui::Rect::from_min_size(egui::pos2(geo.origin.x + geo.gutter_w, geo.origin.y + file.folds.row(line) as f32 * editor_line()), egui::vec2(FOLD_COL, editor_line()));
         let resp = ui.interact(rect, ui.make_persistent_id(("fold_arrow", line)), egui::Sense::click());
         if resp.clicked() {
             clicked = Some(line);
@@ -1632,7 +1628,7 @@ fn paint_fold_markers(ui: &mut egui::Ui, out: &egui::text_edit::TextEditOutput, 
             continue;
         }
         let row = &out.galley.rows[line];
-        let at = out.galley_pos + egui::vec2(row.rect().right() + 6.0, row.pos.y + (EDITOR_LINE - 14.0) / 2.0);
+        let at = out.galley_pos + egui::vec2(row.rect().right() + 6.0, row.pos.y + (editor_line() - 14.0) / 2.0);
         let rect = egui::Rect::from_min_size(at, egui::vec2(26.0, 14.0));
         let resp = ui.interact(rect, ui.make_persistent_id(("fold_marker", line)), egui::Sense::click());
         let fill = p.weak.gamma_multiply(if resp.hovered() { 0.4 } else { 0.22 });
@@ -1654,8 +1650,8 @@ fn paint_fold_markers(ui: &mut egui::Ui, out: &egui::text_edit::TextEditOutput, 
 /// number in the brighter colour. `at` is the row and the line.
 #[allow(clippy::too_many_arguments)]
 fn paint_current_line(ui: &egui::Ui, slot: egui::layers::ShapeIdx, geo: &Geo, view: egui::Rect, at: (usize, usize), fr: &EditorFrame, mt: &Metrics, p: &Palette) {
-    let y = geo.origin.y + at.0 as f32 * EDITOR_LINE;
-    let row = egui::Rect::from_min_max(egui::pos2(geo.text_x, y), egui::pos2(geo.origin.x + view.right(), y + EDITOR_LINE));
+    let y = geo.origin.y + at.0 as f32 * editor_line();
+    let row = egui::Rect::from_min_max(egui::pos2(geo.text_x, y), egui::pos2(geo.origin.x + view.right(), y + editor_line()));
     let edge = egui::Stroke::new(1.0, p.text.gamma_multiply(0.1));
     ui.painter().set(slot, egui::Shape::Vec(vec![
         egui::Shape::rect_filled(row, 0.0, p.text.gamma_multiply(0.045)),
@@ -1664,9 +1660,9 @@ fn paint_current_line(ui: &egui::Ui, slot: egui::layers::ShapeIdx, geo: &Geo, vi
     ]));
     // the number: over the old one, which is covered first
     let mut job = LayoutJob::default();
-    job.append(&(at.1 + 1).to_string(), 0.0, TextFormat { font_id: fr.font.clone(), color: p.text, line_height: Some(EDITOR_LINE), ..Default::default() });
+    job.append(&(at.1 + 1).to_string(), 0.0, TextFormat { font_id: fr.font.clone(), color: p.text, line_height: Some(editor_line()), ..Default::default() });
     let number = ui.fonts_mut(|f| f.layout_job(job));
-    let cell = egui::Rect::from_min_size(egui::pos2(geo.origin.x, y), egui::vec2(geo.gutter_w, EDITOR_LINE));
+    let cell = egui::Rect::from_min_size(egui::pos2(geo.origin.x, y), egui::vec2(geo.gutter_w, editor_line()));
     ui.painter().rect_filled(cell, 0.0, p.bg);
     ui.painter().galley(egui::pos2(geo.origin.x + geo.gutter_w - number.size().x, y), number, mt.gutter);
 }
@@ -1683,7 +1679,7 @@ fn paint_guides(ui: &egui::Ui, file: &OpenFile, rows: (usize, usize), geo: &Geo,
     let ppp = ui.ctx().pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp + 0.5 / ppp;
     let (dim, lit) = (egui::Stroke::new(1.0, p.text.gamma_multiply(0.2)), egui::Stroke::new(1.0, p.text.gamma_multiply(0.5)));
-    let y = |l: usize| geo.origin.y + file.folds.row(l) as f32 * EDITOR_LINE;
+    let y = |l: usize| geo.origin.y + file.folds.row(l) as f32 * editor_line();
     let deepest = (rows.0..end).map(|l| ind.col(l) as usize).max().unwrap_or(0);
     for col in (0..deepest).step_by(unit) {
         let x = snap(geo.text_x + col as f32 * geo.char_w);
@@ -1709,19 +1705,19 @@ fn paint_guides(ui: &egui::Ui, file: &OpenFile, rows: (usize, usize), geo: &Geo,
 /// like VS Code's sticky scroll. A click on one goes to it.
 fn paint_sticky(ui: &mut egui::Ui, file: &OpenFile, fr: &EditorFrame, mt: &Metrics, geo: &Geo, view: egui::Rect, p: &Palette) -> Pinned {
     let mut pinned = Pinned::default();
-    let top_row = (view.top() / EDITOR_LINE).floor() as usize;
+    let top_row = (view.top() / editor_line()).floor() as usize;
     let rows: Vec<Scope> = file.scopes.sticky_by(top_row, MAX_STICKY, |r| file.folds.line(r)).into_iter().take_while(|s| (s.header as usize) < file.line_bytes.len()).collect();
     if rows.is_empty() {
         return pinned;
     }
     let ends: Vec<usize> = rows.iter().map(|s| file.folds.row(s.end as usize)).collect();
-    let tops = sticky_tops(&ends, view.top(), EDITOR_LINE);
+    let tops = sticky_tops(&ends, view.top(), editor_line());
     let (x0, y0) = (geo.origin.x + view.left(), geo.origin.y + view.top());
-    let zone = egui::Rect::from_min_size(egui::pos2(x0, y0), egui::vec2(view.width(), rows.len() as f32 * EDITOR_LINE)).intersect(ui.clip_rect());
+    let zone = egui::Rect::from_min_size(egui::pos2(x0, y0), egui::vec2(view.width(), rows.len() as f32 * editor_line())).intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(zone);
     let mut bottom = y0;
     for (i, (s, top)) in rows.iter().zip(&tops).enumerate() {
-        let rect = egui::Rect::from_min_size(egui::pos2(x0, y0 + top), egui::vec2(view.width(), EDITOR_LINE));
+        let rect = egui::Rect::from_min_size(egui::pos2(x0, y0 + top), egui::vec2(view.width(), editor_line()));
         let hit = rect.intersect(zone);
         if hit.height() < 1.0 {
             continue;
@@ -1746,11 +1742,11 @@ fn paint_sticky(ui: &mut egui::Ui, file: &OpenFile, fr: &EditorFrame, mt: &Metri
         let galley = ui.fonts_mut(|f| f.layout_job(layout_job(text, &runs, &fr.font, p.text, fr.dark)));
         painter.galley(egui::pos2(geo.text_x, rect.top()), galley, p.text);
         let mut number = LayoutJob::default();
-        number.append(&(line + 1).to_string(), 0.0, TextFormat { font_id: fr.font.clone(), color: mt.gutter, line_height: Some(EDITOR_LINE), ..Default::default() });
+        number.append(&(line + 1).to_string(), 0.0, TextFormat { font_id: fr.font.clone(), color: mt.gutter, line_height: Some(editor_line()), ..Default::default() });
         let number = ui.fonts_mut(|f| f.layout_job(number));
         painter.galley(egui::pos2(geo.origin.x + geo.gutter_w - number.size().x, rect.top()), number, mt.gutter);
         if resp.clicked() {
-            pinned.click = Some((file.text[..lo].chars().count(), (file.folds.row(line) as f32 - i as f32).max(0.0) * EDITOR_LINE));
+            pinned.click = Some((file.text[..lo].chars().count(), (file.folds.row(line) as f32 - i as f32).max(0.0) * editor_line()));
         }
     }
     if bottom > y0 {
@@ -1774,7 +1770,7 @@ fn paint_gutter(ui: &mut egui::Ui, rows: (usize, usize), top: f32, width: f32, f
     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Max), |ui| {
         ui.set_width(width);
         ui.add_space(top);
-        ui.add(egui::Label::new(RichText::new(numbers).font(font.clone()).line_height(Some(EDITOR_LINE)).color(color)).selectable(false));
+        ui.add(egui::Label::new(RichText::new(numbers).font(font.clone()).line_height(Some(editor_line())).color(color)).selectable(false));
     });
 }
 

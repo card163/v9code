@@ -25,6 +25,8 @@ pub enum Risk {
     Read,
     /// Moves around the window; nothing is changed or sent.
     Ui,
+    /// Starts work: another agent turn runs, and takes quota.
+    Act,
 }
 
 pub struct Op {
@@ -34,7 +36,7 @@ pub struct Op {
     pub risk: Risk,
 }
 
-pub const OPS: [Op; 7] = [
+pub const OPS: [Op; 9] = [
     Op { name: "list", about: "The operations this app offers an agent", args: "{}", risk: Risk::Read },
     Op { name: "state", about: "The thread on screen, the open panes, the project folder, the threads and the open files", args: "{}", risk: Risk::Read },
     Op { name: "open_pane", about: "Show a side pane and bring it to the front", args: "{pane: changes | terminal | browser | simulator}", risk: Risk::Ui },
@@ -42,6 +44,8 @@ pub const OPS: [Op; 7] = [
     Op { name: "select_thread", about: "Show another thread (conversation)", args: "{id}", risk: Risk::Ui },
     Op { name: "open_file", about: "Open a file of the project in the code editor", args: "{path: absolute or relative to the project folder}", risk: Risk::Ui },
     Op { name: "prefill_prompt", about: "Put text into the message box without sending it; the user decides whether to send", args: "{text, append?: bool}", risk: Risk::Ui },
+    Op { name: "spawn_thread", about: "Open a sub-thread for part of a big task: a new thread in the same project, listed under this one, that works on the prompt by itself. Returns its id at once; open several to work in parallel, then read each with thread_status. A sub-thread cannot open sub-threads, and at most 5 can run at a time", args: "{prompt: what the sub-thread must do, with all the context it needs (it does not see this conversation), title?: short name, agent?: the name of another agent (see \"agents\" in op state) to run it on; default: the same agent as this thread}", risk: Risk::Act },
+    Op { name: "thread_status", about: "How a sub-thread you opened is doing: busy while it works, then its reply. Poll until busy is false", args: "{id}", risk: Risk::Read },
 ];
 
 pub fn list() -> Value {
@@ -105,7 +109,7 @@ mod tests {
         let l = list();
         let names: Vec<&str> = l["ops"].as_array().unwrap().iter().map(|o| o["op"].as_str().unwrap()).collect();
         assert_eq!(names.len(), OPS.len());
-        assert!(names.contains(&"state") && names.contains(&"prefill_prompt"));
+        assert!(names.contains(&"state") && names.contains(&"prefill_prompt") && names.contains(&"spawn_thread"));
         let mut sorted = names.clone();
         sorted.sort();
         sorted.dedup();

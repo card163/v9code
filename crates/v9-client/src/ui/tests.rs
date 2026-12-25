@@ -71,6 +71,425 @@ fn chat_app(turns: usize, estimate: bool) -> (App, egui::Context, String) {
     (app, ctx, id)
 }
 
+#[test]
+fn selected_icon_buttons_use_white_in_dark_mode_and_accent_in_light_mode() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    for (pref, dark) in [("dark", true), ("light", false)] {
+        apply_theme(&ctx, pref);
+        let p = theme::palette(dark);
+        let active_color = if dark { egui::Color32::WHITE } else { p.accent };
+        let mut buttons = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            buttons.clear();
+            let palette = theme::pal(ui);
+            for (selected, color) in [(true, active_color), (false, p.weak)] {
+                let response = icons::button(ui, Icon::Sidebar, "", selected, &palette);
+                buttons.push((response.rect, color));
+            }
+        });
+        output.textures_delta.clear();
+        for (button, color) in buttons {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.rect.center() == button.center() && rect.stroke.color == color
+            )), "{pref} icon should be {color:?}");
+        }
+    }
+}
+
+#[test]
+fn status_bar_refreshes_memory_after_ten_seconds() {
+    let (mut app, ctx, _) = chat_app(1, false);
+    app.state.connections[0].address = "127.0.0.1:0".into();
+    let host = "127.0.0.1";
+    let render = |app: &mut App, status_bar: bool| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if status_bar {
+                app.statusbar(ui);
+            } else {
+                app.server_trends(ui, &theme::pal(ui));
+            }
+        });
+        output.textures_delta.clear();
+    };
+
+    let recent = Instant::now() - Duration::from_secs(9);
+    app.server_stats.insert(host.into(), trend::ServerStats {
+        asked: recent,
+        pending: false,
+        result: Some(Ok(vec![[now_secs(), 1024, 100, 1, 1]])),
+    });
+    render(&mut app, true);
+    assert_eq!(app.server_stats[host].asked, recent);
+
+    let due = Instant::now() - Duration::from_secs(10);
+    app.server_stats.get_mut(host).unwrap().asked = due;
+    render(&mut app, false);
+    assert_eq!(app.server_stats[host].asked, due);
+    render(&mut app, true);
+    assert!(app.server_stats[host].asked > due);
+    assert!(app.server_stats[host].pending);
+    assert!(matches!(app.server_stats[host].result, Some(Ok(_))));
+
+    app.server_stats.get_mut(host).unwrap().asked = due;
+    render(&mut app, true);
+    assert_eq!(app.server_stats[host].asked, due);
+}
+
+#[test]
+fn source_control_icon_counts_changes_for_the_selected_project_with_the_sidebar_hidden() {
+    let (mut app, ctx, thread) = chat_app(1, false);
+    app.sidebar_open = false;
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    for (id, dir) in [("first", first.path()), ("second", second.path())] {
+        assert!(std::process::Command::new("git")
+            .current_dir(dir).args(["init", "--quiet"]).status().unwrap().success());
+        std::fs::write(dir.join("one.txt"), "one").unwrap();
+        app.state.projects.push(Project {
+            id: id.into(),
+            path: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+    }
+    let nested = first.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    app.state.projects[0].extra.push(nested.to_string_lossy().into_owned());
+    std::fs::write(second.path().join("two.txt"), "two").unwrap();
+    app.state.thread_mut(&thread).unwrap().project = Some("first".into());
+
+    let badge = |app: &mut App| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.activity_bar(ui));
+        output.textures_delta.clear();
+        let area = egui::Rect::from_min_max(egui::pos2(0.0, 96.0), egui::pos2(ACTIVITY_WIDTH, 128.0));
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if area.contains(text.pos) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+    };
+    let wait_for_badge = |app: &mut App, expected: Option<&str>| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let actual = badge(app);
+            if actual.as_deref() == expected {
+                return;
+            }
+            assert!(Instant::now() < deadline, "expected {expected:?}, got {actual:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    wait_for_badge(&mut app, Some("1"));
+    app.scm_project = Some("second".into());
+    assert_ne!(badge(&mut app).as_deref(), Some("1"));
+    wait_for_badge(&mut app, Some("2"));
+    std::fs::remove_file(second.path().join("one.txt")).unwrap();
+    std::fs::remove_file(second.path().join("two.txt")).unwrap();
+    wait_for_badge(&mut app, None);
+}
+
+#[test]
+fn source_control_scrollbar_clears_the_selectors_and_refresh_has_its_own_hit_area() {
+    let (mut app, ctx, _) = chat_app(1, false);
+    theme::install(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("git").current_dir(dir.path())
+        .args(["init", "--quiet", "-b", "main"]).status().unwrap().success());
+    for i in 0..30 {
+        std::fs::write(dir.path().join(format!("change-{i}.txt")), "change\n").unwrap();
+    }
+    for (name, path) in [("Git project", dir.path()), ("Other project", other.path())] {
+        app.state.projects.push(Project { id: name.into(), name: name.into(), path: path.to_string_lossy().into_owned(), ..Default::default() });
+    }
+
+    let mut time = 0.0;
+    let mut frame = |app: &mut App, events| {
+        time += 0.1;
+        let input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(330.0, 360.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.source_body(ui));
+        });
+        out.textures_delta.clear();
+        out
+    };
+    let rect_for = |out: &egui::FullOutput, label: &str| {
+        let position = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+            _ => None,
+        }).expect("selector label");
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect.contains(position) && r.rect.height() == 32.0 && r.stroke.width == 1.0 => Some(r.rect),
+            _ => None,
+        }).expect("selector frame")
+    };
+
+    let first = frame(&mut app, vec![]);
+    let project = rect_for(&first, "Git project");
+    let branch = rect_for(&first, "main*");
+    assert_eq!(project.x_range(), branch.x_range());
+    let pos = egui::pos2(branch.right() + 6.0, branch.center().y + 20.0);
+    let scrolled = frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    let narrow_rects: Vec<_> = scrolled.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.rect.width() <= 7.0 && r.rect.height() > 20.0 => Some(r.rect),
+        _ => None,
+    }).collect();
+    assert!(narrow_rects.iter().any(|rect| rect.left() >= branch.right() + 3.0),
+        "scrollbar should clear the frame {branch:?}: {narrow_rects:?}");
+
+    std::fs::write(dir.path().join("another-change.txt"), "change\n").unwrap();
+    assert_eq!(app.scm.change_count(), 30);
+    let mut click = |app: &mut App, pos| {
+        for pressed in [true, false] {
+            frame(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+        frame(app, vec![])
+    };
+    let has_other_project = |out: &egui::FullOutput| out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text() == "Other project"
+    ));
+    let refreshed = click(&mut app, project.right_center() - egui::vec2(42.0, 0.0));
+    assert_eq!(app.scm.change_count(), 31);
+    assert!(!has_other_project(&refreshed));
+
+    let menu = click(&mut app, project.right_center() - egui::vec2(16.0, 0.0));
+    assert!(has_other_project(&menu));
+}
+
+#[test]
+fn changes_open_in_the_workspace_on_the_right() {
+    let (mut app, ctx, thread) = chat_app(1, false);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    for (dir, file, patch) in [
+        (first.path(), "first.txt", "first patch"),
+        (second.path(), "second.txt", "second patch"),
+    ] {
+        assert!(std::process::Command::new("git").current_dir(dir)
+            .args(["init", "--quiet", "-b", "main"]).status().unwrap().success());
+        std::fs::write(dir.join(file), format!("{patch}\n")).unwrap();
+    }
+    app.state.projects.push(Project {
+        id: "review".into(),
+        name: "Review".into(),
+        path: first.path().to_string_lossy().into_owned(),
+        extra: vec![second.path().to_string_lossy().into_owned()],
+        ..Default::default()
+    });
+    let t = app.state.thread_mut(&thread).unwrap();
+    t.project = Some("review".into());
+    t.items = vec![Item::User("Update the files".into()), Item::Agent("Files updated.".into())];
+    t.items.push(Item::Changes {
+        checkpoint: "turn-start".into(),
+        files: ["chat.txt", "notes.txt"].into_iter().map(|path| crate::model::FileRow {
+            path: path.into(), status: "M".into(), additions: 1, deletions: 0,
+        }).collect(),
+    });
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 850.0));
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut render = |app: &mut App, events| {
+        let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        output.textures_delta.clear();
+        output
+    };
+    render(&mut app, vec![]);
+    let mut click = |app: &mut App, pos| {
+        render(app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+        render(app, vec![])
+    };
+    let label = |output: &egui::FullOutput, name: &str| {
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == name && s.clip_rect.contains(t.pos) => {
+                Some(t.pos + t.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+    };
+
+    let source = click(&mut app, egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + 23.0 + 2.0 * (30.0 + 14.0)));
+    let edge = ACTIVITY_WIDTH + app.side_w;
+    let first_pos = label(&source, "first.txt").unwrap();
+    let second_pos = label(&source, "second.txt").unwrap();
+    assert!(first_pos.x < edge && second_pos.x < edge);
+
+    let first_diff = click(&mut app, first_pos);
+    assert!(label(&first_diff, "first patch").unwrap().x > edge);
+    assert_eq!(label(&first_diff, "second.txt"), Some(second_pos));
+
+    let second_diff = click(&mut app, second_pos);
+    assert!(label(&second_diff, "first patch").is_none());
+    assert!(label(&second_diff, "second patch").unwrap().x > edge);
+
+    let chat = click(&mut app, egui::pos2(screen.right() - 29.0, BAR_HEIGHT + 23.0));
+    assert!(!app.scm.has_selection());
+    let changes_pos = label(&chat, tr("View changes")).unwrap();
+    let changes = click(&mut app, changes_pos);
+    assert!(app.pane_open && app.pane_max && app.active == Pane::Changes);
+    assert_eq!(app.compare, Compare::Checkpoint("turn-start".into()));
+    assert!(label(&changes, tr("View changes")).is_none());
+}
+
+#[test]
+fn window_icons_switch_the_left_sidebar_and_keep_the_status_bar_at_the_bottom() {
+    let (mut app, ctx, old_thread) = chat_app(1, false);
+    app.settings_open = false;
+    let project_dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    app.state.projects.push(Project {
+        id: "other-project".into(),
+        name: "Other project".into(),
+        path: other_dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    app.state.projects.push(Project {
+        id: "status-project".into(),
+        name: "Status project".into(),
+        path: project_dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    app.state.thread_mut(&old_thread).unwrap().project = Some("status-project".into());
+    app.state.new_thread("c", None);
+    app.state.selected = Some(old_thread.clone());
+    let now = now_secs();
+    app.server_stats.insert("h".into(), trend::ServerStats {
+        asked: Instant::now(),
+        pending: false,
+        result: Some(Ok(vec![
+            [now - 1900, 1024, 600, 1, 1],
+            [now - 1350, 1024, 100, 1, 1],
+            [now - 450, 1024, 200, 1, 1],
+        ])),
+    });
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut render = |app: &mut App, events| {
+        let input = egui::RawInput {
+            events,
+            focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        output.textures_delta.clear();
+        output
+    };
+    render(&mut app, vec![]);
+    let mut click = |app: &mut App, pos| {
+        for pressed in [true, false] {
+            render(app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+        render(app, vec![])
+    };
+    let has_label = |output: &egui::FullOutput, label: &str, area: egui::Rect| {
+        output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == label && area.contains(text.pos)))
+    };
+    let sidebar = egui::Rect::from_min_max(egui::pos2(ACTIVITY_WIDTH, BAR_HEIGHT), egui::pos2(360.0, 760.0));
+    let status = egui::Rect::from_min_max(egui::pos2(0.0, 770.0), egui::pos2(1000.0, 800.0));
+
+    let rail_at = |y| egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + y);
+    let (chat_icon, code_icon, source_icon) = (rail_at(23.0), rail_at(23.0 + 44.0), rail_at(23.0 + 88.0));
+    let code = click(&mut app, code_icon);
+    assert!(app.state.code_mode && app.sidebar_open);
+    assert!(has_label(&code, tr("Explorer"), sidebar));
+    assert!(has_label(&code, tr("Code"), status));
+    assert!(app.chat_rect.unwrap().bottom() <= status.top());
+
+    let file = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
+    std::fs::write(file.path(), "fn main() {}\n").unwrap();
+    app.code.open(file.path());
+    let editor = click(&mut app, code_icon);
+    assert!(app.state.code_mode && !app.sidebar_open);
+    assert!(has_label(&editor, "Rust   UTF-8   LF", status));
+    assert!(has_label(&editor, &trf("Ln {}, Col {}", &["1", "1"]), status));
+
+    let chat = click(&mut app, chat_icon);
+    assert!(!app.state.code_mode && app.sidebar_open);
+    let sidebar_top = egui::Rect::from_min_max(sidebar.min, egui::pos2(sidebar.right(), BAR_HEIGHT + 38.0));
+    assert!(!has_label(&chat, tr("Chat"), sidebar));
+    assert!(has_label(&chat, tr("Search threads"), sidebar_top));
+    assert!(has_label(&chat, tr("Chats"), sidebar));
+    let activity_bar = egui::Rect::from_min_max(egui::pos2(0.0, BAR_HEIGHT), egui::pos2(ACTIVITY_WIDTH, status.top()));
+    for output in [&code, &chat] {
+        let chart_area = egui::Rect::from_min_max(status.min, egui::pos2(200.0, status.bottom()));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Path(path) if path.points.len() == 2
+                && path.points.iter().all(|p| chart_area.contains(*p))
+                && (path.points[1].x - path.points[0].x - 40.0).abs() < 1.0
+                && path.points[1].y < path.points[0].y
+        )), "the compact memory chart should plot only the last 30 minutes");
+        assert!(!has_label(output, "Status project", status));
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::LineSegment { points, .. } if points[0].x == points[1].x
+                && (points[1].y - points[0].y).abs() >= 24.0
+                && status.expand(1.0).contains(points[0]) && status.expand(1.0).contains(points[1])
+        )), "the status bar should have no vertical separators");
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if activity_bar.contains_rect(rect.rect)
+                && rect.rect.left() < 4.0 && rect.rect.size() == egui::vec2(2.0, 18.0)
+        )), "active mode should have no marker at the edge of the activity bar");
+    }
+    assert!(has_label(&chat, tr("Chat"), status));
+
+    let source = click(&mut app, source_icon);
+    assert!(app.source_sidebar && app.sidebar_open && !app.state.code_mode);
+    assert_eq!(app.state.selected.as_deref(), Some(old_thread.as_str()));
+    assert!(has_label(&source, tr("Source control"), sidebar));
+    assert!(!has_label(&source, tr("Search threads"), sidebar));
+    let label_pos = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label && sidebar.contains(text.pos) => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("expected {label} in the sidebar"))
+    };
+    let projects = click(&mut app, label_pos(&source, "Status project"));
+    let switched = click(&mut app, label_pos(&projects, "Other project"));
+    assert_eq!(app.scm_project.as_deref(), Some("other-project"));
+    assert!(has_label(&switched, "Other project", sidebar));
+
+    click(&mut app, source_icon);
+    assert!(!app.sidebar_open);
+    click(&mut app, source_icon);
+    assert!(app.source_sidebar && app.sidebar_open);
+    let code = click(&mut app, code_icon);
+    assert!(!app.source_sidebar && has_label(&code, tr("Explorer"), sidebar));
+    click(&mut app, code_icon);
+    assert!(app.state.code_mode && !app.sidebar_open);
+
+    app.state.threads.retain(|t| t.start || t.project.is_some());
+    app.draft.new_project = Some("status-project".into());
+    let chat = click(&mut app, chat_icon);
+    assert_eq!(app.state.selected.as_deref(), Some(old_thread.as_str()));
+    let chats_y = label_pos(&chat, tr("Chats")).y;
+    let add = egui::pos2(ACTIVITY_WIDTH + app.side_w - 24.0, chats_y);
+    let new = click(&mut app, add);
+    let selected = app.state.thread(app.state.selected.as_deref().unwrap()).unwrap();
+    assert_ne!(selected.id, old_thread);
+    assert!(selected.project.is_none() && selected.items.is_empty());
+    assert!(has_label(&new, "New thread", sidebar));
+    assert!(has_label(&new, tr("Chat"), status));
+}
+
 struct Window {
     time: f64,
 }
@@ -304,6 +723,39 @@ fn clicking_a_live_choice_bypasses_the_prompt_queue() {
     assert_eq!(answer.try_recv().unwrap(), "Second option");
     assert!(app.state.thread(&id).unwrap().busy);
     assert!(app.queue.is_empty());
+}
+
+#[test]
+fn an_opened_session_is_put_back_to_the_picked_mode_model_and_effort() {
+    use v9_core::acp::parse_choices;
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.remember_choice(&id, ChoiceKind::Model, "big");
+    app.state.remember_choice(&id, ChoiceKind::Effort, "high");
+    app.state.remember_choice(&id, ChoiceKind::Mode, "auto");
+    let offered = |model: &str, effort: &str, mode: &str| parse_choices(&serde_json::json!({"configOptions": [
+        {"id": "mode", "category": "mode", "currentValue": mode, "options": [{"value": "ask", "name": "Ask"}, {"value": "auto", "name": "Auto"}]},
+        {"id": "model", "category": "model", "currentValue": model, "options": [{"value": "small", "name": "Small"}, {"value": "big", "name": "Big"}]},
+        {"id": "effort", "category": "thought_level", "currentValue": effort, "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+    ]}));
+    // the session opened with the agent's defaults
+    app.restoring.insert(id.clone(), None);
+    app.state.apply(Event::Choices { thread: id.clone(), choices: offered("small", "low", "ask") });
+    app.restore_choices(&id);
+    // one change at a time, the model first
+    assert_eq!(app.restoring[&id].as_ref().unwrap().iter().map(|(k, _)| *k).collect::<Vec<_>>(), [ChoiceKind::Effort, ChoiceKind::Mode]);
+    // what is already so is skipped
+    app.state.apply(Event::Choices { thread: id.clone(), choices: offered("big", "high", "ask") });
+    app.restore_choices(&id);
+    assert_eq!(app.restoring[&id].as_ref().unwrap().len(), 0);
+    app.state.apply(Event::ChoiceSet { thread: id.clone(), kind: ChoiceKind::Mode, value: "auto".into() });
+    app.restore_choices(&id);
+    assert!(!app.restoring.contains_key(&id));
+    // a pick that is no longer offered is left alone
+    app.state.remember_choice(&id, ChoiceKind::Model, "gone");
+    app.restoring.insert(id.clone(), None);
+    app.state.apply(Event::Choices { thread: id.clone(), choices: offered("small", "high", "auto") });
+    app.restore_choices(&id);
+    assert!(!app.restoring.contains_key(&id));
 }
 
 #[test]
@@ -774,6 +1226,465 @@ fn open_to_the_side_shows_the_file_in_the_side_pane() {
 }
 
 #[test]
+fn a_file_link_with_a_line_opens_the_file_at_that_line() {
+    let dir = std::env::temp_dir().join(format!("v9-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("CountryHosts.plist");
+    std::fs::write(&file, "<plist>\n  <a/>\n  <b/>\n</plist>\n").unwrap();
+    let path = file.display().to_string();
+    // 各种写法都认出同一个文件和行号
+    for (url, line) in [
+        (path.clone(), None),
+        (format!("{path}:3"), Some(3)),
+        (format!("{path}:3:7"), Some(3)),
+        (format!("{path}#L3"), Some(3)),
+        (format!("{path}#L3-L9"), Some(3)),
+        (format!("{path}#L3C2"), Some(3)),
+        (format!("file://{path}#L2"), Some(2)),
+    ] {
+        assert_eq!(artifact::file_link(&url, None), Some((file.clone(), line)), "{url}");
+    }
+    // 相对项目文件夹的路径；不存在的文件、网址、锚点都不是
+    assert_eq!(artifact::file_link("CountryHosts.plist:2", Some(&dir)), Some((file.clone(), Some(2))));
+    assert_eq!(artifact::file_link("CountryHosts.plist:2", None), None);
+    assert_eq!(artifact::file_link(&format!("{path}.missing:2"), None), None);
+    assert_eq!(artifact::file_link("https://example.com/a.rs:3", None), None);
+    assert_eq!(artifact::file_link("#section", Some(&dir)), None);
+    // 点击后在编辑器里打开，光标在那一行
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.selected = Some(id);
+    app.on_file_cmd(file_menu::FileCmd::OpenAt(file.clone(), 3));
+    assert!(app.pane_open && app.file_open && app.active == Pane::File);
+    assert!(!app.code.file_front, "the conversation stays in front in the code view");
+    let at = app.code.tabs.iter().find(|t| t.path == file).map(|t| t.text.split('\n').take(2).map(|l| l.chars().count() + 1).sum::<usize>());
+    assert_eq!(app.code.cursor_target(), at.map(|a| (a, a)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_pointer_is_a_hand_over_a_link() {
+    let ctx = egui::Context::default();
+    let file = std::env::temp_dir().join(format!("v9-hand-{}.rs", std::process::id()));
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+    let text = format!("see [{} line 5]({}:5) now", file.file_name().unwrap().to_str().unwrap(), file.display());
+    let screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 200.0)));
+    let (over, away) = (egui::pos2(120.0, 16.0), egui::pos2(590.0, 150.0));
+    let frame = |events: Vec<egui::Event>, press: Option<egui::Pos2>| {
+        let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: screen, ..Default::default() }, |ui| {
+            file_menu::publish_press(ui.ctx(), press);
+            let p = theme::pal(ui);
+            ui.add_space(4.0);
+            inline_label(ui, &text, &p);
+        });
+        out.textures_delta.clear();
+        out.platform_output.cursor_icon
+    };
+    let moved = |at| vec![egui::Event::PointerMoved(at)];
+    // the fonts and the label's place settle over the first frames
+    for _ in 0..3 {
+        frame(vec![], None);
+    }
+    for _ in 0..3 {
+        frame(moved(over), None);
+    }
+    assert_eq!(frame(vec![], None), egui::CursorIcon::PointingHand);
+    assert_ne!(frame(moved(away), None), egui::CursorIcon::PointingHand);
+    // right-click on the link opens its menu; Escape puts it away; the hand comes back
+    frame(moved(over), None);
+    frame(vec![], Some(over));
+    assert!(egui::Popup::is_any_open(&ctx), "the file menu is open");
+    let esc = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    frame(vec![esc(true), esc(false)], None);
+    for _ in 0..3 {
+        frame(moved(away), None);
+    }
+    assert!(!egui::Popup::is_any_open(&ctx), "the menu is shut");
+    for _ in 0..3 {
+        frame(moved(over), None);
+    }
+    assert_eq!(frame(vec![], None), egui::CursorIcon::PointingHand, "the hand is back over the link");
+    // the same when the menu is put away by a click elsewhere, or by picking its first row
+    for pick_row in [false, true] {
+        frame(moved(over), None);
+        frame(vec![], Some(over));
+        assert!(egui::Popup::is_any_open(&ctx), "the file menu is open");
+        let target = if pick_row { egui::pos2(over.x + 30.0, over.y + 20.0) } else { away };
+        let button = |pressed| egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(moved(target), None);
+        frame(vec![button(true)], None);
+        frame(vec![button(false)], None);
+        for _ in 0..3 {
+            frame(moved(away), None);
+        }
+        assert!(!egui::Popup::is_any_open(&ctx), "the menu is shut (pick_row {pick_row})");
+        for _ in 0..3 {
+            frame(moved(over), None);
+        }
+        assert_eq!(frame(vec![], None), egui::CursorIcon::PointingHand, "the hand is back over the link (pick_row {pick_row})");
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn the_pointer_is_a_hand_over_a_file_link_in_the_conversation() {
+    let (mut app, ctx, id) = chat_app(0, false);
+    app.settings_open = false;
+    let file = std::env::temp_dir().join(format!("v9-hand2-{}.plist", std::process::id()));
+    std::fs::write(&file, "<plist/>\n<a/>\n<b/>\n<c/>\n<d/>\n<e/>\n").unwrap();
+    let t = app.state.thread_mut(&id).unwrap();
+    t.items.push(Item::User("where is the host list?".into()));
+    t.items.push(Item::Agent(format!("The host list is in [{} line 5]({}:5), nothing else.", file.file_name().unwrap().to_str().unwrap(), file.display())));
+    t.items.push(Item::Elapsed(5));
+    let mut window = Window { time: 0.0 };
+    window.settle(&mut app, &ctx, 12);
+    // where the pointer is a hand, found by sweeping the window with it
+    let sweep = |app: &mut App, window: &mut Window| {
+        let mut hands = Vec::new();
+        for y in (90..115).step_by(5) {
+            for x in (100..600).step_by(10) {
+                let at = egui::pos2(x as f32, y as f32);
+                window.frame(app, &ctx, vec![egui::Event::PointerMoved(at)]);
+                if window.frame(app, &ctx, vec![]).platform_output.cursor_icon == egui::CursorIcon::PointingHand {
+                    hands.push(at);
+                }
+            }
+        }
+        hands
+    };
+    let before = sweep(&mut app, &mut window);
+    assert!(!before.is_empty(), "no place in the window shows the hand over the link");
+    // a click on the link opens the file beside the conversation
+    // a click on the link opens the file beside the conversation: try the hands until one does
+    for at in before.iter().copied().filter(|at| (90.0..115.0).contains(&at.y)) {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        window.frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        window.frame(&mut app, &ctx, vec![button(true)]);
+        window.frame(&mut app, &ctx, vec![button(false)]);
+        // the window's outer loop hands the file menu's requests to the app
+        for cmd in file_menu::take_cmds(&ctx) {
+            app.on_file_cmd(cmd);
+        }
+        window.settle(&mut app, &ctx, 12);
+        if app.file_open {
+            break;
+        }
+    }
+    assert!(app.file_open, "the click opened the file");
+    // and the hand is still there over the link
+    let after = sweep(&mut app, &mut window);
+    let _ = std::fs::remove_file(&file);
+    assert!(after.iter().any(|a| (90.0..115.0).contains(&a.y)), "after the click, the hand is gone over the link");
+}
+
+#[test]
+fn the_hand_shows_over_links_written_the_way_agents_write_them() {
+    let ctx = egui::Context::default();
+    let dir = std::env::temp_dir().join(format!("v9-hand3-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("Portal")).unwrap();
+    let file = dir.join("Portal/CountryHosts.plist");
+    std::fs::write(&file, "<plist/>\n").unwrap();
+    ctx.data_mut(|d| {
+        d.insert_temp(artifact::ui_key("cur-thread"), "t".to_string());
+        d.insert_temp(artifact::ui_key(("root", "t".to_string())), dir.clone());
+    });
+    let screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 120.0)));
+    let abs = file.display().to_string();
+    for url in [format!("{abs}:5"), "Portal/CountryHosts.plist:5".to_string(), format!("{abs}#L5"), format!("file://{abs}#L5"), "https://example.com/x".to_string(), "missing/File.plist:5".to_string()] {
+        let text = format!("域名配置文件：[CountryHosts.plist 第 5 行]({url})。");
+        let frame = |at: Option<egui::Pos2>| {
+            let events = at.map(|a| vec![egui::Event::PointerMoved(a)]).unwrap_or_default();
+            let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: screen, ..Default::default() }, |ui| {
+                let p = theme::pal(ui);
+                ui.add_space(4.0);
+                inline_label(ui, &text, &p);
+            });
+            out.textures_delta.clear();
+            out.platform_output.cursor_icon
+        };
+        for _ in 0..3 {
+            frame(None);
+        }
+        let mut hand = false;
+        for x in (20..400).step_by(8) {
+            frame(Some(egui::pos2(x as f32, 16.0)));
+            hand |= frame(None) == egui::CursorIcon::PointingHand;
+        }
+        assert!(hand, "no hand over the link {url}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_hand_shows_over_a_link_even_when_another_widget_lies_over_the_text() {
+    let ctx = egui::Context::default();
+    let file = std::env::temp_dir().join(format!("v9-hand4-{}.rs", std::process::id()));
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+    let text = format!("see [{} line 5]({}:5) now", file.file_name().unwrap().to_str().unwrap(), file.display());
+    let screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 200.0)));
+    let over = egui::pos2(120.0, 16.0);
+    let frame = |at: Option<egui::Pos2>| {
+        let events = at.map(|a| vec![egui::Event::PointerMoved(a)]).unwrap_or_default();
+        let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: screen, ..Default::default() }, |ui| {
+            let p = theme::pal(ui);
+            ui.add_space(4.0);
+            let before = ui.min_rect().bottom();
+            inline_label(ui, &text, &p);
+            // something that senses clicks and drags is laid over the whole line afterwards
+            let line = egui::Rect::from_min_max(egui::pos2(0.0, before), egui::pos2(600.0, ui.min_rect().bottom()));
+            ui.interact(line, egui::Id::NULL.with("overlay"), egui::Sense::click_and_drag());
+        });
+        out.textures_delta.clear();
+        out.platform_output.cursor_icon
+    };
+    for _ in 0..3 {
+        frame(None);
+    }
+    for _ in 0..3 {
+        frame(Some(over));
+    }
+    assert_eq!(frame(None), egui::CursorIcon::PointingHand);
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn moving_the_pointer_after_a_right_click_on_a_link_selects_no_text() {
+    let file = std::env::temp_dir().join(format!("v9-sel-{}.rs", std::process::id()));
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+    let text = format!("see [{} line 5]({}:5) and then some more words to select", file.file_name().unwrap().to_str().unwrap(), file.display());
+    let screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 200.0)));
+    let (over, along) = (egui::pos2(120.0, 16.0), egui::pos2(600.0, 16.0));
+    let button = |pos, pressed, b| egui::Event::PointerButton { pos, button: b, pressed, modifiers: Modifiers::NONE };
+    let moved = |at| egui::Event::PointerMoved(at);
+    let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+    // each way of pressing, as the events of successive frames; `true` where the frame is a right press
+    type Script = Vec<(Vec<egui::Event>, Option<egui::Pos2>)>;
+    let scripts: Vec<(&str, bool, Script)> = vec![
+        ("left drag (the control: this must select)", true, vec![(vec![button(over, true, left)], None), (vec![moved(along)], None), (vec![button(along, false, left)], None)]),
+        ("right, release a frame later", false, vec![(vec![button(over, true, right)], Some(over)), (vec![button(over, false, right)], None)]),
+        ("right, press and release in one frame", false, vec![(vec![button(over, true, right), button(over, false, right)], Some(over))]),
+        ("right, held while moving, released elsewhere", false, vec![(vec![button(over, true, right)], Some(over)), (vec![moved(egui::pos2(300.0, 16.0))], None), (vec![button(egui::pos2(300.0, 16.0), false, right)], None)]),
+        ("right, held while moving far, released elsewhere", false, vec![(vec![button(over, true, right)], Some(over)), (vec![moved(along)], None), (vec![button(along, false, right)], None)]),
+    ];
+    for (name, must_select, script) in scripts {
+        let ctx = egui::Context::default();
+        // what the frame says about text that settled as selected
+        let frame = |events: Vec<egui::Event>, press: Option<egui::Pos2>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: screen, ..Default::default() }, |ui| {
+                file_menu::publish_press(ui.ctx(), press);
+                let p = theme::pal(ui);
+                ui.add_space(4.0);
+                inline_label(ui, &text, &p);
+            });
+            out.textures_delta.clear();
+            out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::TextSelectionSettled(t) if !t.is_empty()))
+        };
+        for _ in 0..3 {
+            frame(vec![], None);
+        }
+        for _ in 0..3 {
+            frame(vec![moved(over)], None);
+        }
+        let mut selected = false;
+        let mut during = Vec::new();
+        for (events, press) in script {
+            let now = frame(events, press);
+            during.push(now);
+            selected |= now;
+        }
+        // afterwards the pointer only moves: no button is down
+        let mut after = Vec::new();
+        for x in (130..600).step_by(40) {
+            let now = frame(vec![moved(egui::pos2(x as f32, 16.0))], None);
+            after.push(now);
+            selected |= now;
+        }
+        selected |= frame(vec![], None);
+        assert_eq!(selected, must_select, "{name}: while pressing {during:?}, then moving {after:?}");
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn settings_show_categories_in_the_sidebar_and_content_in_the_main_area() {
+    let (mut app, ctx, thread) = chat_app(1, false);
+    app.settings_open = false;
+    app.sidebar_open = false;
+    app.draft.text = "unfinished message".into();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut App, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        out
+    };
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let label = |out: &egui::FullOutput, name: &str, main: bool| {
+        out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == tr(name) && text.pos.y > BAR_HEIGHT
+                && (text.pos.x >= ACTIVITY_WIDTH + 310.0) == main => Some(text.pos + text.galley.size() / 2.0),
+            _ => None,
+        })
+    };
+
+    draw(&mut app, vec![]);
+    let settings = draw(&mut app, vec![key(Key::Comma, Modifiers::COMMAND)]);
+    assert!(app.settings_open && app.chat_rect.is_none());
+    assert!(label(&settings, "Connections", true).is_some());
+    let appearance = label(&settings, "Appearance", false).expect("settings category in the sidebar");
+    for pressed in [true, false] {
+        draw(&mut app, vec![
+            egui::Event::PointerMoved(appearance),
+            egui::Event::PointerButton { pos: appearance, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ]);
+    }
+    let appearance = draw(&mut app, vec![]);
+    assert!(label(&appearance, "Theme", true).is_some());
+    assert!(app.chat_rect.is_none());
+
+    draw(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+    draw(&mut app, vec![]);
+    assert!(!app.settings_open && !app.sidebar_open && app.chat_rect.is_some());
+    assert_eq!(app.state.selected.as_deref(), Some(thread.as_str()));
+    assert_eq!(app.draft.text, "unfinished message");
+}
+
+#[test]
+fn the_skills_page_lists_the_projects_skills_and_keeps_what_is_switched() {
+    let _one_at_a_time = crate::skills::CHOICES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("v9-skillpage-{}", std::process::id()));
+    let skill = dir.join(".claude/skills/zz-page-skill");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: zz-page-skill\ndescription: Does the page thing\n---\n\n# page\n").unwrap();
+    let (mut app, ctx, id) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "proj".into(), path: dir.display().to_string(), extra: vec![], pinned: false });
+    app.state.thread_mut(&id).unwrap().project = Some("p".into());
+    app.state.selected = Some(id);
+    app.open_settings_page("Skills");
+    // only this skill, whatever else this computer has
+    app.skills.query = "zz-page-skill".into();
+    let mut window = Window { time: 0.0 };
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut drawn = |app: &mut App| {
+        let mut out = ctx.run_ui(egui::RawInput { time: Some({ window.time += 0.05; window.time }), focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() }, |ui| {
+            eframe::App::ui(app, ui, &mut frame);
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().filter_map(|s| if let egui::epaint::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>().join("|")
+    };
+    for _ in 0..3 {
+        drawn(&mut app);
+    }
+    let text = drawn(&mut app);
+    assert!(text.contains("zz-page-skill") && text.contains("Does the page thing"), "{text}");
+    let found = app.skills.list.iter().find(|s| s.name == "zz-page-skill").expect("the project's skill is listed");
+    assert_eq!(found.scope, crate::skills::Scope::Project);
+    let found = found.clone();
+    // switched off and on: the choice is kept, and what is the usual is not kept
+    assert!(crate::skills::is_enabled(&found));
+    app.skill_choose(&found, false);
+    assert_eq!(app.state.skills_choices, vec![(found.id.clone(), false)]);
+    assert!(!crate::skills::is_enabled(&found));
+    assert!(app.dirty);
+    drawn(&mut app);
+    app.skill_choose(&found, true);
+    assert!(app.state.skills_choices.is_empty());
+    assert!(crate::skills::is_enabled(&found));
+    // a skill of someone else's folder is not removed from here
+    let dest = dir.join("added");
+    assert!(crate::skills::remove(&found, &dest).is_err());
+    assert!(skill.join("SKILL.md").is_file());
+    // Reopening settings reads the folders again.
+    app.settings_open = false;
+    drawn(&mut app);
+    assert!(!app.skills.loaded);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_message_box_can_name_the_skills_that_are_on() {
+    let _one_at_a_time = crate::skills::CHOICES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("v9-mention-{}", std::process::id()));
+    for (folder, name) in [("zz-mention-on", "zz-mention-on"), ("zz-mention-off", "zz-mention-off"), ("zz-two-words", "zz two words")] {
+        let skill = dir.join(".claude/skills").join(folder);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\ndescription: for the test\n---\n")).unwrap();
+    }
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "proj".into(), path: dir.display().to_string(), extra: vec![], pinned: false });
+    app.state.thread_mut(&id).unwrap().project = Some("p".into());
+    let ours = |app: &App| app.skills.mention.iter().map(|s| s.name.clone()).filter(|n| n.starts_with("zz")).collect::<Vec<_>>();
+    // these skills live in the project's .claude/skills: they are for Claude, not for an agent that is neither or Codex
+    app.refresh_mention(&id);
+    assert!(ours(&app).is_empty(), "the connection names no agent: only what is for all");
+    app.state.connections[0].agent = "Codex".into();
+    app.refresh_mention(&id);
+    assert!(ours(&app).is_empty(), "Codex does not get Claude's skills");
+    app.state.connections[0].agent = "Claude".into();
+    app.refresh_mention(&id);
+    // a name with spaces cannot follow an @, so it is not offered
+    assert_eq!(ours(&app), ["zz-mention-off", "zz-mention-on"]);
+    // switched off: gone at once, not after the few seconds the list is kept
+    let off = app.skills.list.is_empty().then(|| crate::skills::scan(Some(&dir))).unwrap().into_iter().find(|s| s.name == "zz-mention-off").unwrap();
+    app.skill_choose(&off, false);
+    app.refresh_mention(&id);
+    assert_eq!(ours(&app), ["zz-mention-on"]);
+    app.skill_choose(&off, true);
+    app.refresh_mention(&id);
+    assert_eq!(ours(&app).len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_completion_list_stays_where_the_wheel_put_it() {
+    let (mut app, ctx, _id) = chat_app(1, false);
+    app.box_rect = Some(egui::Rect::from_min_size(egui::pos2(100.0, 600.0), egui::vec2(500.0, 60.0)));
+    let list: Vec<(String, String)> = (0..40).map(|i| (format!("skill{i:02}"), "does a thing".into())).collect();
+    let p = theme::palette(true);
+    let mut time = 0.0;
+    // the height at which the title of row `n` is drawn, as the last frame left it
+    let mut frame = |app: &App, events: Vec<egui::Event>, row: usize| -> Option<f32> {
+        time += 0.05;
+        let input = egui::RawInput { events, time: Some(time), focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.completion_popup(ui, &list, '@', &p);
+        });
+        out.textures_delta.clear();
+        let want = format!("@skill{row:02}");
+        out.shapes.iter().find_map(|s| if let egui::epaint::Shape::Text(t) = &s.shape { (t.galley.text() == want).then_some(t.pos.y) } else { None })
+    };
+    // over the list, on the first row selected
+    let over = egui::pos2(300.0, 450.0);
+    for _ in 0..3 {
+        frame(&app, vec![egui::Event::PointerMoved(over)], 0);
+    }
+    let top = frame(&app, vec![], 0).expect("the first row is drawn");
+    // the wheel takes the list down by a good many rows
+    for _ in 0..6 {
+        frame(&app, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -60.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }], 0);
+    }
+    for _ in 0..10 {
+        frame(&app, vec![], 0);
+    }
+    let settled = frame(&app, vec![], 0);
+    assert!(settled.is_none_or(|y| y < top - 100.0), "the list went down with the wheel: first row at {settled:?}, was {top}");
+    // and stays there, frame after frame
+    let later = frame(&app, vec![], 0);
+    assert_eq!(settled, later, "the list does not creep back to the top");
+    // the keys still bring the selected row into view
+    app.slash_sel = 39;
+    for _ in 0..40 {
+        frame(&app, vec![], 39);
+    }
+    let last = frame(&app, vec![], 39);
+    assert!(last.is_some_and(|y| y > 100.0 && y < 600.0), "the selected last row is on screen: {last:?}");
+}
+
+#[test]
 fn refresh_reads_the_side_file_again_unless_it_has_unsaved_changes() {
     let (mut app, _ctx, id) = chat_app(1, false);
     app.state.selected = Some(id);
@@ -1055,4 +1966,125 @@ fn a_message_is_edited_with_its_chips_back_in_the_box() {
     // the code comes back without the line end it was cut at
     assert_eq!(back, vec![crate::code::ToChat { text: "fn a() {}".into(), ..piece(3, 4) }]);
     assert_eq!(crate::runtime::attachments::strip(&text), "explain");
+}
+
+#[test]
+fn an_agent_opens_sub_threads_and_reads_what_they_say() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    let before = app.state.selected.clone();
+    let args = serde_json::json!({"prompt": "check the cache", "title": "Cache"});
+    let made = app.run_agent_op(&id, "spawn_thread", &args).unwrap();
+    let child = made["id"].as_str().unwrap().to_string();
+    // it is listed under its thread, in the same place, and the screen stays where it was
+    let c = app.state.thread(&child).unwrap();
+    assert_eq!((c.parent.as_deref(), c.title.as_str(), c.connection.as_str()), (Some(id.as_str()), "Cache", "c"));
+    assert!(matches!(c.items.first(), Some(Item::User(t)) if t == "check the cache"));
+    assert_eq!(app.state.selected, before);
+    // still working: no reply yet
+    assert_eq!(app.run_agent_op(&id, "thread_status", &serde_json::json!({"id": child})).unwrap()["busy"], true);
+    // it answers and its turn ends
+    let t = app.state.thread_mut(&child).unwrap();
+    t.items.push(Item::Agent("the cache is rebuilt on every call".into()));
+    t.busy = false;
+    t.connecting = false;
+    let status = app.run_agent_op(&id, "thread_status", &serde_json::json!({"id": child})).unwrap();
+    assert_eq!((status["busy"].clone(), status["reply"].as_str()), (false.into(), Some("the cache is rebuilt on every call")));
+    // a sub-thread opens none of its own, and a thread reads only its own sub-threads
+    assert!(app.run_agent_op(&child, "spawn_thread", &args).is_err());
+    assert!(app.run_agent_op(&child, "thread_status", &serde_json::json!({"id": id})).is_err());
+    assert!(app.run_agent_op(&id, "spawn_thread", &serde_json::json!({"prompt": "  "})).is_err());
+    // deleting the thread takes its sub-threads along
+    app.apply(Action::DeleteThread(id));
+    assert!(app.state.thread(&child).is_none());
+}
+
+#[test]
+fn only_a_few_sub_threads_run_at_a_time() {
+    let (mut app, _ctx, id) = chat_app(0, false);
+    for n in 0..actions::MAX_RUNNING_CHILDREN {
+        app.run_agent_op(&id, "spawn_thread", &serde_json::json!({"prompt": format!("part {n}")})).unwrap();
+    }
+    assert!(app.run_agent_op(&id, "spawn_thread", &serde_json::json!({"prompt": "one more"})).is_err());
+}
+
+#[test]
+fn the_list_shows_sub_threads_under_their_thread_and_a_search_finds_them() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    let child = app.state.new_child_thread(&id, "Parse logs", None).unwrap();
+    let all = app.state.threads.clone();
+    let (parent, sub) = (app.state.thread(&id).unwrap(), app.state.thread(&child).unwrap());
+    assert!(sidebar::thread_matches(&all, parent, &None, "") && !sidebar::thread_matches(&all, sub, &None, ""));
+    // a search for the sub-thread lists its thread, which holds it
+    assert!(sidebar::thread_matches(&all, parent, &None, "parse") && !sidebar::thread_matches(&all, parent, &None, "nothing"));
+}
+
+#[test]
+fn a_sub_thread_can_run_on_another_agent() {
+    let (mut app, _ctx, id) = chat_app(0, false);
+    app.state.connections.push(crate::model::Connection { id: "d".into(), name: "Codex".into(), address: "h:2".into(), token: "t".into(), agent: "codex".into() });
+    let on = |app: &mut App, agent: &str| {
+        let made = app.run_agent_op(&id, "spawn_thread", &serde_json::json!({"prompt": "review it", "agent": agent}))?;
+        Ok::<_, String>(app.state.thread(made["id"].as_str().unwrap()).unwrap().connection.clone())
+    };
+    assert_eq!(on(&mut app, "codex").unwrap(), "d");
+    assert_eq!(on(&mut app, "CODEX").unwrap(), "d");
+    assert_eq!(on(&mut app, "c").unwrap(), "c");
+    let err = on(&mut app, "gemini").unwrap_err();
+    assert!(err.contains("Codex"), "the error names the agents there are: {err}");
+    // no more threads than the one that worked were made by the failed try
+    assert_eq!(app.state.children_of(&id).count(), 3);
+    assert!(app.run_agent_op(&id, "state", &serde_json::json!({})).unwrap()["agents"].as_array().unwrap().len() == 2);
+}
+
+#[test]
+fn a_thread_with_sub_threads_has_a_fold_arrow_that_hides_them() {
+    let (mut app, ctx, id) = chat_app(1, false);
+    theme::install(&ctx);
+    app.state.new_child_thread(&id, "Part", None).unwrap();
+    // one frame of the list: the rows of the threads, what the rows asked for, and where the list ends
+    let frame = |app: &App, events: Vec<egui::Event>| {
+        let (mut rows, mut actions, mut height) = (Vec::new(), Vec::new(), 0.0);
+        let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 400.0))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let p = theme::pal(ui);
+                let threads: Vec<_> = app.state.threads.iter().filter(|t| t.parent.is_none()).collect();
+                rows = sidebar::thread_rows(ui, &threads, &app.state, "", &mut actions, None, &p).1;
+                height = ui.next_widget_position().y;
+            });
+        });
+        output.textures_delta.clear();
+        (rows, actions, height)
+    };
+    let (rows, _, open_end) = frame(&app, vec![]);
+    assert_eq!(rows.len(), 1);
+    let arrow = egui::pos2(rows[0].right() - 40.0, rows[0].center().y);
+    let button = |pressed| egui::Event::PointerButton { pos: arrow, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&app, vec![egui::Event::PointerMoved(arrow)]);
+    frame(&app, vec![button(true)]);
+    let (_, actions, _) = frame(&app, vec![button(false)]);
+    assert!(actions.is_empty(), "the arrow does not select the thread");
+    // the sub-thread is folded away: the list is shorter
+    let (_, _, folded_end) = frame(&app, vec![]);
+    assert!(folded_end < open_end, "{folded_end} < {open_end}");
+}
+
+#[test]
+fn closing_a_thread_tab_keeps_the_thread_and_shows_the_next_tab() {
+    let (mut app, _ctx, first) = chat_app(1, false);
+    let second = app.state.new_thread("c", None);
+    app.state.thread_mut(&second).unwrap().items.push(Item::User("hello".into()));
+    app.state.tend_thread_tabs();
+    app.state.selected = Some(first.clone());
+    app.state.tend_thread_tabs();
+    assert_eq!(app.state.thread_tabs, vec![second.clone(), first.clone()]);
+    // closing the tab of the thread on screen: the neighbour tab's thread comes up, both threads remain
+    app.apply(Action::CloseThreadTab(first.clone()));
+    assert_eq!(app.state.selected.as_deref(), Some(second.as_str()));
+    assert_eq!(app.state.thread_tabs, vec![second.clone()]);
+    assert!(app.state.thread(&first).is_some(), "only the shortcut is gone");
+    // opening the thread again from the list gives it a tab again
+    app.apply(Action::Select(first.clone()));
+    app.state.tend_thread_tabs();
+    assert_eq!(app.state.thread_tabs, vec![second, first]);
 }

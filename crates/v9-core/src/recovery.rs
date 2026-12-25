@@ -123,11 +123,24 @@ impl Replay {
                     Message::text(line)
                 }
             };
-            if !matches!(timeout(Duration::from_secs(12), ws.send(outgoing)).await, Ok(Ok(()))) {
+            // 大的一帧（带图片的提示）要发更久：在 12 秒之外，按至少每秒 64 KB 的上行速度再给时间。
+            // 固定 12 秒时，慢上行发不完就当连接断了，重连后又从头重发同一帧，永远发不完。
+            let size = if let Message::Text(t) = &outgoing { t.len() } else { 0 };
+            let sent_at = Instant::now();
+            if !matches!(timeout(send_limit(size), ws.send(outgoing)).await, Ok(Ok(()))) {
                 return true;
+            }
+            // 发这一帧用了很久，期间没有读，也就没有听到对方：对方并没有沉默，别让下面的心跳检查把这段时间算成它沉默
+            if sent_at.elapsed() > Duration::from_secs(5) {
+                heard = Instant::now();
             }
         }
     }
+}
+
+/// 发出一帧最多等多久：12 秒，加上按每秒 64 KB 算出来的发送时间。
+pub fn send_limit(bytes: usize) -> Duration {
+    Duration::from_secs(12) + Duration::from_millis(bytes as u64 * 1000 / (64 * 1024))
 }
 
 /// Old proxies ignore the offer and continue exchanging plain ACP lines.
@@ -186,6 +199,14 @@ pub async fn connect_with_status(link: &ProxyLink, recovering: impl Fn(bool) + S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_big_frame_gets_time_to_be_sent() {
+        assert_eq!(send_limit(0), Duration::from_secs(12));
+        assert!(send_limit(100) < Duration::from_millis(12_010));
+        // a prompt with two pictures: 4 MB takes a minute at 64 KB/s
+        assert_eq!(send_limit(4 << 20), Duration::from_secs(12 + 64));
+    }
+
     #[tokio::test]
     async fn lost_ack_does_not_repeat_a_request() {
         let (tx, mut rx) = crate::line_queue::channel();

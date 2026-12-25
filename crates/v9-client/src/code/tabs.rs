@@ -1,13 +1,13 @@
 //! The tab strip and the unsaved-changes prompt.
 
 use super::*;
+use crate::theme::Tip;
 
 impl CodeView {
-    /// The strip above the center: the conversation first, then one tab per open file.
-    pub fn tab_strip(&mut self, ui: &mut egui::Ui, p: &Palette, chat_title: &str) {
+    /// The strip above the center: one tab per open file (the conversations have theirs in the chat view).
+    pub fn tab_strip(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut switch = None;
         let mut close = None;
-        let mut chat = false;
         let font = egui::TextStyle::Body.resolve(ui.style());
         // one-line label, cut with an ellipsis past `max` points
         let label = |ui: &egui::Ui, text: String, color: Color32, max: f32| {
@@ -17,21 +17,6 @@ impl CodeView {
         };
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            // the conversation is the first tab and stays
-            {
-                let on = !self.file_front;
-                let galley = label(ui, chat_title.to_string(), if on { p.text } else { p.weak }, 210.0);
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 44.0, crate::theme::TOP_TAB_HEIGHT), egui::Sense::click());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(chat_title);
-                if on {
-                    ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 8.0, p.bubble);
-                }
-                icons::paint(ui.painter(), Icon::Chat, egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::vec2(14.0, 14.0)), if on { p.accent } else { p.weak });
-                ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
-                chat = resp.clicked();
-            }
             egui::ScrollArea::horizontal().id_salt("code_tabs").auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -40,7 +25,7 @@ impl CodeView {
                         let title = if t.dirty() { format!("● {}", t.name()) } else { t.name() };
                         let galley = label(ui, title, if on { p.text } else { p.weak }, 170.0);
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 66.0, crate::theme::TOP_TAB_HEIGHT), egui::Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t.path.display().to_string());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(t.path.display().to_string());
                         crate::ui::file_menu::attach(&resp, &t.path);
                         if on {
                             ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
@@ -72,9 +57,6 @@ impl CodeView {
                 });
             });
         });
-        if chat {
-            self.file_front = false;
-        }
         if let Some(i) = switch {
             self.active = i;
             self.file_front = true;

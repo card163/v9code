@@ -1,10 +1,54 @@
 //! Turning text into egui layouts: syntax-coloured source, live markdown and the suggestion popup.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// Editor text as in VS Code: 14px, line height 1.5x on macOS (1.35x elsewhere).
-pub(super) const EDITOR_FONT: f32 = 14.0;
-pub(super) const EDITOR_LINE: f32 = if cfg!(target_os = "macos") { 21.0 } else { 19.0 };
+/// Editor text as in VS Code: 14px by default, line height 1.5x on macOS (1.35x elsewhere).
+/// The size and the line height are settings; they are read from here by every part of the editor.
+pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+/// The font family that holds the user's editor font.
+pub const EDITOR_FAMILY: &str = "editor";
+static FONT_SIZE: AtomicU32 = AtomicU32::new(DEFAULT_FONT_SIZE.to_bits());
+/// 0 is "automatic": derived from the font size.
+static LINE_HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// A font family of the user's own is installed as `editor`; without one the monospace family is used.
+static CUSTOM_FAMILY: AtomicBool = AtomicBool::new(false);
+
+/// The line height for a font size and the setting (0 = automatic).
+pub fn line_for(size: f32, setting: f32) -> f32 {
+    if setting > 0.0 {
+        setting
+    } else {
+        (size * if cfg!(target_os = "macos") { 1.5 } else { 1.35 }).round()
+    }
+}
+
+/// Takes the font size and line height settings (clamped to what the editor can lay out).
+pub fn set_editor_metrics(size: f32, line_height: f32) {
+    let size = if size.is_finite() { size.clamp(8.0, 40.0) } else { DEFAULT_FONT_SIZE };
+    let line = if line_height.is_finite() && line_height > 0.0 { line_height.clamp(size.round(), 100.0) } else { 0.0 };
+    FONT_SIZE.store(size.to_bits(), Ordering::Relaxed);
+    LINE_HEIGHT.store(line.to_bits(), Ordering::Relaxed);
+}
+
+/// Whether the `editor` font family exists (the user named a font that was found).
+pub fn set_custom_family(on: bool) {
+    CUSTOM_FAMILY.store(on, Ordering::Relaxed);
+}
+
+pub(super) fn editor_font_size() -> f32 {
+    f32::from_bits(FONT_SIZE.load(Ordering::Relaxed))
+}
+
+pub(super) fn editor_line() -> f32 {
+    line_for(editor_font_size(), f32::from_bits(LINE_HEIGHT.load(Ordering::Relaxed)))
+}
+
+/// The editor's text font.
+pub(super) fn editor_font() -> egui::FontId {
+    let family = if CUSTOM_FAMILY.load(Ordering::Relaxed) { egui::FontFamily::Name(EDITOR_FAMILY.into()) } else { egui::FontFamily::Monospace };
+    egui::FontId::new(editor_font_size(), family)
+}
 
 /// The text as a layout job: plain between the coloured runs, never wrapped.
 pub(super) fn layout_job(text: &str, runs: &[(usize, usize, Kind)], font: &egui::FontId, plain: Color32, dark: bool) -> LayoutJob {
@@ -17,7 +61,7 @@ pub(super) fn layout_job(text: &str, runs: &[(usize, usize, Kind)], font: &egui:
 pub(super) fn layout_job_folded(text: &str, runs: &[(usize, usize, Kind)], font: &egui::FontId, plain: Color32, dark: bool, hidden: &[(usize, usize)]) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
-    let fmt = |color| TextFormat { font_id: font.clone(), color, line_height: Some(EDITOR_LINE), ..Default::default() };
+    let fmt = |color| TextFormat { font_id: font.clone(), color, line_height: Some(editor_line()), ..Default::default() };
     let gone = TextFormat { font_id: font.clone(), color: Color32::TRANSPARENT, line_height: Some(0.0), ..Default::default() };
     let put = |job: &mut LayoutJob, from: usize, to: usize, color: Color32| {
         let mut at = from;
@@ -74,7 +118,7 @@ pub(super) fn source_viewport(
     use std::sync::Arc;
     let SourceStyle { font, plain, dark, folds } = style;
     let scale = ui.ctx().pixels_per_point();
-    let format = TextFormat { font_id: font.clone(), color: plain, line_height: Some(EDITOR_LINE), ..Default::default() };
+    let format = TextFormat { font_id: font.clone(), color: plain, line_height: Some(editor_line()), ..Default::default() };
     let job = LayoutJob::simple_format(text.to_owned(), format.clone());
     let gone = TextFormat { line_height: Some(0.0), ..format.clone() };
     ui.fonts_mut(|fonts| {
@@ -148,7 +192,7 @@ pub(super) fn markdown_job(text: &str, caret: Option<usize>, p: &Palette) -> Lay
     let mut job = LayoutJob::default();
     let body = TextFormat {
         font_id: egui::FontId::proportional(15.0),
-        line_height: Some(EDITOR_LINE),
+        line_height: Some(editor_line()),
         color: p.text,
         ..Default::default()
     };
@@ -158,7 +202,7 @@ pub(super) fn markdown_job(text: &str, caret: Option<usize>, p: &Palette) -> Lay
         ..body.clone()
     };
     let code = TextFormat {
-        font_id: egui::FontId::monospace(EDITOR_FONT),
+        font_id: editor_font(),
         background: p.weak.gamma_multiply(0.13),
         ..body.clone()
     };

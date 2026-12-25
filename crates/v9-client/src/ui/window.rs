@@ -2,7 +2,6 @@
 
 use super::*;
 
-/// The chat / code switch: two icon buttons in a pill. Returns the new mode when one is clicked.
 /// Makes the empty parts of the top strip move the window (the macOS title bar is hidden); a
 /// double click zooms it. Call before the widgets, so they sit on top.
 pub(super) fn window_edges(ctx: &egui::Context) {
@@ -58,7 +57,7 @@ pub(super) fn window_caption(ui: &mut egui::Ui, margin: f32) {
     ].into_iter().enumerate() {
         let c = group.left_center() + vec2(6.0 + index as f32 * 22.0, 0.0);
         let hit = egui::Rect::from_center_size(c, vec2(20.0, 24.0));
-        let response = ui.interact(hit, ui.make_persistent_id(("caption", index)), egui::Sense::click()).on_hover_text(tip);
+        let response = ui.interact(hit, ui.make_persistent_id(("caption", index)), egui::Sense::click()).tip(tip);
         let painter = ui.painter();
         painter.circle_filled(c, 6.5, color);
         if hover || response.hovered() {

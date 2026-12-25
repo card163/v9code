@@ -27,6 +27,7 @@ pub(crate) fn mac_helper() -> std::io::Result<std::path::PathBuf> {
 }
 pub mod model;
 pub mod runtime;
+pub mod skills;
 pub mod scm;
 mod seti_map;
 pub mod store;

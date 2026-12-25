@@ -1,93 +1,197 @@
-//! The left side bar: threads, projects and the code-mode explorer.
+//! The activity bar and the chat, explorer and source control sidebars.
 
 use super::*;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-/// What the sidebar knows of each project's uncommitted files. Asking runs git, so it happens on a
-/// thread, every few seconds (sooner for the project under the pointer).
-pub(super) struct SourceCounts {
-    counts: HashMap<String, usize>,
-    asked: HashMap<String, Instant>,
-    tx: std::sync::mpsc::Sender<(String, usize)>,
-    rx: std::sync::mpsc::Receiver<(String, usize)>,
+const SOURCE_COUNT_REFRESH: Duration = Duration::from_secs(3);
+
+/// Keeps the activity bar's file count fresh while the Git panel is closed.
+#[derive(Default)]
+pub(super) struct SourceCount {
+    roots: Vec<String>,
+    count: usize,
+    next_poll: Option<Instant>,
+    pending: Option<Receiver<usize>>,
 }
 
-impl Default for SourceCounts {
-    fn default() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
-        Self { counts: HashMap::new(), asked: HashMap::new(), tx, rx }
-    }
-}
-
-impl SourceCounts {
-    fn take_answers(&mut self) {
-        while let Ok((id, n)) = self.rx.try_recv() {
-            self.counts.insert(id, n);
+impl SourceCount {
+    fn poll(&mut self, ctx: &egui::Context, roots: Vec<String>) -> usize {
+        if self.roots != roots {
+            *self = Self { roots, ..Self::default() };
         }
-    }
+        if self.roots.is_empty() {
+            return 0;
+        }
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(count) => self.count = count,
+                Err(TryRecvError::Empty) => return self.count,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.pending = None;
+        }
 
-    /// The count known for a project; asks again when it is old (sooner under the pointer).
-    fn get(&mut self, ctx: &egui::Context, id: &str, dirs: Vec<std::path::PathBuf>, hovered: bool) -> usize {
-        let every = Duration::from_secs(if hovered { 3 } else { 10 });
-        ctx.request_repaint_after(every);
-        if self.asked.get(id).is_none_or(|t| t.elapsed() >= every) {
-            self.asked.insert(id.to_string(), Instant::now());
-            let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), id.to_string());
+        let now = Instant::now();
+        if let Some(next) = self.next_poll.filter(|next| *next > now) {
+            ctx.request_repaint_after(next - now);
+        } else {
+            let dirs: Vec<_> = self.roots.iter().map(PathBuf::from).collect();
+            let (send, receive) = mpsc::channel();
+            let ctx = ctx.clone();
+            self.next_poll = Some(now + SOURCE_COUNT_REFRESH);
+            self.pending = Some(receive);
             std::thread::spawn(move || {
-                let _ = tx.send((id, crate::scm::count_changes(&dirs)));
-                ctx.request_repaint();
+                let count = crate::scm::count_changes(&dirs);
+                if send.send(count).is_ok() {
+                    ctx.request_repaint();
+                }
             });
         }
-        self.counts.get(id).copied().unwrap_or(0)
+        self.count
     }
 }
 
+fn paint_source_count(ui: &egui::Ui, button: egui::Rect, count: usize, p: &theme::Palette) {
+    let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    let text = ui.painter().layout_no_wrap(label, egui::FontId::proportional(9.0), egui::Color32::WHITE);
+    let size = egui::vec2((text.size().x + 6.0).max(14.0), 12.0);
+    let end = button.right_bottom() + egui::vec2(4.0, 0.0);
+    let badge = egui::Rect::from_min_size(end - size, size);
+    ui.painter().rect_filled(badge, 6.0, p.badge);
+    ui.painter().galley(badge.center() - text.size() / 2.0, text, egui::Color32::WHITE);
+}
+
+/// The space between the icons of the left rail.
+const ACTIVITY_GAP: f32 = 14.0;
+
 impl App {
+    /// The fixed icon rail switches the left sidebar.
+    pub(super) fn activity_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let frame = egui::Frame::new().fill(p.side).inner_margin(Margin::symmetric(0, 8));
+        egui::Panel::left("activity_bar").exact_size(ACTIVITY_WIDTH).frame(frame).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                // roomy, so that each icon is easy to hit
+                ui.spacing_mut().item_spacing.y = ACTIVITY_GAP;
+                for (code, icon, label) in [(false, Icon::Chat, "Chat"), (true, Icon::ModeCode, "Code")] {
+                    let active = !self.settings_open && !self.source_sidebar && self.state.code_mode == code;
+                    let response = icons::activity_button(ui, icon, tr(label), active, &p);
+                    if response.clicked() {
+                        self.settings_open = false;
+                        if active {
+                            self.toggle_sidebar();
+                        } else {
+                            self.source_sidebar = false;
+                            self.state.code_mode = code;
+                            if !code {
+                                self.pane_max = false;
+                            }
+                            self.show_sidebar();
+                            self.dirty = true;
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+                let roots = self.source_project().map(Project::roots).unwrap_or_default();
+                let count = self.source_count.poll(ui.ctx(), roots);
+                let mut tip = tr("Source control").to_owned();
+                if count > 0 {
+                    let label = if count == 1 { "{} file changed" } else { "{} files changed" };
+                    tip.push('\n');
+                    tip.push_str(&trf(label, &[&count.to_string()]));
+                }
+                let source_active = !self.settings_open && self.source_sidebar;
+                let source = icons::activity_button(ui, Icon::Branch, &tip, source_active, &p);
+                if count > 0 {
+                    paint_source_count(ui, source.rect, count, &p);
+                }
+                if source.clicked() {
+                    self.settings_open = false;
+                    if source_active {
+                        self.toggle_sidebar();
+                    } else {
+                        self.source_sidebar = true;
+                        self.show_sidebar();
+                        if self.source_open {
+                            self.close_tab(Pane::Source);
+                            if !self.any_open() {
+                                self.pane_open = false;
+                                self.pane_max = false;
+                            }
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+            });
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                if icons::activity_button(ui, Icon::Gear, tr("Settings (Cmd+,)"), self.settings_open, &p).clicked() {
+                    self.settings_open = !self.settings_open;
+                }
+            });
+        });
+    }
+
+    pub(super) fn show_sidebar(&mut self) {
+        self.sidebar_open = true;
+        self.side_auto_folded = false;
+    }
+
+    pub(super) fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.side_auto_folded = false;
+    }
+
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         if !self.sidebar_open {
             return;
         }
         let p = theme::pal(ui);
-        let frame = egui::Frame::new().fill(p.side).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: ((BAR_HEIGHT - icons::LABELLED_ROW_HEIGHT) / 2.0) as i8 });
-        let screen_w = ui.ctx().content_rect().width();
-        let pane_w = if self.pane_open && !self.state.code_mode && !self.pane_max { self.pane_w } else { 0.0 };
-        let max_w = (screen_w - CENTER_MIN - pane_w).clamp(SIDE_MIN + 10.0, 520.0);
-        let sidebar_resp = egui::Panel::left(("sidebar", self.side_gen)).resizable(true).default_size(310.0).size_range(SIDE_MIN - 80.0..=max_w).frame(frame).show(ui, |ui| {
-            // the sidebar runs up to the top of the window: its top strip holds the window controls
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BAR_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                window_grab(ui);
-                self.nav_controls(ui, actions, &p, 10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.mode_tabs(ui, &p));
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 8 });
+        let code = self.state.code_mode;
+        let pane_w = if self.pane_open && !code && !self.pane_max && !self.source_diff_visible() { self.pane_w } else { 0.0 };
+        let width = if code { self.code_w } else { self.side_w };
+        let min_w = if code { EXPLORER_MIN } else { SIDE_MIN };
+        let max_w = (ui.available_width() - CENTER_MIN - pane_w).clamp(min_w + 10.0, 520.0);
+        let panel_id = if self.source_sidebar {
+            "source_sidebar"
+        } else if code {
+            "code_sidebar"
+        } else {
+            "chat_sidebar"
+        };
+        let sidebar = egui::Panel::left((panel_id, self.side_gen))
+            .resizable(true)
+            .default_size(width)
+            .size_range((min_w - 80.0)..=max_w)
+            .frame(frame)
+            .show(ui, |ui| {
+                if self.source_sidebar {
+                    ui.label(RichText::new(tr("Source control")).size(14.0).bold().color(p.weak));
+                    ui.add_space(4.0);
+                    self.source_body(ui);
+                    return;
+                }
+                if code {
+                    self.code_sidebar(ui, &p);
+                    return;
+                }
+                let has_connection = self.connection_for_new().is_some();
+                if !has_connection && ui.link(tr("Add a connection to begin")).clicked() {
+                    self.open_settings_page("Connections");
+                }
+                self.search_box(ui, &p);
+                ui.add_space(8.0);
+                self.thread_list(ui, actions, &p, has_connection);
             });
-            ui.add_space(6.0);
-            let has_connection = self.connection_for_new().is_some();
-            self.new_thread_row(ui, actions, &p, has_connection);
-            ui.add_space(6.0);
-            self.search_box(ui, &p);
-            ui.add_space(8.0);
-            self.thread_list(ui, actions, &p, has_connection);
-            self.sidebar_footer(ui, &p);
-        });
-        self.fold_when_narrow(ui, sidebar_resp.response.rect);
-    }
-
-    /// The "New thread" button, and a link to add a connection while there is none.
-    fn new_thread_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, has_connection: bool) {
-        ui.horizontal(|ui| {
-            let w = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
-            let enabled = has_connection;
-            let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("New thread (Cmd+N)")) } else { resp };
-            let fill = if enabled && resp.hovered() { p.bubble } else { p.card };
-            ui.painter().rect(rect, 9.0, fill, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-            let color = if enabled { p.text } else { p.weak };
-            icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(16.0, 16.0)), color);
-            ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr("New thread"), egui::FontId::proportional(15.0), color);
-            if enabled && resp.clicked() {
-                actions.push(Action::NewThread);
-            }
-        });
-        if !has_connection && ui.link(tr("Add a connection to begin")).clicked() {
-            self.settings_open = true;
+        let width = sidebar.response.rect.width();
+        if width < min_w {
+            self.toggle_sidebar();
+            self.side_gen += 1;
+        } else if code {
+            self.code_w = width;
+        } else {
+            self.side_w = width;
         }
     }
 
@@ -108,15 +212,23 @@ impl App {
     /// The threads: loose chats, then each project with its threads, filtered by the search.
     fn thread_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, has_connection: bool) {
         let needle = self.draft.search.trim().to_lowercase();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - BAR_HEIGHT).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
             let selected_id = self.state.selected.clone();
             // loose chats
-            let chats: Vec<_> = self.state.threads.iter().filter(|t| thread_matches(t, &None, &needle)).rev().collect();
-            if !chats.is_empty() {
-                let (mut fold, _, _) = section_head(ui, p, "chats", tr("Chats"));
-                fold.show_body_unindented(ui, |ui| thread_rows(ui, &chats, actions, selected_id.as_deref(), p));
-                ui.add_space(6.0);
+            let (mut fold, add) = section_head(ui, p, "chats", tr("Chats"), tr("New thread"));
+            if add {
+                if has_connection {
+                    actions.push(Action::NewThreadIn(None));
+                    fold.set_open(true);
+                } else {
+                    self.open_settings_page("Connections");
+                }
             }
+            let chats: Vec<_> = self.state.threads.iter().filter(|t| thread_matches(&self.state.threads, t, &None, &needle)).rev().collect();
+            fold.show_body_unindented(ui, |ui| {
+                thread_rows(ui, &chats, &self.state, &needle, actions, selected_id.as_deref(), p);
+            });
+            ui.add_space(6.0);
             self.projects_section(ui, actions, p, &needle, selected_id.as_deref(), has_connection);
         });
     }
@@ -124,23 +236,16 @@ impl App {
     /// The "Projects" section: a folder row each, its threads underneath.
     fn projects_section(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, needle: &str, selected_id: Option<&str>, has_connection: bool) {
         // projects: a folder row each, its threads underneath
-        let (mut fold, head, _) = section_head(ui, p, "projects", tr("Projects"));
-        let add = egui::Rect::from_center_size(egui::pos2(head.right() - 14.0, head.center().y), egui::vec2(22.0, 22.0));
-        let r = ui.interact(add, ui.make_persistent_id("projects_add"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Create project"));
-        if r.hovered() {
-            ui.painter().rect_filled(add, 6.0, p.bubble);
-        }
-        icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(add.center(), egui::vec2(14.0, 14.0)), if r.hovered() { p.text } else { p.weak });
-        if r.clicked() {
+        let (mut fold, add) = section_head(ui, p, "projects", tr("Projects"), tr("Create project"));
+        if add {
             self.adding_project = true;
         }
-        self.source_counts.take_answers();
         let mut projects: Vec<(String, String, bool)> = self.state.projects.iter().map(|p| (p.id.clone(), p.name.clone(), p.pinned)).collect();
         projects.sort_by_key(|p| !p.2); // pinned first, otherwise as added
         fold.show_body_unindented(ui, |ui| {
             for (id, name, pinned) in projects {
                 let pid = Some(id.clone());
-                let threads: Vec<_> = self.state.threads.iter().filter(|t| thread_matches(t, &pid, needle)).rev().collect();
+                let threads: Vec<_> = self.state.threads.iter().filter(|t| thread_matches(&self.state.threads, t, &pid, needle)).rev().collect();
                 if threads.is_empty() && !needle.is_empty() {
                     continue;
                 }
@@ -162,33 +267,10 @@ impl App {
                 let icon = if is_open { Icon::FolderOpen } else { Icon::Folder };
                 icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(row.left() + 18.0, row.center().y), egui::vec2(18.0, 18.0)), p.weak);
                 ui.painter().text(egui::pos2(row.left() + 40.0, row.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(15.0), p.text);
-                // hovering the row reveals a + that starts a thread in this project
-                // the count of changed files: always known, so its badge stays on while there are some
-                let dirs: Vec<std::path::PathBuf> = self.state.project(&id).map(|pr| pr.roots().into_iter().map(std::path::PathBuf::from).collect()).unwrap_or_default();
-                let hovered = ui.rect_contains_pointer(row);
-                let changes = self.source_counts.get(ui.ctx(), &id, dirs, hovered);
-                if hovered || changes > 0 {
-                    // source control of the project, in the side pane, beside the +
-                    let g = egui::Rect::from_center_size(egui::pos2(row.right() - if has_connection { 42.0 } else { 14.0 }, row.center().y), egui::vec2(22.0, 22.0));
-                    let r = ui.interact(g, ui.make_persistent_id(("group_source", &pid)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Source control"));
-                    if r.hovered() {
-                        ui.painter().rect_filled(g, 6.0, p.bubble);
-                    }
-                    icons::paint(ui.painter(), Icon::Branch, egui::Rect::from_center_size(g.center(), egui::vec2(15.0, 15.0)), if r.hovered() { p.text } else { p.weak });
-                    if changes > 0 {
-                        let text = changes.min(99).to_string();
-                        let w = 8.0 + 5.5 * text.len() as f32;
-                        let badge = egui::Rect::from_center_size(g.right_top() + egui::vec2(-1.0, 4.0), egui::vec2(w, 12.0));
-                        ui.painter().rect_filled(badge, 6.0, p.badge);
-                        ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(9.0), egui::Color32::WHITE);
-                    }
-                    if r.clicked() {
-                        actions.push(Action::OpenSource(id.clone()));
-                    }
-                }
+                // Hovering the row reveals a button to start a thread in this project.
                 if has_connection && ui.rect_contains_pointer(row) {
                     let b = egui::Rect::from_center_size(egui::pos2(row.right() - 14.0, row.center().y), egui::vec2(22.0, 22.0));
-                    let r = ui.interact(b, ui.make_persistent_id(("group_add", &pid)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("New thread"));
+                    let r = ui.interact(b, ui.make_persistent_id(("group_add", &pid)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("New thread"));
                     if r.hovered() {
                         ui.painter().rect_filled(b, 6.0, p.bubble);
                     }
@@ -219,84 +301,34 @@ impl App {
                     }
                 });
                 open.store(ui.ctx());
-                open.show_body_indented(&resp, ui, |ui| thread_rows(ui, &threads, actions, selected_id, p));
+                // the branch under the folder mark, shown while a thread of the project is hovered
+                let guide_x = row.left() + 18.0;
+                let painter = ui.painter().clone();
+                // the rows start a little to the right of the line, so that it never touches their highlight
+                ui.scope(|ui| {
+                    ui.spacing_mut().indent = PROJECT_INDENT;
+                    open.show_body_indented(&resp, ui, |ui| {
+                        let top = ui.next_widget_position().y;
+                        let (hovered, rows) = thread_rows(ui, &threads, &self.state, needle, actions, selected_id, p);
+                        if hovered {
+                            paint_branch(&painter, guide_x, top, &rows, p);
+                        }
+                    });
+                });
             }
         });
-    }
-
-    /// The settings row, the update button and the usage ring at the bottom.
-    fn sidebar_footer(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            let height = icons::LABELLED_ROW_HEIGHT;
-            let width = ui.available_width();
-            let (row, ring) = ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let update = self.update.available.lock().unwrap().clone();
-                let gap = ui.spacing().item_spacing.x;
-                let extra = if update.is_some() { UPDATE_BUTTON_SIZE + gap } else { 0.0 };
-                let settings_width = (width - height - gap - extra).max(0.0);
-                let row = ui.allocate_ui(egui::vec2(settings_width, height), |ui| {
-                    icons::labelled_row(ui, Icon::Gear, tr("Settings"), p).on_hover_text(tr("Settings (Cmd+,)"))
-                }).inner;
-                if let Some(u) = update {
-                    update_button(ui, &u, p);
-                }
-                let (_, ring) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::click());
-                (row, ring.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Usage")))
-            }).inner;
-            let spot = ring.rect;
-            let thread = self.state.selected.as_ref().and_then(|id| self.state.thread(id));
-            // the account's nearest quota window when the agent reports one, else the context window
-            let quota = thread.and_then(|t| self.state.limits.iter().find(|(k, _)| *k == t.connection)).and_then(|(_, w)| w.first()).map(|w| w.used as f32);
-            let frac = quota.or_else(|| thread.and_then(|t| t.usage).map(|(u, s)| u as f32 / s.max(1) as f32)).unwrap_or(0.0).clamp(0.0, 1.0);
-            if ring.hovered() {
-                ui.painter().rect_filled(spot, 8.0, p.bubble);
-            }
-            ring_gauge(ui.painter(), spot.center(), frac, if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.gauge }, p.gauge_track);
-            if ring.clicked() {
-                self.settings_page = SETTINGS_PAGES.iter().position(|pg| pg.title == "Usage").unwrap_or(0);
-                self.settings_open = true;
-            } else if row.clicked() {
-                self.settings_open = true;
-            }
-        });
-    }
-
-    /// Dragged narrower than the least it can be, the side bar folds away (and forgets that width).
-    fn fold_when_narrow(&mut self, ui: &mut egui::Ui, sidebar_rect: egui::Rect) {
-        let bounds = sidebar_rect;
-        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-        // Match egui's top panel separator, drawn just inside the panel edge.
-        let offset = BAR_HEIGHT - stroke.width * 0.5;
-        ui.painter().hline(bounds.x_range(), bounds.top() + offset, stroke);
-        ui.painter().hline(bounds.x_range(), bounds.bottom() - offset, stroke);
-        self.side_w = bounds.width();
-        if self.side_w < SIDE_MIN {
-            self.sidebar_open = false;
-            self.side_gen += 1;
-            self.side_w = 310.0;
-        }
     }
 
     /// The project whose folder code mode shows: the chosen one, else the open thread's, else the first.
-    fn code_project(&mut self) -> Option<crate::model::Project> {
+    pub(super) fn code_project(&mut self) -> Option<crate::model::Project> {
         let valid = |id: &String| self.state.project(id).is_some();
         let id = self.code.project.clone().filter(valid).or_else(|| self.state.selected.as_ref().and_then(|t| self.state.thread(t)).and_then(|t| t.project.clone()).filter(valid)).or_else(|| self.state.projects.first().map(|p| p.id.clone()));
         self.code.set_project(id.clone());
         id.and_then(|id| self.state.project(&id).cloned())
     }
 
-    /// Code mode, right: the explorer, on the right-hand side of the window.
-    pub(super) fn code_explorer_panel(&mut self, ui: &mut egui::Ui) {
-        let p = theme::pal(ui);
-        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 12 });
-        let side = if self.sidebar_open { self.side_w } else { 0.0 };
-        let max_w = (ui.ctx().content_rect().width() - side - CENTER_MIN).clamp(EXPLORER_MIN, 560.0);
-        if !self.explorer_folded {
-            let r = egui::Panel::right("code_explorer").resizable(true).default_size(300.0).size_range(EXPLORER_MIN..=max_w).frame(frame).show(ui, |ui| self.code_sidebar(ui, &p));
-            self.code_w = r.response.rect.width();
-        }
-        // files chosen with "Add file to chat": their paths go into the message, and chat shows
+    /// Moves paths from the explorer's "Add file to chat" action into the composer.
+    pub(super) fn take_code_chat_refs(&mut self) {
         let refs = std::mem::take(&mut self.code.chat_refs);
         if !refs.is_empty() {
             for f in refs {
@@ -351,8 +383,6 @@ impl App {
             });
         });
         ui.add_space(4.0);
-        // Cmd+Shift+F, and the search panel in the place of the tree
-        self.code.search_key(ui);
         if self.code.search_open() {
             match &project {
                 Some(pr) => {
@@ -378,26 +408,9 @@ impl App {
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).show(|ui| {
             ui.set_width(240.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            // roomy rows: the text sits well inside its highlight
-            let row = |ui: &mut egui::Ui, icon: Option<Icon>, text: &str, on: bool| -> bool {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if on {
-                    ui.painter().rect_filled(r, 8.0, p.accent.gamma_multiply(0.25));
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(r, 8.0, p.bubble);
-                }
-                let mut x = r.left() + 14.0;
-                if let Some(i) = icon {
-                    icons::paint(ui.painter(), i, egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), egui::vec2(16.0, 16.0)), if on { p.accent } else { p.weak });
-                    x += 26.0;
-                }
-                ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(14.0), p.text);
-                resp.clicked()
-            };
             ui.add_space(4.0);
             for pr in &self.state.projects {
-                if row(ui, Some(Icon::Folder), &pr.name, project.as_ref().is_some_and(|c| c.id == pr.id)) {
+                if menu_row_checked(ui, Icon::Folder, &pr.name, project.as_ref().is_some_and(|c| c.id == pr.id), p) {
                     pick = Some(pr.id.clone());
                     ui.close();
                 }
@@ -405,7 +418,7 @@ impl App {
             ui.add_space(2.0);
             ui.separator();
             ui.add_space(2.0);
-            if row(ui, Some(Icon::FolderPlus), tr("Add project…"), false) {
+            if menu_row(ui, Icon::FolderPlus, tr("Add project…"), p) {
                 add = true;
                 ui.close();
             }
@@ -476,26 +489,100 @@ impl App {
     }
 }
 
-/// Whether a thread of `project` belongs in the list for this search (empty: all of them).
-fn thread_matches(t: &crate::model::Thread, project: &Option<String>, needle: &str) -> bool {
-    !t.start && t.project == *project && (needle.is_empty() || t.title.to_lowercase().contains(needle))
+/// Whether a thread of `project` belongs in the list for this search (empty: all of them). Sub-threads
+/// are listed under their thread, which is found by a sub-thread that matches too.
+pub(super) fn thread_matches(all: &[crate::model::Thread], t: &crate::model::Thread, project: &Option<String>, needle: &str) -> bool {
+    let named = |t: &crate::model::Thread| t.title.to_lowercase().contains(needle);
+    !t.start && t.parent.is_none() && t.project == *project && (needle.is_empty() || named(t) || all.iter().any(|c| c.parent.as_deref() == Some(t.id.as_str()) && named(c)))
 }
 
-/// A row for each thread: select on a click, delete from the trash icon or the context menu.
-fn thread_rows(ui: &mut egui::Ui, threads: &[&crate::model::Thread], actions: &mut Vec<Action>, selected_id: Option<&str>, p: &theme::Palette) {
+/// How far the threads of a project are indented: past the guide line under its folder mark (18 in)
+/// with room to spare.
+const PROJECT_INDENT: f32 = 27.0;
+/// Where the mark of a thread is centred, from the left of its row.
+const GUIDE_X: f32 = 19.0;
+/// How far its sub-threads are indented: past the guide line with room to spare.
+const SUB_INDENT: f32 = GUIDE_X + 8.0;
+
+/// A row for each thread, led by its agent's mark, with its sub-threads indented below it: select on a
+/// click, delete from the trash icon or the context menu. Returns whether the pointer is over one of the
+/// rows (a sub-thread's too), and where the rows of the threads themselves are.
+pub(super) fn thread_rows(ui: &mut egui::Ui, threads: &[&crate::model::Thread], state: &crate::model::State, needle: &str, actions: &mut Vec<Action>, selected_id: Option<&str>, p: &theme::Palette) -> (bool, Vec<egui::Rect>) {
+    let mut any_hovered = false;
+    let mut rows = Vec::new();
     for t in threads {
-        let selected = selected_id == Some(t.id.as_str());
-        let (resp, delete) = list_row(ui, selected, &t.title, t.busy || t.connecting, true, p);
-        if delete {
-            actions.push(Action::DeleteThread(t.id.clone()));
-        } else if resp.clicked() {
-            actions.push(Action::Select(t.id.clone()));
+        // a search that found the thread by its name shows all of its sub-threads, else the ones it found
+        let parent_named = !needle.is_empty() && t.title.to_lowercase().contains(needle);
+        let children: Vec<_> = state.children_of(&t.id).filter(|c| needle.is_empty() || parent_named || c.title.to_lowercase().contains(needle)).collect();
+        // folded away by the arrow of the row (not while searching: what was found is shown)
+        let fold_id = ui.make_persistent_id(("sub_threads_open", &t.id));
+        let open = !needle.is_empty() || ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(true);
+        let (hovered, row, toggled) = thread_row(ui, t, (!children.is_empty()).then_some(open), state, actions, selected_id, p);
+        if toggled {
+            ui.data_mut(|d| d.insert_temp(fold_id, !open));
         }
-        resp.context_menu(|ui| {
-            if ui.button(tr("Delete thread")).clicked() {
-                actions.push(Action::DeleteThread(t.id.clone()));
-                ui.close();
+        any_hovered |= hovered;
+        rows.push(row);
+        if !children.is_empty() && open {
+            // the branch under the mark of the thread, shown while one of its sub-threads is hovered
+            let painter = ui.painter().clone();
+            let mut sub_rows = Vec::new();
+            let mut sub_hovered = false;
+            // the rows start to the right of the line (the mark of the thread is `GUIDE_X` in), so the
+            // line runs beside their highlight and never under it
+            ui.scope(|ui| {
+                ui.spacing_mut().indent = SUB_INDENT;
+                ui.indent(("sub_threads", &t.id), |ui| {
+                    for c in children {
+                        let (hovered, rect, _) = thread_row(ui, c, None, state, actions, selected_id, p);
+                        sub_hovered |= hovered;
+                        sub_rows.push(rect);
+                    }
+                });
+            });
+            if sub_hovered {
+                paint_branch(&painter, row.left() + GUIDE_X, row.bottom(), &sub_rows, p);
             }
-        });
+            any_hovered |= sub_hovered;
+        }
     }
+    (any_hovered, rows)
+}
+
+/// A tree branch: a line down at `x` from `top` to the middle of the last of `rows`, and a right angle
+/// out of it into each row, stopping just short of the row's highlight.
+fn paint_branch(painter: &egui::Painter, x: f32, top: f32, rows: &[egui::Rect], p: &theme::Palette) {
+    let Some(last) = rows.last() else { return };
+    let stroke = egui::Stroke::new(1.0, p.weak.gamma_multiply(0.35));
+    painter.vline(x, top..=last.center().y, stroke);
+    for r in rows {
+        painter.hline(x..=(r.left() - 2.0), r.center().y, stroke);
+    }
+}
+
+/// One thread's row; `fold` is whether its sub-threads are shown, when it has some. Returns whether the
+/// pointer is over it, where the row is, and whether the fold arrow was clicked.
+fn thread_row(ui: &mut egui::Ui, t: &crate::model::Thread, fold: Option<bool>, state: &crate::model::State, actions: &mut Vec<Action>, selected_id: Option<&str>, p: &theme::Palette) -> (bool, egui::Rect, bool) {
+    let selected = selected_id == Some(t.id.as_str());
+    let brand = state.connection(&t.connection).map(|c| icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()]));
+    let (resp, hit) = list_row(ui, selected, &t.title, brand, RowOpts { busy: t.busy || t.connecting, deletable: true, fold }, p);
+    // egui keeps the last interaction position for the frame the pointer leaves
+    let (hovered, rect) = (resp.hovered() && ui.input(|i| i.pointer.has_pointer()), resp.rect);
+    match hit {
+        Some(RowHit::Delete) => actions.push(Action::DeleteThread(t.id.clone())),
+        Some(RowHit::Row) => actions.push(Action::Select(t.id.clone())),
+        Some(RowHit::Fold) | None => {}
+    }
+    resp.context_menu(|ui| {
+        theme::menu_look(ui);
+        if ui.button(tr("Export conversation")).clicked() {
+            ui.ctx().copy_text(thread_markdown(t));
+            ui.close();
+        }
+        if ui.button(tr("Delete thread")).clicked() {
+            actions.push(Action::DeleteThread(t.id.clone()));
+            ui.close();
+        }
+    });
+    (hovered, rect, hit == Some(RowHit::Fold))
 }

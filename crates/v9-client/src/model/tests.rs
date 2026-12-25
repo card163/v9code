@@ -108,6 +108,43 @@ fn choices_follow_the_agent() {
 }
 
 #[test]
+fn picks_are_kept_for_the_thread_and_for_new_threads_of_its_agent() {
+    let (mut s, id) = state();
+    s.remember_choice(&id, ChoiceKind::Model, "sonnet");
+    s.remember_choice(&id, ChoiceKind::Effort, "high");
+    s.remember_choice(&id, ChoiceKind::Mode, "auto");
+    let want = s.wanted_choices(&id);
+    assert_eq!((want.model.as_deref(), want.effort.as_deref(), want.mode.as_deref()), (Some("sonnet"), Some("high"), Some("auto")));
+    // they survive a restart of the app
+    let back: State = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    assert_eq!(back.thread(&id).unwrap().chosen, want);
+    assert_eq!(back.agent_picks.len(), 1);
+    // a thread that has not started begins with what was last picked on its agent; another agent's picks do not carry over
+    let fresh = s.new_thread("c", None);
+    assert_eq!(s.wanted_choices(&fresh), want);
+    let other = s.new_thread("other", None);
+    assert_eq!(s.wanted_choices(&other), Chosen::default());
+    // a thread with messages but no picks of its own (opened when switching threads) gets them too
+    s.push_user(&fresh, "hi");
+    assert_eq!(s.wanted_choices(&fresh), want);
+    // its own picks win, for the rest it follows the agent's
+    s.remember_choice(&fresh, ChoiceKind::Model, "haiku");
+    assert_eq!(s.wanted_choices(&fresh).model.as_deref(), Some("haiku"));
+    assert_eq!(s.wanted_choices(&fresh).effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn switching_agent_forgets_the_old_agents_picks_and_remembers_the_new_agent() {
+    let (mut s, id) = state();
+    s.remember_choice(&id, ChoiceKind::Model, "sonnet");
+    assert!(s.switch_connection(&id, "d"));
+    assert_eq!(s.thread(&id).unwrap().chosen, Chosen::default());
+    assert_eq!(s.last_agent.as_deref(), Some("d"));
+    s.delete_connection("d");
+    assert_eq!(s.last_agent, None);
+}
+
+#[test]
 fn tool_calls_update_in_place() {
     let (mut s, id) = state();
     let call = ToolCall { context: Default::default(), id: "t1".into(), title: "Read".into(), kind: "read".into(), status: "in_progress".into(), text: String::new() };
@@ -309,4 +346,66 @@ fn resuming_an_interrupted_turn_adds_no_message_and_keeps_its_start() {
     assert!(t.busy);
     assert_eq!(t.items.len(), 1);
     assert_eq!(t.turn_started, started);
+}
+
+#[test]
+fn sub_threads_follow_their_thread() {
+    let (mut s, id) = state();
+    let child = s.new_child_thread(&id, "Part", None).unwrap();
+    // opened in the background: the thread on screen stays, the place and agent are the thread's
+    assert_eq!(s.selected.as_deref(), Some(id.as_str()));
+    assert_eq!(s.thread(&child).unwrap().connection, "c");
+    assert_eq!(s.children_of(&id).map(|t| t.id.clone()).collect::<Vec<_>>(), vec![child.clone()]);
+    assert!(s.new_child_thread("nope", "x", None).is_none());
+    // a title the agent gave stays; one made up afterwards does not replace it
+    s.apply(Event::Assist { thread: child.clone(), title: Some("Made up".into()), next: None, notice: None });
+    assert_eq!(s.thread(&child).unwrap().title, "Part");
+    s.apply(Event::Assist { thread: id.clone(), title: Some("Made up".into()), next: None, notice: None });
+    assert_eq!(s.thread(&id).unwrap().title, "Made up");
+    // what the agent said in its last turn only
+    let t = s.thread_mut(&child).unwrap();
+    t.items = vec![Item::User("a".into()), Item::Agent("old".into()), Item::User("b".into()), Item::Agent("one".into()), Item::Agent("two".into()), Item::Notice("Stopped.".into())];
+    assert_eq!(s.thread(&child).unwrap().last_reply(), "one\n\ntwo");
+    assert_eq!(s.thread(&child).unwrap().last_failure(), Some("Stopped."));
+    // and an older record without the field still loads
+    let json = serde_json::to_string(s.thread(&id).unwrap()).unwrap().replace("\"parent\":null,", "");
+    assert!(serde_json::from_str::<Thread>(&json).unwrap().parent.is_none());
+    s.delete_thread(&id);
+    assert!(s.threads.is_empty());
+}
+
+#[test]
+fn thread_tabs_follow_what_was_opened_and_closing_one_keeps_the_thread() {
+    let (mut s, a) = state();
+    let b = s.new_thread("c", None);
+    let c = s.new_thread("c", None);
+    // the thread on screen has a tab; the ones opened before it were not tended yet
+    assert!(s.tend_thread_tabs());
+    assert_eq!(s.thread_tabs, vec![c.clone()]);
+    s.selected = Some(a.clone());
+    s.tend_thread_tabs();
+    s.selected = Some(b.clone());
+    s.tend_thread_tabs();
+    assert_eq!(s.thread_tabs, vec![c.clone(), a.clone(), b.clone()]);
+    assert!(!s.tend_thread_tabs(), "nothing more to do");
+    // closing the one on screen shows the next tab, else the previous; the thread stays
+    assert_eq!(s.close_thread_tab(&b), Some(a.clone()));
+    assert!(s.thread(&b).is_some());
+    s.selected = Some(a.clone());
+    assert_eq!(s.close_thread_tab(&a), Some(c.clone()));
+    // closing a tab that is not on screen changes nothing else
+    let d = s.new_thread("c", None);
+    s.tend_thread_tabs();
+    s.selected = Some(c.clone());
+    assert_eq!(s.close_thread_tab(&d), None);
+    assert_eq!(s.selected.as_deref(), Some(c.as_str()));
+    // the last tab: nothing is selected, and the thread is still in the list
+    assert_eq!(s.close_thread_tab(&c), None);
+    assert!(s.selected.is_none() && s.thread(&c).is_some());
+    // deleted threads and the start page's thread have no tab
+    s.delete_thread(&a);
+    s.thread_tabs.push(a.clone());
+    let start = s.new_start_thread("c", None);
+    s.tend_thread_tabs();
+    assert!(!s.thread_tabs.contains(&a) && !s.thread_tabs.contains(&start));
 }

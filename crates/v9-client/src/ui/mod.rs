@@ -17,7 +17,7 @@ use crate::model::{new_id, Connection, Event, Item, Project, State};
 use crate::runtime::{Backend, Cmd, Out};
 use crate::store;
 use crate::terminal;
-use crate::theme;
+use crate::theme::{self, Tip};
 
 pub(crate) mod document;
 mod actions;
@@ -40,7 +40,9 @@ mod panes;
 mod send;
 mod settings;
 mod settings_widgets;
+mod skills_page;
 mod sidebar;
+mod statusbar;
 mod style;
 mod tabs;
 mod target;
@@ -61,6 +63,7 @@ mod tests;
 pub use self::artifact::*;
 pub use self::markdown::*;
 use self::settings_widgets::*;
+use self::skills_page::SkillsView;
 use self::{demo::*, draft::*, send::*, settings::*, widgets::*};
 pub use self::style::*;
 pub(crate) use self::{diff::diff_lines, widgets::{dialog_button, primary_button}};
@@ -89,6 +92,8 @@ enum Action {
     RevealProject(String),
     RemoveProject(String),
     Select(String),
+    /// Takes a thread's tab out of the chat view's top bar (the thread stays).
+    CloseThreadTab(String),
     Send(String),
     Stop(String),
     /// Changes the permission mode or the model of a thread's session.
@@ -98,8 +103,6 @@ enum Action {
     ToggleChanges,
     TogglePane,
     OpenTab(Pane),
-    /// Shows a project's source control in the side pane.
-    OpenSource(String),
     CloseTab(Pane),
     /// Send from the start page: a new thread, then its first message.
     StartThread,
@@ -221,14 +224,19 @@ struct LiveQuestion {
 pub struct App {
     /// A newer release on GitHub, once the background check finds one.
     update: crate::update::Shared,
+    /// The version in the top bar was clicked: when the answer arrived (None while it is awaited), so the
+    /// answer is shown beside the version for a few seconds.
+    version_check: Option<Option<Instant>>,
     state: State,
     backend: Backend,
     path: PathBuf,
     draft: Draft,
     settings_open: bool,
-    /// Which page of the settings window is showing (index into `SETTINGS_PAGES`).
+    /// Which settings page is showing (index into `SETTINGS_PAGES`).
     settings_page: usize,
     settings_search: String,
+    /// The Skills page of the settings.
+    skills: SkillsView,
     probes: std::collections::HashMap<String, String>,
     /// What each server (by host) last said about its memory, for the trend in the connection settings.
     server_stats: std::collections::HashMap<String, trend::ServerStats>,
@@ -276,11 +284,11 @@ pub struct App {
     /// Where the conversation is on screen, and a right-click in it that was kept from egui (so the
     /// selected text stays selected) for the message menu.
     chat_rect: Option<egui::Rect>,
-    /// The sidebar can be folded away from the top bar.
+    /// Whether the active view's sidebar is visible beside the icon rail.
     sidebar_open: bool,
-    /// Window layout rules: the sidebar's width last frame (and a counter that renews its saved
-    /// width when it is folded by dragging), the side pane's width, its slide-in progress (0..1),
-    /// how much the window was widened to make room for it, and the window width it grows from.
+    /// The left sidebar shows Git instead of chats or files.
+    source_sidebar: bool,
+    /// The widths and animation state used by the window layout.
     side_w: f32,
     side_gen: u32,
     pane_w: f32,
@@ -288,7 +296,6 @@ pub struct App {
     prev_pane_open: bool,
     last_screen_w: f32,
     code_w: f32,
-    explorer_folded: bool,
     side_auto_folded: bool,
     last_min_w: f32,
     /// Threads visited, for the back and forward buttons: the list, where we are in it, the thread
@@ -301,6 +308,7 @@ pub struct App {
     /// Code mode: the explorer and the editor tabs.
     code: crate::code::CodeView,
     scm: crate::scm::Scm,
+    source_count: sidebar::SourceCount,
     /// Where the composer box was drawn last frame: the + menu opens above it.
     box_rect: Option<egui::Rect>,
     /// Height of the floating message box with its status line (it covers the end of the conversation).
@@ -324,6 +332,9 @@ pub struct App {
     started: std::collections::HashSet<String>,
     /// Threads whose connection dropped: the attempt about to be made and when.
     reconnect: HashMap<String, (u32, Instant)>,
+    /// Threads whose session was just opened and is being put back to the user's mode, model and effort:
+    /// what is still to change, or `None` until the session's own choices have arrived.
+    restoring: HashMap<String, Option<Vec<(ChoiceKind, String)>>>,
     /// Threads whose reconnecting ran out of tries, and when: said above the box for a while.
     gave_up: HashMap<String, Instant>,
     /// Threads whose connection dropped in the middle of a turn, and when: once the agent is
@@ -359,9 +370,7 @@ pub struct App {
     file_open: bool,
     /// The file the File tab shows.
     side_file: Option<side_file::SideFile>,
-    /// Changed-file counts of the projects, for the badge on their source control icon, which stays while there are changes.
-    source_counts: sidebar::SourceCounts,
-    /// The project the source control tab shows (else the open thread's, else the first).
+    /// The project explicitly selected in source control.
     scm_project: Option<String>,
     terminal_open: bool,
     browser_open: bool,
@@ -395,6 +404,11 @@ impl App {
         crate::local::set_agent_terminal(state.agent_terminal);
         crate::local::set_agent_app(state.agent_app);
         crate::local::set_agent_http(state.agent_http);
+        // not in tests: the choices are one for the whole process, and every test builds an app (see `skills::CHOICES_TEST_LOCK`)
+        if !cfg!(test) {
+            crate::skills::set_choices(state.skills_choices.clone());
+            crate::skills::set_audiences(state.skills_audiences.clone());
+        }
         let voice_lang = state.voice_lang.clone();
         let fold_memory = state.code_folds.clone();
         let (code_tabs, code_scroll, code_active, code_front, editor_opts) = (state.code_tabs.clone(), state.code_scroll.clone(), state.code_active, state.code_front, state.editor);
@@ -404,9 +418,11 @@ impl App {
         }
         App {
             update: crate::update::spawn(repaint.clone()),
+            version_check: None,
             settings_open: state.connections.is_empty(),
             settings_page: 0,
             settings_search: String::new(),
+            skills: SkillsView::default(),
             state,
             backend: Backend::start(repaint),
             path,
@@ -440,6 +456,7 @@ impl App {
             editing: None,
             chat_rect: None,
             sidebar_open: true,
+            source_sidebar: false,
             side_w: 310.0,
             side_gen: 0,
             pane_w: 480.0,
@@ -447,7 +464,6 @@ impl App {
             prev_pane_open: false,
             last_screen_w: 0.0,
             code_w: 300.0,
-            explorer_folded: false,
             side_auto_folded: false,
             last_min_w: 0.0,
             nav: Vec::new(),
@@ -456,6 +472,7 @@ impl App {
             nav_moving: false,
             secondary_pos: None,
             scm: crate::scm::Scm::default(),
+            source_count: Default::default(),
             code: {
                 // developer aid: V9_DEMO_CODE=<file> starts in code mode with that file open
                 let mut v = crate::code::CodeView::default();
@@ -496,6 +513,7 @@ impl App {
             viewing: None,
             started: Default::default(),
             reconnect: HashMap::new(),
+            restoring: HashMap::new(),
             gave_up: HashMap::new(),
             interrupted: HashMap::new(),
             compacting: Default::default(),
@@ -517,7 +535,6 @@ impl App {
             source_open: false,
             file_open: false,
             side_file: None,
-            source_counts: Default::default(),
             scm_project: None,
             terminal_open: false,
             browser_open: false,
@@ -619,8 +636,8 @@ impl eframe::App for App {
             self.request_diff();
         }
         self.track_nav();
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
-            self.sidebar_open = !self.sidebar_open;
+        if !self.settings_open && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.toggle_sidebar();
         }
         if cfg!(windows) {
             window_edges(ui.ctx());
@@ -628,34 +645,50 @@ impl eframe::App for App {
         // what the file menus asked for in the last frame
         file_menu::publish_roots(ui.ctx(), self.state.projects.iter().flat_map(|p| p.roots().into_iter().map(std::path::PathBuf::from)).collect());
         // the keys of the file menu act on the file under the pointer, else the one in front
-        if let Some(path) = file_menu::take_hover(ui.ctx()).or_else(|| self.front_file()) {
-            file_menu::run_keys(ui.ctx(), &path);
+        let hovered_file = file_menu::take_hover(ui.ctx());
+        if !self.settings_open {
+            if let Some(path) = hovered_file.or_else(|| self.front_file()) {
+                file_menu::run_keys(ui.ctx(), &path);
+            }
         }
         for cmd in file_menu::take_cmds(ui.ctx()) {
             self.on_file_cmd(cmd);
         }
-        self.layout_rules(ui.ctx());
-        self.sidebar(ui, &mut actions);
-        self.topbar(ui, &mut actions);
-        if self.state.code_mode {
-            self.code.watch_disk(ui.ctx());
-            self.code_explorer_panel(ui);
-            self.code_panel(ui, &mut actions);
-        } else {
-            self.side_pane(ui, &mut actions);
-            if !(self.pane_open && self.pane_max && self.state.selected.is_some()) {
-                self.main_panel(ui, &mut actions);
-            }
-        }
-        self.restore_dialog(ui.ctx(), &mut actions);
         #[cfg(target_os = "macos")]
         if about_menu::requested(ui.ctx()) {
-            self.settings_search.clear();
-            self.settings_page = SETTINGS_PAGES.iter().position(|p| p.title == "About Us").unwrap();
-            self.settings_open = true;
+            self.open_settings_page("About Us");
         }
-        self.settings(ui.ctx());
-        self.add_project_dialog(ui.ctx());
+
+        self.topbar(ui, &mut actions);
+        self.statusbar(ui);
+        self.activity_bar(ui);
+        self.layout_rules(ui.ctx());
+        if self.settings_open {
+            self.settings_sidebar(ui);
+            self.settings_content(ui);
+        } else {
+            self.apply_pending_editor_font(ui.ctx());
+            self.skills.stale();
+            if self.state.code_mode && self.code.search_key(ui) {
+                self.source_sidebar = false;
+                self.show_sidebar();
+            }
+            self.sidebar(ui, &mut actions);
+            if self.source_diff_visible() {
+                self.source_diff_panel(ui);
+            } else if self.state.code_mode {
+                self.code.watch_disk(ui.ctx());
+                self.take_code_chat_refs();
+                self.code_panel(ui, &mut actions);
+            } else {
+                self.side_pane(ui, &mut actions);
+                if !(self.pane_open && self.pane_max && self.state.selected.is_some()) {
+                    self.main_panel(ui, &mut actions);
+                }
+            }
+            self.restore_dialog(ui.ctx(), &mut actions);
+            self.add_project_dialog(ui.ctx());
+        }
         if actions.iter().any(|a| matches!(a, Action::Select(_) | Action::NewThread)) {
             // picking or starting a thread brings the conversation tab forward
             self.code.file_front = false;
@@ -691,6 +724,7 @@ impl eframe::App for App {
 /// Window layout limits: the least width the sidebar keeps before it folds away, the least the
 /// conversation keeps, the narrowest side pane, and the narrowest window.
 const BAR_HEIGHT: f32 = 44.0;
+const ACTIVITY_WIDTH: f32 = 48.0;
 const SIDE_MIN: f32 = 230.0;
 const CENTER_MIN: f32 = 440.0;
 const PANE_MIN: f32 = 320.0;

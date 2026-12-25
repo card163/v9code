@@ -98,7 +98,9 @@ pub(crate) fn show(ui: &mut Ui, path: &Path, text: &str) -> Option<PathBuf> {
 }
 
 fn show_in_area(ui: &mut Ui, path: &Path, text: &str, area: ScrollArea) -> Option<PathBuf> {
-    let p = theme::palette(false);
+    // the page follows the window theme: white paper in light, the editor background in dark
+    let dark = ui.visuals().dark_mode;
+    let p = theme::palette(dark);
     ui.data_mut(|d| {
         d.insert_temp(
             ui_key("document-base"),
@@ -106,15 +108,17 @@ fn show_in_area(ui: &mut Ui, path: &Path, text: &str, area: ScrollArea) -> Optio
         )
     });
     Frame::new()
-        .fill(Color32::WHITE)
+        .fill(if dark { p.bg } else { Color32::WHITE })
         .inner_margin(18)
         .show(ui, |ui| {
-            *ui.visuals_mut() = Visuals::light();
+            if !dark {
+                *ui.visuals_mut() = Visuals::light();
+            }
             ui.style_mut()
                 .text_styles
                 .insert(TextStyle::Body, FontId::proportional(16.));
             ui.style_mut().interaction.selectable_labels = true;
-            area.id_salt(("document", path))
+            let out = area.id_salt(("document", path))
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| {
                     ui.set_width((ui.available_width() - 12.).max(40.));
@@ -199,7 +203,7 @@ fn show_in_area(ui: &mut Ui, path: &Path, text: &str, area: ScrollArea) -> Optio
                                     ui.painter().hline(
                                         ui.max_rect().x_range(),
                                         ui.cursor().top(),
-                                        Stroke::new(1., Color32::from_gray(233)),
+                                        Stroke::new(1., if dark { p.line } else { Color32::from_gray(233) }),
                                     );
                                 }
                             }
@@ -213,9 +217,13 @@ fn show_in_area(ui: &mut Ui, path: &Path, text: &str, area: ScrollArea) -> Optio
                     if changed {
                         layout.reindex(first);
                     }
-                    ui.set_min_height(layout.offsets.last().copied().unwrap_or_default() + 36.);
+                    // pad down to the end of the document; `set_min_height` counts from the cursor, which sits at
+                    // the last drawn row, and would leave a blank area below the text
+                    let end = origin + layout.offsets.last().copied().unwrap_or_default();
+                    ui.add_space((end - ui.cursor().top()).max(0.));
                     ui.data_mut(|d| d.insert_temp(key, layout));
                 });
+            ui.data_mut(|d| d.insert_temp(ui_key("document-size"), (out.content_size.y, out.inner_rect.height())));
         });
     ui.data_mut(|d| {
         d.remove::<PathBuf>(ui_key("document-base"));
@@ -548,4 +556,28 @@ fn long_document_viewport() {
             );
         }
     }
+}
+
+#[test]
+fn preview_is_as_tall_as_its_rows() {
+    let ctx = Context::default();
+    crate::ui::install_fonts(&ctx);
+    let text: String = (0..60).map(|i| format!("## Section {i}\n\npara {i} text\n\n```rust\nfn a() {{}}\n```\n\n- item {i}\n- item b\n\n")).collect();
+    let (mut size, mut total) = ((0.0, 0.0), 0.0);
+    for frame in 0..6 {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 720.))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            CentralPanel::default().show(ui, |ui| {
+                let mut area = ScrollArea::vertical();
+                if frame >= 2 {
+                    area = area.vertical_scroll_offset(8000.);
+                }
+                show_in_area(ui, Path::new("p.md"), &text, area);
+                size = ui.data(|d| d.get_temp::<(f32, f32)>(ui_key("document-size"))).unwrap_or_default();
+                total = *DocumentLayout::new(&cached_blocks(&text), ui.scope_id()).offsets.last().unwrap();
+            });
+        });
+        output.textures_delta.clear();
+    }
+    assert!(size.0 <= total + 1.0, "content {} is taller than the document {}", size.0, total);
 }

@@ -24,11 +24,21 @@ pub struct EditorOpts {
     pub indent_guides: bool,
     #[serde(default = "yes")]
     pub bracket_colours: bool,
+    /// Font size of the code, in points.
+    #[serde(default = "font_size")]
+    pub font_size: f32,
+    /// Line height in points; 0 follows the font size.
+    #[serde(default)]
+    pub line_height: f32,
+}
+
+fn font_size() -> f32 {
+    14.0
 }
 
 impl Default for EditorOpts {
     fn default() -> Self {
-        EditorOpts { minimap: true, sticky_scroll: true, indent_guides: true, bracket_colours: true }
+        EditorOpts { minimap: true, sticky_scroll: true, indent_guides: true, bracket_colours: true, font_size: font_size(), line_height: 0.0 }
     }
 }
 
@@ -44,6 +54,10 @@ pub struct State {
     #[serde(serialize_with = "serialize_threads")]
     pub threads: Vec<Thread>,
     pub selected: Option<String>,
+    /// The threads that have a tab in the top bar of the chat view, in the order they were opened. A tab is
+    /// only a shortcut: closing it leaves the thread in the list.
+    #[serde(default)]
+    pub thread_tabs: Vec<String>,
     /// "" follows the system, otherwise "light" or "dark".
     #[serde(default)]
     pub theme: String,
@@ -86,6 +100,9 @@ pub struct State {
     pub code_front: bool,
     #[serde(default)]
     pub editor: EditorOpts,
+    /// The editor's font family list, as VS Code's `editor.fontFamily`; empty is the default monospace font.
+    #[serde(default)]
+    pub editor_font: String,
     /// The editor greys in a prediction of the code that follows the caret, written by a connected agent.
     #[serde(default)]
     pub inline_suggest: bool,
@@ -98,6 +115,18 @@ pub struct State {
     /// Agents may make network requests from this computer (the first request to a host asks).
     #[serde(default = "yes")]
     pub agent_http: bool,
+    /// Skills the user switched on or off, by the real path of the skill's folder (see `skills`).
+    #[serde(default)]
+    pub skills_choices: Vec<(String, bool)>,
+    /// Who the user said a skill is for ("all", "claude" or "codex"), by the same path, where it is not what the skill's place says.
+    #[serde(default)]
+    pub skills_audiences: Vec<(String, String)>,
+    /// The connection (agent) of the thread the user last started or switched to: new threads begin with it.
+    #[serde(default)]
+    pub last_agent: Option<String>,
+    /// The mode, model and effort last picked on each connection: a new thread begins with them.
+    #[serde(default)]
+    pub agent_picks: Vec<(String, Chosen)>,
 }
 
 impl State {
@@ -141,6 +170,34 @@ impl State {
         self.projects.iter().find(|p| p.id == id)
     }
 
+    /// The user picked `value` for `kind` in a thread: kept for that thread and for new threads on its connection.
+    pub fn remember_choice(&mut self, thread: &str, kind: ChoiceKind, value: &str) {
+        let Some(t) = self.thread_mut(thread) else { return };
+        t.chosen.set(kind, value);
+        let connection = t.connection.clone();
+        match self.agent_picks.iter_mut().find(|(c, _)| *c == connection) {
+            Some((_, picks)) => picks.set(kind, value),
+            None => {
+                let mut picks = Chosen::default();
+                picks.set(kind, value);
+                self.agent_picks.push((connection, picks));
+            }
+        }
+    }
+
+    /// What a thread's agent is put back to once its session is open: the thread's own picks and, for what it
+    /// has none of (a new thread, or an older one opened for the first time), what was last picked on its connection.
+    pub fn wanted_choices(&self, thread: &str) -> Chosen {
+        let Some(t) = self.thread(thread) else { return Chosen::default() };
+        let mut want = t.chosen.clone();
+        if let Some((_, picks)) = self.agent_picks.iter().find(|(c, _)| *c == t.connection) {
+            want.mode = want.mode.or_else(|| picks.mode.clone());
+            want.model = want.model.or_else(|| picks.model.clone());
+            want.effort = want.effort.or_else(|| picks.effort.clone());
+        }
+        want
+    }
+
     pub fn new_thread(&mut self, connection: &str, project: Option<&str>) -> String {
         let id = new_id();
         self.threads.push(Thread {
@@ -163,16 +220,77 @@ impl State {
         id
     }
 
+    /// Keeps the tabs in line with the threads: tabs of threads that are gone drop out (the thread of the
+    /// start page has none yet), and the thread on screen has one. Returns whether anything changed.
+    pub fn tend_thread_tabs(&mut self) -> bool {
+        let before = self.thread_tabs.len();
+        let threads = &self.threads;
+        self.thread_tabs.retain(|id| threads.iter().any(|t| t.id == *id && !t.start));
+        let mut changed = self.thread_tabs.len() != before;
+        if let Some(id) = self.selected.clone() {
+            if self.thread(&id).is_some_and(|t| !t.start) && !self.thread_tabs.contains(&id) {
+                self.thread_tabs.push(id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Takes a thread's tab away; the thread stays. When it was the thread on screen, the neighbour tab's
+    /// thread (the next, else the previous) is returned to be shown, and with no tab left nothing is selected
+    /// (the start page then comes up).
+    pub fn close_thread_tab(&mut self, id: &str) -> Option<String> {
+        let at = self.thread_tabs.iter().position(|t| t == id)?;
+        self.thread_tabs.remove(at);
+        if self.selected.as_deref() != Some(id) {
+            return None;
+        }
+        let next = self.thread_tabs.get(at).or_else(|| at.checked_sub(1).and_then(|p| self.thread_tabs.get(p))).cloned();
+        if next.is_none() {
+            self.selected = None;
+        }
+        next
+    }
+
     pub fn delete_thread(&mut self, id: &str) {
-        self.threads.retain(|t| t.id != id);
+        // its sub-threads go with it
+        self.threads.retain(|t| t.id != id && t.parent.as_deref() != Some(id));
         if self.selected.as_deref() == Some(id) {
             self.selected = self.threads.last().map(|t| t.id.clone());
         }
     }
 
+    /// A sub-thread of `parent`, in its project and on its connection (or on `connection`), left to
+    /// the caller to start; the thread on screen stays what it was.
+    pub fn new_child_thread(&mut self, parent: &str, title: &str, connection: Option<&str>) -> Option<String> {
+        let p = self.thread(parent)?;
+        let (project, parent_connection) = (p.project.clone(), p.connection.clone());
+        let selected = self.selected.clone();
+        let id = self.new_thread(connection.unwrap_or(&parent_connection), project.as_deref());
+        self.selected = selected;
+        let t = self.thread_mut(&id)?;
+        t.parent = Some(parent.to_string());
+        if !title.is_empty() {
+            t.title = title.to_string();
+            t.title_given = true;
+        }
+        Some(id)
+    }
+
+    /// The sub-threads of a thread, oldest first.
+    pub fn children_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
+        self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
+    }
+
     pub fn delete_connection(&mut self, id: &str) {
         self.connections.retain(|c| c.id != id);
+        self.agent_picks.retain(|(c, _)| c != id);
+        if self.last_agent.as_deref() == Some(id) {
+            self.last_agent = None;
+        }
         self.threads.retain(|t| t.connection != id);
+        let alive: Vec<String> = self.threads.iter().map(|t| t.id.clone()).collect();
+        self.threads.retain(|t| t.parent.as_ref().is_none_or(|p| alive.contains(p)));
         if self.selected.as_ref().is_some_and(|s| self.thread(s).is_none()) {
             self.selected = self.threads.last().map(|t| t.id.clone());
         }
@@ -258,7 +376,10 @@ impl State {
         t.connecting = false;
         t.takes_images = None;
         t.choices = Default::default();
+        // another agent offers other models
+        t.chosen = Default::default();
         t.suggestion = None;
+        self.last_agent = Some(connection.to_string());
         true
     }
 

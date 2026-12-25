@@ -29,6 +29,8 @@ docs 与规范    README.md（产品与用法）、DEVELOPMENT.md（本文）
 
 界面层可以依赖逻辑层，反过来不行。
 
+悬停提示一律用 `.tip(..)`（`theme::Tip`，黑底白字小号，行距已调好），不直接用 egui 的 `on_hover_text`；`theme::tip_tests` 里有一条测试扫描源码，发现直接调用会失败。
+
 带外框的文本输入框一律用 `theme::input(ui, egui::TextEdit::…)` 添加（所有输入框共用同一圈静态描边和 `INPUT_MARGIN` 内边距；自己要不同内边距的用 `theme::input_with`）；自己画外框、`TextEdit` 用 `.frame(…)` 去掉外框的除外。`theme::tests` 里有一条测试扫描源码，直接 `ui.add(egui::TextEdit::…)` 且没有 `.frame(` 的会让测试失败。
 
 ### `ui/` 目录

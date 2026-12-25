@@ -31,7 +31,7 @@ pub fn chat_dir() -> String {
 
 /// What an agent should know about this computer before it works on it: the system, the shell its
 /// terminals start, the folders, and what the user has allowed it to use.
-pub fn computer_info(cwd: &str) -> Value {
+pub fn computer_info(cwd: &str, agent: Option<&str>) -> Value {
     let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
     let shell = if cfg!(windows) { std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()) } else { std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()) };
     let os = match std::env::consts::OS {
@@ -53,6 +53,8 @@ pub fn computer_info(cwd: &str) -> Value {
         "document_plugins": cfg!(any(windows, target_os = "macos")),
         "mac_plugins": cfg!(target_os = "macos"),
         "spreadsheets": true,
+        // the enabled skills: name and description, for the agent to ask for by name
+        "skills": crate::skills::announcement(cwd, agent),
     })
 }
 

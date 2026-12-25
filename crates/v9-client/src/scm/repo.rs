@@ -2,9 +2,22 @@
 
 use super::*;
 
+const STATUS_ARGS: &[&str] = &["status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"];
+
+impl CommitMode {
+    pub(super) fn available(self, info: &Info, has_message: bool) -> bool {
+        let has_changes = !info.changes.is_empty();
+        match self {
+            Self::Commit => has_message && has_changes,
+            Self::Amend => info.has_commits && !info.merging && !info.rebasing && (has_message || has_changes),
+            Self::Push | Self::Sync => info.has_remote && has_message && has_changes,
+        }
+    }
+}
+
 impl RepoView {
     pub(super) fn new(idx: usize, dir: PathBuf) -> RepoView {
-        RepoView { idx, dir, repo: Repo::Unknown, message: String::new(), notice: None, selected: None, diff: None, log: Vec::new(), last: None, force: true, job: None, publish: None, confirm: None, new_branch: None, open: true, conflicts_open: true, staged_open: true, changes_open: true, stash_open: true, history_open: true, open_request: None, decos: Decos::default() }
+        RepoView { idx, dir, repo: Repo::Unknown, message: String::new(), notice: None, selected: None, diff: None, picked_change: false, log: Vec::new(), last: None, force: true, job: None, publish: None, confirm: None, new_branch: None, open: true, conflicts_open: true, staged_open: true, changes_open: true, stash_open: true, history_open: true, open_request: None, decos: Decos::default() }
     }
 
     pub(super) fn name(&self) -> String {
@@ -23,6 +36,7 @@ impl RepoView {
         self.last = Some(Instant::now());
         if !self.dir.is_dir() {
             self.repo = Repo::Missing;
+            self.clear_selection();
             return;
         }
         let root = match git(&self.dir, &["rev-parse", "--show-toplevel"]) {
@@ -30,11 +44,11 @@ impl RepoView {
             Err(e) => {
                 self.repo = if e.contains("git not found") { Repo::NoGit } else { Repo::NoRepo };
                 self.log.clear();
-                self.diff = None;
+                self.clear_selection();
                 return;
             }
         };
-        let status = git(&root, &["status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"]).unwrap_or_default();
+        let status = git(&root, STATUS_ARGS).unwrap_or_default();
         let (branch, upstream, ahead, behind, mut changes) = parse_status(&status);
         changes.sort_by_cached_key(|c| c.path.to_lowercase());
         let has_commits = git(&root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
@@ -63,10 +77,7 @@ impl RepoView {
         if let Some((path, staged)) = self.selected.clone() {
             match changes.iter().find(|c| c.path == path && (c.conflicted() || if staged { c.staged() } else { c.unstaged() })) {
                 Some(c) => self.diff = Some(diff_of(&root, c, staged)),
-                None => {
-                    self.selected = None;
-                    self.diff = None;
-                }
+                None => self.clear_selection(),
             }
         }
         let ignored: Vec<String> = git(&root, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]).unwrap_or_default().split('\0').filter(|r| !r.is_empty()).map(str::to_string).collect();
@@ -98,7 +109,14 @@ impl RepoView {
         if let Some(root) = self.root() {
             self.diff = Some(diff_of(&root, c, staged));
             self.selected = Some((c.path.clone(), staged));
+            self.picked_change = true;
         }
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.diff = None;
+        self.picked_change = false;
     }
 
     pub(super) fn init(&mut self) {
@@ -106,22 +124,52 @@ impl RepoView {
         self.force = true;
     }
 
-    pub(super) fn commit(&mut self) {
-        let Some(info) = self.info().cloned() else { return };
+    pub(super) fn commit(&mut self, mode: CommitMode) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(mut info) = self.info().cloned() else { return };
+        let status = match git(&info.root, STATUS_ARGS) {
+            Ok(status) => status,
+            Err(error) => {
+                self.notice = Some(error);
+                return;
+            }
+        };
+        // Recheck the index before deciding which changes to stage.
+        info.changes = parse_status(&status).4;
+        let msg = self.message.trim().to_string();
+        if !mode.available(&info, !msg.is_empty()) {
+            return;
+        }
         if info.changes.iter().any(|c| c.conflicted()) {
             self.notice = Some(tr("Resolve the merge conflicts first.").to_string());
             return;
         }
-        if !info.changes.iter().any(|c| c.staged()) {
+        if !info.changes.is_empty() && !info.changes.iter().any(|c| c.staged()) {
             self.act(&["add", "-A"]);
             if self.notice.is_some() {
                 return;
             }
         }
-        let msg = self.message.trim().to_string();
-        self.act(&["commit", "-m", &msg]);
-        if self.notice.is_none() {
-            self.message.clear();
+        let mut args = vec!["commit"];
+        if mode == CommitMode::Amend {
+            args.push("--amend");
+        }
+        if msg.is_empty() {
+            args.push("--no-edit");
+        } else {
+            args.extend(["-m", msg.as_str()]);
+        }
+        self.act(&args);
+        if self.notice.is_some() {
+            return;
+        }
+        self.message.clear();
+        match mode {
+            CommitMode::Push => self.push(false),
+            CommitMode::Sync => self.push(true),
+            CommitMode::Commit | CommitMode::Amend => {}
         }
     }
 
@@ -137,11 +185,16 @@ impl RepoView {
         }
     }
 
-    pub(super) fn sync(&mut self) {
-        let Some(info) = self.info().cloned() else { return };
-        let root = info.root.clone();
-        self.spawn("Syncing…", move || {
-            if info.upstream {
+    /// Push the current branch, optionally pulling its upstream first.
+    pub(super) fn push(&mut self, pull_first: bool) {
+        let Some(info) = self.info() else { return };
+        if self.job.is_some() {
+            return;
+        }
+        let (root, upstream) = (info.root.clone(), info.upstream);
+        let label = if pull_first { "Syncing…" } else { "Pushing…" };
+        self.spawn(label, move || {
+            if pull_first && upstream {
                 // a diverged branch is merged; conflicts stop here, to be settled and synced again
                 git(&root, &["pull", "--no-rebase", "--no-edit"]).map_err(|e| {
                     if e.contains("CONFLICT") || e.contains("conflict") || e.contains("Automatic merge failed") {
@@ -150,10 +203,17 @@ impl RepoView {
                         e
                     }
                 })?;
-                git(&root, &["push"])
-            } else {
-                git(&root, &["push", "-u", "origin", "HEAD"])
             }
+            if upstream {
+                return git(&root, &["push"]);
+            }
+            let remotes = git(&root, &["remote"])?;
+            let mut names = remotes.lines();
+            let remote = match (names.next(), names.next()) {
+                (Some(only), None) => only,
+                _ => "origin",
+            };
+            git(&root, &["push", "-u", remote, "HEAD"])
         });
     }
 

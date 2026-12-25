@@ -17,15 +17,57 @@ pub(super) fn transcript(items: &[Item]) -> Option<String> {
     (!keep.trim().is_empty()).then_some(keep.trim_end().to_string())
 }
 
+/// What the user last picked for the mode, the model and the effort: kept in the state file so that a
+/// session that is opened again (a reconnect, a restart) goes on with the same picks, not the agent's defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Chosen {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+impl Chosen {
+    pub fn get(&self, kind: ChoiceKind) -> Option<&str> {
+        match kind {
+            ChoiceKind::Mode => self.mode.as_deref(),
+            ChoiceKind::Model => self.model.as_deref(),
+            ChoiceKind::Effort => self.effort.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, kind: ChoiceKind, value: &str) {
+        let slot = match kind {
+            ChoiceKind::Mode => &mut self.mode,
+            ChoiceKind::Model => &mut self.model,
+            ChoiceKind::Effort => &mut self.effort,
+        };
+        *slot = Some(value.to_string());
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Thread {
     pub id: String,
+    /// The mode, model and effort the user picked for this thread.
+    #[serde(default)]
+    pub chosen: Chosen,
     /// The thread behind the start page: its agent runs so that the modes and models are there, it is not
     /// listed, and it is dropped when left without a message. The first message makes it an ordinary thread.
     #[serde(default)]
     pub start: bool,
     pub title: String,
+    /// The title was given (by the agent that opened this thread) and stays: the title the agent's
+    /// side session makes up after a turn does not replace it.
+    #[serde(default)]
+    pub title_given: bool,
     pub project: Option<String>,
+    /// The thread whose agent opened this one as a sub-thread for part of a bigger task; it is
+    /// listed under that thread and goes when that thread goes.
+    #[serde(default)]
+    pub parent: Option<String>,
     pub connection: String,
     pub items: Vec<Item>,
     /// The ACP session this thread talks to; used to pick the conversation up again after a restart.
@@ -109,6 +151,24 @@ pub struct Thread {
 pub(super) struct Saved(std::sync::Mutex<Option<std::sync::Arc<Box<serde_json::value::RawValue>>>>);
 
 impl Thread {
+    /// Everything of the conversation after the last message of the user (what the agent said in
+    /// the turn that is running or has just ended).
+    fn since_last_user(&self) -> &[Item] {
+        let from = self.items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |n| n + 1);
+        &self.items[from..]
+    }
+
+    /// What the agent said in the last turn, its messages one after the other.
+    pub fn last_reply(&self) -> String {
+        let said: Vec<&str> = self.since_last_user().iter().filter_map(|i| if let Item::Agent(t) = i { Some(t.as_str()) } else { None }).collect();
+        said.join("\n\n")
+    }
+
+    /// The last problem noted in the last turn (a failed start, a closed connection), if any.
+    pub fn last_failure(&self) -> Option<&str> {
+        self.since_last_user().iter().rev().find_map(|i| if let Item::Notice(t) = i { Some(t.as_str()) } else { None })
+    }
+
     /// Records a passing problem; the same one again only raises its count and restarts its timer.
     pub fn alert(&mut self, text: &str) {
         let now = std::time::Instant::now();

@@ -22,6 +22,14 @@ mod dialogs;
 mod repo;
 mod status;
 mod view;
+
+pub(crate) use self::view::selector_row;
+
+/// Keep the full-width floating scrollbar and a gap outside the Git controls.
+pub(crate) fn sidebar_scroll_margin(ui: &egui::Ui) -> egui::Margin {
+    let scroll = ui.spacing().scroll;
+    egui::Margin { right: (scroll.bar_width + scroll.bar_outer_margin + 4.0).ceil() as i8, ..egui::Margin::ZERO }
+}
 /// The text of the file as git has it in the index (what was staged last, else the last commit), for
 /// the margin of the editor. None for a file git does not know, or when there is no git here.
 pub fn index_text(path: &Path) -> Option<String> {
@@ -39,10 +47,19 @@ mod tests;
 
 pub use self::{deco::*, status::*};
 use self::cmd::*;
+use crate::theme::Tip;
 
 struct Job {
     rx: Receiver<Result<String, String>>,
     label: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitMode {
+    Commit,
+    Amend,
+    Push,
+    Sync,
 }
 
 struct Publish {
@@ -72,6 +89,7 @@ pub struct RepoView {
     /// The change whose diff the centre shows, and whether it is the staged one.
     selected: Option<(String, bool)>,
     diff: Option<FileDiff>,
+    picked_change: bool,
     log: Vec<Commit>,
     last: Option<Instant>,
     force: bool,
@@ -131,6 +149,12 @@ impl Scm {
         self.views.iter().any(|v| v.selected.is_some())
     }
 
+    pub fn clear_selection(&mut self) {
+        for v in &mut self.views {
+            v.clear_selection();
+        }
+    }
+
     /// The number of files with changes, over all folders.
     pub fn change_count(&self) -> usize {
         self.views.iter().filter_map(|v| v.info()).map(|i| i.changes.len()).sum()
@@ -170,7 +194,12 @@ impl Scm {
         let many = self.views.len() > 1;
         let active = self.active.min(self.views.len().saturating_sub(1));
         let mut pick = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut picked_change = None;
+        let margin = sidebar_scroll_margin(ui);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).content_margin(margin).show(ui, |ui| {
+            let mut clip = ui.clip_rect();
+            clip.max.x = clip.max.x.min(ui.max_rect().right());
+            ui.set_clip_rect(clip);
             let style = ui.style_mut();
             for text in [egui::TextStyle::Body, egui::TextStyle::Button] {
                 style.text_styles.insert(text, egui::FontId::proportional(14.0));
@@ -184,7 +213,7 @@ impl Scm {
                 ui.label(RichText::new(tr("Repositories")).small().bold().color(p.weak));
                 for (i, v) in self.views.iter().enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(v.dir.display().to_string());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(v.dir.display().to_string());
                     if i == active {
                         ui.painter().rect_filled(rect, 6.0, p.bubble);
                     } else if resp.hovered() {
@@ -228,6 +257,9 @@ impl Scm {
                     }
                 }
                 ui.scope(|ui| v.body(ui, p, i == active));
+                if std::mem::take(&mut v.picked_change) {
+                    picked_change = Some(i);
+                }
                 if many {
                     ui.add_space(6.0);
                 }
@@ -236,7 +268,10 @@ impl Scm {
         if let Some(i) = pick {
             self.active = i;
         }
-        for v in &mut self.views {
+        for (i, v) in self.views.iter_mut().enumerate() {
+            if picked_change.is_some_and(|picked| picked != i) {
+                v.clear_selection();
+            }
             v.dialogs(&ctx, p);
             if let Some(f) = v.open_request.take() {
                 self.open_request = Some(f);
@@ -244,41 +279,37 @@ impl Scm {
         }
     }
 
-    /// Centre: what differs in the chosen file. Choosing in one folder lets go of the others.
-    pub fn panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        // only one change is chosen at a time: the one chosen last stays
-        let chosen: Vec<usize> = self.views.iter().enumerate().filter(|(_, v)| v.selected.is_some()).map(|(i, _)| i).collect();
-        if chosen.len() > 1 {
-            let keep = self.active.min(self.views.len() - 1);
-            let keep = if chosen.contains(&keep) { keep } else { chosen[0] };
-            for i in chosen {
-                if i != keep {
-                    self.views[i].selected = None;
-                    self.views[i].diff = None;
-                }
-            }
-        }
-        let Some(v) = self.views.iter().find(|v| v.selected.is_some()) else {
+    /// What differs in the chosen file.
+    pub fn panel(&mut self, ui: &mut egui::Ui, p: &Palette, closable: bool) {
+        let Some((v, (path, staged), diff)) = self.views.iter().find_map(|v| Some((v, v.selected.as_ref()?, v.diff.as_ref()?))) else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(tr("Select a change to see what differs.")).color(p.weak));
             });
             return;
         };
-        if let (Some((path, staged)), Some(diff)) = (&v.selected, &v.diff) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(path).bold());
-                let count = |k: Kind| diff.lines.iter().filter(|(l, _)| *l == k).count();
-                ui.label(RichText::new(format!("+{}", count(Kind::Add))).color(p.ok).bold());
-                ui.label(RichText::new(format!("-{}", count(Kind::Del))).color(p.bad).bold());
-                if *staged {
-                    ui.label(RichText::new(tr("Staged changes")).small().color(p.weak));
-                }
-            });
-            ui.add_space(6.0);
-            if diff.lines.is_empty() && !diff.binary {
-                ui.label(RichText::new(tr("No differences.")).color(p.weak));
+        let closed = ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let closed = closable && icons::button(ui, Icon::Close, tr("Close diff"), false, p).clicked();
+            if *staged {
+                ui.label(RichText::new(tr("Staged changes")).small().color(p.weak));
             }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| crate::ui::diff_lines(ui, diff, p));
+            let count = |k: Kind| diff.lines.iter().filter(|(l, _)| *l == k).count();
+            ui.label(RichText::new(format!("-{}", count(Kind::Del))).color(p.bad).bold());
+            ui.label(RichText::new(format!("+{}", count(Kind::Add))).color(p.ok).bold());
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(path).bold()).truncate()).tip(path);
+            });
+            closed
+        }).inner).inner;
+        if closed {
+            self.clear_selection();
+            ui.ctx().request_repaint();
+            return;
         }
+        ui.add_space(6.0);
+        if diff.lines.is_empty() && !diff.binary {
+            ui.label(RichText::new(tr("No differences.")).color(p.weak));
+        }
+        egui::ScrollArea::vertical().id_salt((v.idx, path, staged)).auto_shrink([false, false])
+            .show(ui, |ui| crate::ui::diff_lines(ui, diff, p));
     }
 }

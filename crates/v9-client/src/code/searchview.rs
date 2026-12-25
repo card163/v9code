@@ -7,8 +7,10 @@ use std::sync::{mpsc, Arc};
 
 use super::search::{self, Hit, Matcher, Only, Query, Results, With};
 use super::*;
+use crate::theme::Tip;
 
 const ROW: f32 = 24.0;
+const FILE_CHEVRON_X: f32 = 12.0;
 /// How long after the last keystroke a search starts.
 const DEBOUNCE: f64 = 0.35;
 
@@ -69,7 +71,7 @@ impl SearchPanel {
 /// A small switch in a field (`Aa`, `ab`, `.*`): lit when on. Returns true when clicked.
 fn switch(ui: &mut egui::Ui, label: &str, on: &mut bool, tip: &str, p: &Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
     if *on {
         ui.painter().rect(rect, 5.0, p.accent.gamma_multiply(0.3), egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
     } else if resp.hovered() {
@@ -190,7 +192,7 @@ impl CodeView {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 6.0);
             // the arrow at the left opens and closes the replace row
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, FIELD_H), egui::Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Toggle replace"));
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Toggle replace"));
             if resp.hovered() {
                 ui.painter().rect_filled(rect, 5.0, p.bubble);
             }
@@ -321,19 +323,22 @@ impl CodeView {
         let mut act = None;
         let results = &s.results;
         let (roots, collapsed, selected) = (&self.roots, &s.collapsed, &s.selected);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW, rows.len(), |ui, range| {
+        ui.scope(|ui| {
+            // show_rows uses this spacing to calculate which rows are visible.
             ui.spacing_mut().item_spacing.y = 0.0;
-            for row in &rows[range] {
-                match *row {
-                    Row::File(i) => file_row(ui, &results.files[i], roots, replacing, collapsed, p, &mut act, i),
-                    Row::Hit(i, h) => {
-                        let f = &results.files[i];
-                        let hit = &f.hits[h];
-                        let sel = selected.as_ref().is_some_and(|(path, l, c)| *path == f.path && *l == hit.line && *c == hit.start);
-                        hit_row(ui, f, hit, (i, h), rep.as_ref(), sel, p, &mut act);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW, rows.len(), |ui, range| {
+                for row in &rows[range] {
+                    match *row {
+                        Row::File(i) => file_row(ui, &results.files[i], roots, replacing, collapsed, p, &mut act, i),
+                        Row::Hit(i, h) => {
+                            let f = &results.files[i];
+                            let hit = &f.hits[h];
+                            let sel = selected.as_ref().is_some_and(|(path, l, c)| *path == f.path && *l == hit.line && *c == hit.start);
+                            hit_row(ui, f, hit, (i, h), rep.as_ref(), sel, p, &mut act);
+                        }
                     }
                 }
-            }
+            });
         });
         self.confirm_page(&ctx, p);
         if open_results {
@@ -584,6 +589,22 @@ impl CodeView {
         self.search.notice = note;
     }
 
+    /// 打开文件，把光标放到指定行（从 1 起）的开头并让文本获得焦点，用于聊天里的「文件:行号」链接。
+    pub fn open_at_line(&mut self, path: &Path, line: usize) {
+        self.open(path);
+        let Some(f) = self.tabs.iter().find(|t| t.path == path) else { return };
+        let at = super::editor::line_span(&f.text, line.saturating_sub(1)).0;
+        self.select = Some((at, at));
+        self.jump = Some(at);
+        self.focus_text = true;
+    }
+
+    /// 下一次绘制要选中的位置（测试用）。
+    #[cfg(test)]
+    pub fn cursor_target(&self) -> Option<(usize, usize)> {
+        self.select
+    }
+
     /// Opens the file with the match selected and the text focused.
     pub(super) fn open_hit(&mut self, path: &Path, hit: &Hit) {
         self.open(path);
@@ -603,12 +624,12 @@ impl CodeView {
 /// The "Replace" and "✕" at the right end of a hovered row; returns what was clicked.
 fn row_buttons(ui: &mut egui::Ui, resp: &egui::Response, rect: egui::Rect, right: f32, replacing: bool, p: &Palette) -> (bool, bool) {
     let x = egui::Rect::from_center_size(egui::pos2(right - 9.0, rect.center().y), egui::vec2(18.0, 18.0));
-    let dismiss = ui.interact(x, resp.id.with("x"), egui::Sense::click()).on_hover_text(tr("Dismiss")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let dismiss = ui.interact(x, resp.id.with("x"), egui::Sense::click()).tip(tr("Dismiss")).on_hover_cursor(egui::CursorIcon::PointingHand);
     icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(x.center(), egui::vec2(10.0, 10.0)), p.weak);
     let mut replace = false;
     if replacing {
         let r = egui::Rect::from_center_size(egui::pos2(x.left() - 12.0, rect.center().y), egui::vec2(18.0, 18.0));
-        let b = ui.interact(r, resp.id.with("r"), egui::Sense::click()).on_hover_text(tr("Replace")).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let b = ui.interact(r, resp.id.with("r"), egui::Sense::click()).tip(tr("Replace")).on_hover_cursor(egui::CursorIcon::PointingHand);
         icons::paint(ui.painter(), Icon::Edit, egui::Rect::from_center_size(r.center(), egui::vec2(12.0, 12.0)), p.accent);
         replace = b.clicked();
     }
@@ -623,7 +644,7 @@ fn file_row(ui: &mut egui::Ui, f: &search::FileHits, roots: &[PathBuf], replacin
         ui.painter().rect_filled(rect, 5.0, p.bubble.gamma_multiply(0.6));
     }
     let shut = collapsed.contains(&f.path);
-    icons::paint(ui.painter(), if shut { Icon::ChevronRight } else { Icon::ChevronDown }, egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
+    icons::paint(ui.painter(), if shut { Icon::ChevronRight } else { Icon::ChevronDown }, egui::Rect::from_center_size(egui::pos2(rect.left() + FILE_CHEVRON_X, rect.center().y), egui::vec2(12.0, 12.0)), p.weak);
     let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     paint_file_icon_sized(ui.painter(), &name, egui::pos2(rect.left() + 32.0, rect.center().y), p, 14.0);
     let galley = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), p.text);
@@ -669,6 +690,7 @@ fn hit_row(ui: &mut egui::Ui, f: &search::FileHits, hit: &Hit, at: (usize, usize
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, 5.0, p.bubble.gamma_multiply(0.6));
     }
+    ui.painter().vline(rect.left() + FILE_CHEVRON_X, rect.y_range(), egui::Stroke::new(1.0, p.weak.gamma_multiply(0.35)));
     let font = egui::FontId::monospace(12.0);
     let chars: Vec<char> = hit.preview.chars().collect();
     let (a, b) = (hit.shown.0 as usize, (hit.shown.1 as usize).min(chars.len()));

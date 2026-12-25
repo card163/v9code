@@ -1,6 +1,10 @@
 //! The explorer tree of a project folder.
 
 use super::*;
+use crate::theme::Tip;
+
+const INDENT_WIDTH: f32 = 14.0;
+const ICON_CENTER: f32 = 16.0;
 
 /// What drawing a folder's tree needs besides the folder itself.
 struct TreeCx<'a> {
@@ -27,11 +31,11 @@ impl CodeView {
             for root in roots {
                 let shut = self.collapsed_roots.contains(root);
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 28.0), egui::Sense::click());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(root.display().to_string());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(root.display().to_string());
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
                 }
-                icons::paint(ui.painter(), if shut { Icon::ChevronRight } else { Icon::ChevronDown }, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
+                icons::paint(ui.painter(), if shut { Icon::ChevronRight } else { Icon::ChevronDown }, egui::Rect::from_center_size(egui::pos2(rect.left() + ICON_CENTER, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
                 ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), p.text);
                 if resp.clicked() && !self.collapsed_roots.remove(root) {
@@ -47,13 +51,16 @@ impl CodeView {
         }
     }
 
-    fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, cx: &mut TreeCx) {
+    /// Draw a folder's entries and report whether a visible descendant is hovered.
+    fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, cx: &mut TreeCx) -> bool {
         let p = cx.p;
         if !self.listings.contains_key(dir) {
             // the folder as it is before it is read: a change after that shows up as one
             self.watch.note_dir(dir);
         }
         let entries = self.listings.entry(dir.to_path_buf()).or_insert_with(|| std::rc::Rc::new(list_dir(dir))).clone();
+        let start = ui.next_widget_position();
+        let mut branch_hovered = false;
         for e in entries.iter() {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 28.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -63,24 +70,28 @@ impl CodeView {
                 resp.scroll_to_me(Some(egui::Align::Center));
             }
             let selected = revealed || cx.active.as_deref() == Some(e.path.as_path());
+            // egui keeps the last interaction position for the frame the pointer leaves.
+            let hovered = resp.hovered() && ui.input(|input| input.pointer.has_pointer());
+            branch_hovered |= hovered;
             if selected {
                 ui.painter().rect_filled(rect, 6.0, p.bubble);
-            } else if resp.hovered() {
+            } else if hovered {
                 ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
             }
-            let x = rect.left() + 8.0 + depth as f32 * 14.0;
+            let icon_x = rect.left() + ICON_CENTER + depth as f32 * INDENT_WIDTH;
+            let icon_center = egui::pos2(icon_x, rect.center().y);
             let open_dir = e.dir && self.expanded.contains(&e.path);
             if e.dir {
-                icons::paint(ui.painter(), if open_dir { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
+                icons::paint(ui.painter(), if open_dir { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(icon_center, egui::vec2(14.0, 14.0)), p.weak);
             }
             if !e.dir {
-                paint_file_icon_sized(ui.painter(), &e.name, egui::pos2(x + 8.0, rect.center().y), p, 24.0);
+                paint_file_icon_sized(ui.painter(), &e.name, icon_center, p, 24.0);
             }
             let deco = cx.scm.decoration(&e.path, e.dir);
             let dark = p.bg.r() < 128;
             let name_color = deco.map_or(p.text, |(k, _)| k.color(dark));
             let clip = ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - if deco.is_some() { 22.0 } else { 4.0 }, rect.max.y)));
-            clip.text(egui::pos2(x + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(14.0), name_color);
+            clip.text(egui::pos2(icon_x + 16.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(14.0), name_color);
             if let Some((k, letter)) = deco {
                 let c = k.color(dark);
                 match letter {
@@ -108,6 +119,7 @@ impl CodeView {
             let mut pending = None;
             let mut paste: Option<PathBuf> = None;
             resp.context_menu(|ui| {
+                crate::theme::menu_look(ui);
                 let target = if e.dir { e.path.clone() } else { e.path.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
                 if ui.button(tr("New file")).clicked() {
                     pending = Some(FileOp::NewFile(target.clone()));
@@ -170,8 +182,15 @@ impl CodeView {
                 self.paste_into(&dir);
             }
             if e.dir && self.expanded.contains(&e.path) {
-                self.tree(ui, &e.path, depth + 1, cx);
+                branch_hovered |= self.tree(ui, &e.path, depth + 1, cx);
             }
         }
+        if branch_hovered && depth > 0 {
+            let x = start.x + ICON_CENTER + (depth - 1) as f32 * INDENT_WIDTH;
+            let end = ui.next_widget_position().y;
+            let stroke = egui::Stroke::new(1.0, p.weak.gamma_multiply(0.35));
+            ui.painter().vline(x, start.y..=end, stroke);
+        }
+        branch_hovered
     }
 }

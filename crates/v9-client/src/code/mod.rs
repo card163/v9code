@@ -18,6 +18,7 @@ mod editor;
 mod explorer;
 mod fileops;
 mod folds;
+mod fonts;
 mod gitdiff;
 mod files;
 mod lang;
@@ -32,7 +33,8 @@ mod watch;
 #[cfg(test)]
 mod tests;
 
-pub use self::{files::*, lang::*, openfile::*};
+pub use self::{files::*, fonts::*, lang::*, openfile::*};
+pub use self::render::{line_for, set_custom_family, set_editor_metrics, DEFAULT_FONT_SIZE, EDITOR_FAMILY};
 #[allow(unused_imports)]
 use self::render::*;
 #[allow(unused_imports)]
@@ -301,7 +303,7 @@ impl CodeView {
 
     /// Developer aid for screenshots: scrolls the open file so that `line` (from 1) is at the top.
     pub fn demo_scroll(&mut self, line: usize) {
-        self.scroll_to = Some(line.saturating_sub(1) as f32 * EDITOR_LINE);
+        self.scroll_to = Some(line.saturating_sub(1) as f32 * editor_line());
     }
 
     /// The agent's answer to a `CompletionReq`; ignored when the user has typed on since.

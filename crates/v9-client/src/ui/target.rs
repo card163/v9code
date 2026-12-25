@@ -24,6 +24,7 @@ impl App {
         }
         if let Some(c) = &connection {
             self.draft.new_connection = Some(c.clone());
+            self.state.last_agent = Some(c.clone());
         }
         self.dirty = true;
         if id.is_empty() {
@@ -36,6 +37,7 @@ impl App {
         if let Some(p) = project {
             t.project = p;
         }
+        let connection_changed = connection.as_ref().is_some_and(|c| *c != t.connection);
         if let Some(c) = connection {
             t.connection = c;
         }
@@ -45,6 +47,9 @@ impl App {
         t.takes_images = None;
         t.session = None;
         t.choices = Default::default();
+        if connection_changed {
+            t.chosen = Default::default();
+        }
         if was_open {
             self.backend.send(Cmd::Close { thread: id.to_string() });
         }

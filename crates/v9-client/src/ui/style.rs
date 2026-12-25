@@ -35,6 +35,12 @@ pub(crate) fn bold_font(size: f32) -> egui::FontId {
 
 /// egui ships no CJK glyphs; borrow a system font, behind the Latin ones, when there is one.
 pub fn install_fonts(ctx: &egui::Context) {
+    install_fonts_with(ctx, "");
+}
+
+/// [`install_fonts`] with the editor's font family list (empty: the default monospace font).
+/// Returns the names that no font file was found for.
+pub fn install_fonts_with(ctx: &egui::Context, editor_family: &str) -> Vec<String> {
     // (path, collection index, downward shift as a fraction of the font size): some CJK faces
     // sit high next to the Latin font and are nudged onto the same baseline.
     const FACES: &[(&str, u32, f32)] = &[
@@ -105,5 +111,21 @@ pub fn install_fonts(ctx: &egui::Context) {
     // file-type icons: VS Code's Seti icon font (MIT), addressed by private-use codepoints
     fonts.font_data.insert("seti".into(), Arc::new(FontData::from_static(include_bytes!("../../assets/seti/seti.ttf"))));
     fonts.families.insert(FontFamily::Name(crate::code::SETI_FONT.into()), vec!["seti".into()]);
+    // the editor's own font: the faces named in the setting that exist, then the monospace ones
+    let (files, missing) = crate::code::resolve(editor_family);
+    let mut editor_faces: Vec<String> = Vec::new();
+    for (i, path) in files.iter().enumerate() {
+        if let Ok(data) = std::fs::read(path) {
+            let name = format!("editor-font-{i}");
+            fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(data)));
+            editor_faces.push(name);
+        }
+    }
+    crate::code::set_custom_family(!editor_faces.is_empty());
+    if !editor_faces.is_empty() {
+        editor_faces.extend(fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default());
+        fonts.families.insert(FontFamily::Name(crate::code::EDITOR_FAMILY.into()), editor_faces);
+    }
     ctx.set_fonts(fonts);
+    missing
 }

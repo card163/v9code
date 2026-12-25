@@ -11,10 +11,20 @@ impl App {
             self.dirty = true;
         }
         self.show_tab(Pane::Changes);
+        self.pane_max = true;
+        // Diffs for saved conversations are read after reconnecting to the agent.
+        if let Some(id) = self.state.selected.clone() {
+            if self.state.thread(&id).is_some_and(|t| !t.live && !t.connecting) {
+                self.reconnect.entry(id).or_insert_with(|| (1, Instant::now()));
+            }
+        }
     }
 
     /// Opens a tab (if it is not open), brings it to the front and shows the pane.
     pub(super) fn show_tab(&mut self, pane: Pane) {
+        if self.source_sidebar {
+            self.scm.clear_selection();
+        }
         self.pane_open = true;
         self.active = pane;
         match pane {
@@ -30,7 +40,10 @@ impl App {
             }
             Pane::Browser => self.browser_open = true,
             Pane::Simulator => self.sim_open = true,
-            Pane::Source => self.source_open = true,
+            Pane::Source => {
+                self.source_sidebar = false;
+                self.source_open = true;
+            }
             Pane::File => self.file_open = true,
         }
     }
@@ -73,7 +86,7 @@ impl App {
     /// The keyboard shortcuts: show the tab, or close it when it is already in front.
     pub(super) fn toggle_tab(&mut self, pane: Pane) {
         let open = self.is_open(pane);
-        if self.pane_open && open && self.active == pane {
+        if self.pane_open && !self.source_diff_visible() && open && self.active == pane {
             self.close_tab(pane);
             if !self.any_open() {
                 self.pane_open = false;

@@ -1,6 +1,11 @@
 //! Drawing one folder's source control: the branch row, the commit box, the changes, stashes and history.
 
 use super::*;
+use crate::theme::Tip;
+
+const SECTION_CHEVRON_X: f32 = 10.0;
+const CHANGE_ICON_X: f32 = 26.0;
+const CHANGE_LABEL_X: f32 = 42.0;
 
 impl RepoView {
     /// The commit box, the changes, the stashes and (when `history`) the log of this folder.
@@ -44,35 +49,27 @@ impl RepoView {
 
     /// The branch row: click for the branches, a new branch, a merge.
     fn branch_row(&mut self, ui: &mut egui::Ui, info: &Info, p: &Palette) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Switch branch"));
-        ui.painter().rect(rect, 8.0, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-        icons::paint(ui.painter(), Icon::Branch, egui::Rect::from_center_size(rect.left_center() + egui::vec2(16.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
         let dirty = if info.changes.is_empty() { "" } else { "*" };
         let name = if info.branch.is_empty() { "—".to_string() } else { format!("{}{}", info.branch, dirty) };
-        let mut x = rect.left() + 32.0;
-        let galley = ui.painter().layout_no_wrap(name, egui::FontId::proportional(14.0), p.text);
-        let w = galley.size().x;
-        ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, p.text);
-        x += w + 8.0;
+        let width = ui.available_width();
+        let (resp, label_rect, sync) = selector_row(ui, width, &name, tr("Switch branch"), info.has_remote.then(|| tr("Sync")), p);
+        let icon = egui::Rect::from_center_size(resp.rect.left_center() + egui::vec2(16.0, 0.0), egui::vec2(16.0, 16.0));
+        icons::paint(ui.painter(), Icon::Branch, icon, p.weak);
+        let label_rect = egui::Rect::from_min_max(egui::pos2(resp.rect.left() + 32.0, label_rect.top()), label_rect.max);
+        let painter = ui.painter().with_clip_rect(label_rect);
+        let galley = painter.layout_no_wrap(name, egui::FontId::proportional(14.0), p.text);
+        let x = label_rect.left() + galley.size().x + 8.0;
+        painter.galley(egui::pos2(label_rect.left(), label_rect.center().y - galley.size().y / 2.0), galley, p.text);
         if info.ahead > 0 || info.behind > 0 {
-            ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, format!("↑{} ↓{}", info.ahead, info.behind), egui::FontId::proportional(12.0), p.weak);
+            painter.text(egui::pos2(x, label_rect.center().y), egui::Align2::LEFT_CENTER, format!("↑{} ↓{}", info.ahead, info.behind), egui::FontId::proportional(12.0), p.weak);
         }
-        icons::paint(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(14.0, 14.0)), p.weak);
-        if info.has_remote {
-            let r = egui::Rect::from_center_size(rect.right_center() - egui::vec2(42.0, 0.0), egui::vec2(22.0, 22.0));
-            let b = ui.interact(r, ui.make_persistent_id(("scm_sync", self.idx)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Sync"));
-            if b.hovered() {
-                ui.painter().rect_filled(r, 5.0, p.line);
-            }
-            icons::paint(ui.painter(), Icon::Refresh, r, p.text);
-            if b.clicked() && self.job.is_none() {
-                self.sync();
-            }
+        if sync && self.job.is_none() {
+            self.push(true);
         }
         let (mut checkout, mut merge, mut create, mut delete) = (None::<String>, None::<String>, false, None::<String>);
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).show(|ui| {
-            ui.set_min_width(220.0);
+            crate::theme::menu_look(ui);
+            ui.set_min_width(240.0);
             if ui.button(tr("Create new branch…")).clicked() {
                 create = true;
                 ui.close();
@@ -80,13 +77,13 @@ impl RepoView {
             ui.separator();
             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for b in &info.branches {
-                    if ui.selectable_label(*b == info.branch, b).clicked() {
+                    if crate::theme::menu_option(ui, b.as_str(), *b == info.branch).clicked() {
                         checkout = Some(b.clone());
                         ui.close();
                     }
                 }
                 for b in &info.remote_branches {
-                    if ui.selectable_label(false, RichText::new(format!("{b}  ☁")).color(p.weak)).clicked() {
+                    if crate::theme::menu_option(ui, RichText::new(format!("{b}  ☁")).color(p.weak), false).clicked() {
                         checkout = Some(b.clone());
                         ui.close();
                     }
@@ -96,6 +93,7 @@ impl RepoView {
             if !others.is_empty() && !info.changes.iter().any(|c| c.conflicted()) {
                 ui.separator();
                 ui.menu_button(tr("Merge branch into current"), |ui| {
+                    crate::theme::menu_look(ui);
                     for b in &others {
                         if ui.button(*b).clicked() {
                             merge = Some((*b).clone());
@@ -104,6 +102,7 @@ impl RepoView {
                     }
                 });
                 ui.menu_button(tr("Delete branch"), |ui| {
+                    crate::theme::menu_look(ui);
                     for b in &others {
                         if ui.button(*b).clicked() {
                             delete = Some((*b).clone());
@@ -166,12 +165,12 @@ impl RepoView {
         ui.add_space(6.0);
         let edit = crate::theme::input_with(ui, egui::TextEdit::multiline(&mut self.message).id(message_id).desired_rows(3).desired_width(f32::INFINITY).hint_text(tr("Message (Cmd+Enter to commit)")), egui::Margin { left: 14, right: 14, top: 12, bottom: 12 });
         ui.add_space(8.0);
-        let can = !self.message.trim().is_empty() && !info.changes.is_empty() && self.job.is_none();
         let quick = edit.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-        if (crate::ui::primary_button(ui, tr("Commit"), can, p) || quick) && can {
-            self.commit();
+        let available = |mode: CommitMode| self.job.is_none() && mode.available(info, !self.message.trim().is_empty());
+        if let Some(mode) = commit_button(ui, available, p).or_else(|| quick.then_some(CommitMode::Commit)) {
+            self.commit(mode);
         }
-        if !info.changes.is_empty() && !info.merging && info.has_commits && ui.add(egui::Button::new(tr("Stash changes")).min_size(egui::vec2(ui.available_width(), 32.0))).on_hover_text(tr("Put the changes aside, the message names the stash")).clicked() {
+        if !info.changes.is_empty() && !info.merging && info.has_commits && ui.add(egui::Button::new(tr("Stash changes")).min_size(egui::vec2(ui.available_width(), 32.0))).tip(tr("Put the changes aside, the message names the stash")).clicked() {
             self.stash();
         }
         if !info.has_remote && info.has_commits && ui.add(egui::Button::new(tr("Publish to GitHub")).min_size(egui::vec2(ui.available_width(), 32.0))).clicked() && self.job.is_none() {
@@ -236,7 +235,7 @@ impl RepoView {
                 let n = self.log.len();
                 for (i, c) in self.log.iter().enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
-                    resp.on_hover_text(format!("{} · {} · {}", c.hash, c.author, c.when));
+                    resp.tip(format!("{} · {} · {}", c.hash, c.author, c.when));
                     let x = rect.left() + 14.0;
                     let stroke = egui::Stroke::new(1.5, p.accent.gamma_multiply(0.6));
                     ui.painter().line_segment([egui::pos2(x, if i == 0 { rect.center().y } else { rect.top() }), egui::pos2(x, if i + 1 == n { rect.center().y } else { rect.bottom() })], stroke);
@@ -254,17 +253,18 @@ impl RepoView {
             ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
         }
         let hovered = resp.hovered() || resp.contains_pointer();
+        section_guide(ui, rect, p);
         let right = if hovered { rect.right() - 84.0 } else { rect.right() - 6.0 };
         let clip = ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.min, egui::pos2(right, rect.max.y)));
         // "On main: message" or "WIP on main: abc123 subject"
-        clip.text(egui::pos2(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, &s.text, egui::TextStyle::Body.resolve(ui.style()), p.text);
-        resp.on_hover_text(&s.name);
+        clip.text(egui::pos2(rect.left() + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, &s.text, egui::TextStyle::Body.resolve(ui.style()), p.text);
+        resp.tip(&s.name);
         if hovered {
             let mut x = rect.right() - 14.0;
             let mut button = |ui: &mut egui::Ui, icon: Icon, tip: &str| -> bool {
                 let r = egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(22.0, 22.0));
                 x -= 24.0;
-                let b = ui.interact(r, ui.make_persistent_id(("scm_stash", &s.name, tip)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                let b = ui.interact(r, ui.make_persistent_id(("scm_stash", &s.name, tip)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
                 if b.hovered() {
                     ui.painter().rect_filled(r, 5.0, p.line);
                 }
@@ -292,11 +292,12 @@ impl RepoView {
         } else if resp.hovered() {
             ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
         }
+        section_guide(ui, rect, p);
         let (name, dir) = match c.path.rsplit_once('/') {
             Some((d, n)) => (n, d),
             None => (c.path.as_str(), ""),
         };
-        crate::code::paint_file_icon_sized(ui.painter(), name, egui::pos2(rect.left() + 14.0, rect.center().y), p, 24.0);
+        crate::code::paint_file_icon_sized(ui.painter(), name, egui::pos2(rect.left() + CHANGE_ICON_X, rect.center().y), p, 24.0);
         let letter = if c.conflicted() {
             '!'
         } else {
@@ -317,9 +318,9 @@ impl RepoView {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let galley = clip.layout_no_wrap(name.to_string(), font, if letter == 'D' { p.weak } else { p.text });
         let w = galley.size().x;
-        clip.galley(egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+        clip.galley(egui::pos2(rect.left() + CHANGE_LABEL_X, rect.center().y - galley.size().y / 2.0), galley, p.text);
         if !dir.is_empty() {
-            clip.text(egui::pos2(rect.left() + 28.0 + w + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, dir, egui::TextStyle::Small.resolve(ui.style()), p.weak);
+            clip.text(egui::pos2(rect.left() + CHANGE_LABEL_X + w + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, dir, egui::TextStyle::Small.resolve(ui.style()), p.weak);
         }
         ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(12.5), color);
         if resp.clicked() {
@@ -332,6 +333,7 @@ impl RepoView {
             crate::ui::file_menu::hover(&resp, full);
         }
         resp.context_menu(|ui| {
+            crate::theme::menu_look(ui);
             if c.conflicted() {
                 if ui.button(tr("Accept current change (ours)")).clicked() {
                     pick = Some("--ours");
@@ -366,7 +368,7 @@ impl RepoView {
             let mut button = |ui: &mut egui::Ui, icon: Icon, tip: &str| -> bool {
                 let r = egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(22.0, 22.0));
                 x -= 24.0;
-                let b = ui.interact(r, ui.make_persistent_id(("scm_btn", &c.path, staged, tip)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                let b = ui.interact(r, ui.make_persistent_id(("scm_btn", &c.path, staged, tip)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
                 if b.hovered() {
                     ui.painter().rect_filled(r, 5.0, p.line);
                 }
@@ -398,6 +400,96 @@ impl RepoView {
     }
 }
 
+/// A source-control selector with an optional refresh action inside its frame.
+pub(crate) fn selector_row(ui: &mut egui::Ui, width: f32, label: &str, tip: &str, refresh_tip: Option<&str>, p: &Palette) -> (egui::Response, egui::Rect, bool) {
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::hover());
+    let arrow = egui::Rect::from_min_max(egui::pos2(rect.right() - 28.0, rect.top()), rect.max);
+    let refresh = egui::Rect::from_center_size(rect.right_center() - egui::vec2(42.0, 0.0), egui::vec2(24.0, 24.0));
+    let label_end = if refresh_tip.is_some() { refresh.left() } else { arrow.left() };
+    let main = egui::Rect::from_min_max(rect.min, egui::pos2(label_end, rect.bottom()));
+    let menu = ui.interact(main, row.id.with("menu"), egui::Sense::click());
+    menu.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, label));
+    let chevron = ui.interact(arrow, row.id.with("chevron"), egui::Sense::CLICK);
+    let menu = menu.union(chevron).with_new_rect(rect).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
+    ui.painter().rect(rect, 8.0, if menu.hovered() || menu.has_focus() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    let icon = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(14.0, 14.0));
+    icons::paint(ui.painter(), Icon::ChevronDown, icon, p.weak);
+
+    let mut refreshed = false;
+    if let Some(tip) = refresh_tip {
+        let response = ui.interact(refresh, row.id.with("refresh"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(refresh, 5.0, p.line);
+        }
+        icons::paint(ui.painter(), Icon::Refresh, refresh, p.text);
+        refreshed = response.clicked();
+    }
+    let label_rect = egui::Rect::from_min_max(rect.min + egui::vec2(10.0, 0.0), main.max - egui::vec2(4.0, 0.0));
+    (menu, label_rect, refreshed)
+}
+
+fn section_guide(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
+    ui.painter().vline(rect.left() + SECTION_CHEVRON_X, rect.y_range(), egui::Stroke::new(1.0, p.weak.gamma_multiply(0.35)));
+}
+
+fn commit_button(ui: &mut egui::Ui, available: impl Fn(CommitMode) -> bool, p: &Palette) -> Option<CommitMode> {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::hover());
+    let split = rect.right() - 34.0_f32.min(rect.width() / 3.0);
+    let main_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
+    let arrow_rect = egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max);
+    let enabled = available(CommitMode::Commit);
+    let commit_label = tr("Commit");
+    let more_label = tr("More commit options");
+    let main = ui.interact(main_rect, response.id.with("commit"), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let main = if enabled { main.on_hover_cursor(egui::CursorIcon::PointingHand) } else { main };
+    let arrow = ui.interact(arrow_rect, response.id.with("more"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .tip(more_label);
+    main.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, commit_label));
+    arrow.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, more_label));
+
+    let painter = ui.painter();
+    let white = egui::Color32::WHITE;
+    let (fill, color) = if enabled { (p.accent, white) } else { (p.bubble, p.weak) };
+    let arrow_color = if enabled { white } else { p.text };
+    painter.rect_filled(rect, 6.0, fill);
+    for (response, clip, interactive) in [(&main, main_rect, enabled), (&arrow, arrow_rect, true)] {
+        if interactive && (response.hovered() || response.has_focus()) {
+            painter.with_clip_rect(clip).rect_filled(rect, 6.0, fill.lerp_to_gamma(arrow_color, 0.13));
+        }
+    }
+    painter.vline(split, rect.top() + 7.0..=rect.bottom() - 7.0, egui::Stroke::new(1.0, arrow_color.gamma_multiply(0.45)));
+    let label_painter = painter.with_clip_rect(main_rect);
+    let label = label_painter.layout_no_wrap(commit_label.to_string(), crate::ui::bold_font(14.0), color);
+    let left = main_rect.center().x - (label.size().x + 22.0) / 2.0;
+    let check = egui::Rect::from_center_size(egui::pos2(left + 8.0, rect.center().y), egui::vec2(16.0, 16.0));
+    icons::paint(&label_painter, Icon::Check, check, color);
+    label_painter.galley(egui::pos2(left + 22.0, rect.center().y - label.size().y / 2.0), label, color);
+    icons::paint(painter, Icon::ChevronDown, egui::Rect::from_center_size(arrow_rect.center(), egui::vec2(14.0, 14.0)), arrow_color);
+
+    let mut picked = main.clicked().then_some(CommitMode::Commit);
+    egui::Popup::menu(&arrow).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+        crate::theme::menu_look(ui);
+        for (mode, label) in [
+            (CommitMode::Commit, "Commit"),
+            (CommitMode::Amend, "Commit (Amend)"),
+            (CommitMode::Push, "Commit and Push"),
+            (CommitMode::Sync, "Commit and Sync"),
+        ] {
+            if mode == CommitMode::Push {
+                ui.separator();
+            }
+            if ui.add_enabled(available(mode), egui::Button::new(tr(label))).clicked() {
+                picked = Some(mode);
+                ui.close();
+            }
+        }
+    });
+    picked
+}
+
 /// A section title with its fold chevron, a count and one action. True when the action is clicked.
 fn section(ui: &mut egui::Ui, open: &mut bool, title: &str, count: usize, action: Option<(Icon, &str)>, p: &Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
@@ -405,7 +497,7 @@ fn section(ui: &mut egui::Ui, open: &mut bool, title: &str, count: usize, action
     if resp.hovered() {
         ui.painter().rect_filled(rect, 6.0, p.bubble.gamma_multiply(0.6));
     }
-    icons::paint(ui.painter(), if *open { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(rect.left() + 10.0, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
+    icons::paint(ui.painter(), if *open { Icon::ChevronDown } else { Icon::ChevronRight }, egui::Rect::from_center_size(egui::pos2(rect.left() + SECTION_CHEVRON_X, rect.center().y), egui::vec2(14.0, 14.0)), p.weak);
     let galley = ui.painter().layout_no_wrap(title.to_string(), egui::TextStyle::Body.resolve(ui.style()), p.text);
     let w = galley.size().x;
     ui.painter().galley(egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
@@ -419,7 +511,7 @@ fn section(ui: &mut egui::Ui, open: &mut bool, title: &str, count: usize, action
     if let Some((icon, tip)) = action {
         if resp.hovered() || resp.contains_pointer() {
             let r = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(22.0, 22.0));
-            let b = ui.interact(r, ui.make_persistent_id(("scm_section", title)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+            let b = ui.interact(r, ui.make_persistent_id(("scm_section", title)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
             if b.hovered() {
                 ui.painter().rect_filled(r, 5.0, p.line);
             }

@@ -14,6 +14,8 @@ pub struct Palette {
     pub text: Color32,
     pub weak: Color32,
     pub accent: Color32,
+    /// Foreground of a selected icon button.
+    pub selected_icon: Color32,
     /// Count badges (source control): a filled pill with white numbers.
     pub badge: Color32,
     /// The usage rings: the arc and the track under it.
@@ -45,6 +47,7 @@ pub fn palette(dark: bool) -> Palette {
             text: rgb(226, 231, 240),
             weak: rgb(138, 148, 166),
             accent: rgb(78, 106, 226),
+            selected_icon: Color32::WHITE,
             badge: rgb(30, 125, 157),
             gauge: rgb(226, 226, 226),
             gauge_track: rgb(66, 66, 70),
@@ -58,6 +61,7 @@ pub fn palette(dark: bool) -> Palette {
     } else {
         // Claude's light look: a white conversation next to a light-grey sidebar. Text is
         // near-black neutral grey, secondary text mid grey, chips and bubbles a flat #f3f3f3.
+        let accent = rgb(47, 91, 230);
         Palette {
             bg: rgb(255, 255, 255),
             side: rgb(247, 247, 247),
@@ -66,7 +70,8 @@ pub fn palette(dark: bool) -> Palette {
             line: rgb(229, 229, 229),
             text: rgb(17, 17, 17),
             weak: rgb(95, 95, 95),
-            accent: rgb(47, 91, 230),
+            accent,
+            selected_icon: accent,
             badge: rgb(20, 100, 214),
             gauge: rgb(98, 98, 98),
             gauge_track: rgb(226, 226, 226),
@@ -91,7 +96,7 @@ fn visuals(dark: bool) -> Visuals {
     v.window_fill = p.card;
     v.window_stroke = Stroke::new(1.0, p.line);
     v.window_corner_radius = CornerRadius::same(12);
-    v.menu_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(14);
     v.extreme_bg_color = p.bg;
     v.faint_bg_color = p.bubble;
     v.code_bg_color = p.code;
@@ -121,6 +126,42 @@ fn visuals(dark: bool) -> Visuals {
     v
 }
 
+/// The look every menu shares: roomy rows (32 high, text well inside its highlight), the hover fill of the
+/// pickers, a quiet pick colour. egui's own menu style leaves buttons flush against their text, so a menu
+/// that is made of `ui.button`, `ui.menu_button` or the like calls this first thing in its closure. Rows
+/// that are drawn by hand (`menus.rs`) look the same.
+pub fn menu_look(ui: &mut egui::Ui) {
+    let p = pal(ui);
+    ui.set_min_width(200.0);
+    let s = ui.style_mut();
+    s.spacing.button_padding = egui::vec2(12.0, 6.0);
+    s.spacing.item_spacing.y = 2.0;
+    s.spacing.interact_size.y = 32.0;
+    let v = &mut s.visuals;
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = CornerRadius::same(8);
+        w.expansion = 0.0;
+        w.bg_stroke = Stroke::NONE;
+    }
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.hovered.weak_bg_fill = p.bubble;
+    v.widgets.active.weak_bg_fill = p.line;
+    v.widgets.open.weak_bg_fill = p.bubble;
+    v.selection.bg_fill = p.bubble;
+}
+
+/// A row of a menu that picks one value, made of egui's button: the chosen one has a check at its end,
+/// as in the pickers. Use after [`menu_look`].
+pub fn menu_option(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, selected: bool) -> egui::Response {
+    let p = pal(ui);
+    // the blanks keep the text clear of the check
+    let r = ui.add(egui::Button::new(text).right_text("      ")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if selected {
+        crate::icons::paint(ui.painter(), crate::icons::Icon::Check, egui::Rect::from_center_size(r.rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.text);
+    }
+    r
+}
+
 /// The stroke round a text field at rest (the one it has under the pointer and with the keyboard
 /// comes from the visuals as it is); every field of the app has it.
 pub fn input_stroke(ui: &egui::Ui) -> Stroke {
@@ -147,6 +188,44 @@ pub fn input_with(ui: &mut egui::Ui, edit: egui::TextEdit<'_>, margin: egui::Mar
     .inner
 }
 
+/// The text of hover tips: the smallest size that stays readable, with a looser line than the body text.
+const TIP_SIZE: f32 = 12.0;
+const TIP_LINE: f32 = 17.0;
+
+/// The look of a hover tip: black, white small text, a thin edge, a tight frame. Applied for the moment a
+/// tip is drawn only (see [`Tip::tip`]), so menus and other popups keep the look of the theme.
+fn tip_style(s: &mut egui::Style) {
+    s.visuals.window_fill = Color32::BLACK;
+    s.visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(64, 64, 68));
+    s.visuals.menu_corner_radius = CornerRadius::same(6);
+    s.visuals.override_text_color = Some(Color32::WHITE);
+    s.spacing.menu_margin = egui::Margin::symmetric(8, 5);
+    s.spacing.tooltip_width = 300.0;
+}
+
+/// Hover tips in one look everywhere (egui has no style of its own for them): use `tip` where egui's
+/// `on_hover_text` would be.
+pub trait Tip {
+    fn tip(self, text: impl Into<String>) -> Self;
+}
+
+impl Tip for egui::Response {
+    fn tip(self, text: impl Into<String>) -> Self {
+        if !(self.hovered() || self.is_tooltip_open()) {
+            return self;
+        }
+        let ctx = self.ctx.clone();
+        let saved = ctx.global_style();
+        ctx.global_style_mut(tip_style);
+        let text = text.into();
+        let response = self.on_hover_ui(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).size(TIP_SIZE).line_height(Some(TIP_LINE)).color(Color32::WHITE)));
+        });
+        ctx.set_global_style(saved);
+        response
+    }
+}
+
 pub fn install(ctx: &egui::Context) {
     ctx.set_visuals_of(Theme::Light, visuals(false));
     ctx.set_visuals_of(Theme::Dark, visuals(true));
@@ -158,6 +237,8 @@ pub fn install(ctx: &egui::Context) {
         s.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.5));
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        // every menu and popup: the same frame, whoever draws it
+        s.spacing.menu_margin = egui::Margin::same(8);
         s.spacing.scroll.bar_width = 6.0;
         s.spacing.scroll.floating = true;
         s.visuals.indent_has_left_vline = false;
@@ -166,6 +247,28 @@ pub fn install(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// Every menu made of egui's own widgets looks like the hand-drawn ones: rows 32 high, each as wide as the
+    /// menu, the text well inside its highlight.
+    #[test]
+    fn menu_rows_are_roomy_and_as_wide_as_the_menu() {
+        let ctx = eframe::egui::Context::default();
+        super::install(&ctx);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+                ui.with_layout(eframe::egui::Layout::top_down_justified(eframe::egui::Align::LEFT), |ui| {
+                    super::menu_look(ui);
+                    seen.clear();
+                    seen.push(ui.button("Create new branch…").rect);
+                    seen.push(super::menu_option(ui, "main", true).rect);
+                    seen.push(super::menu_option(ui, "a-much-longer-branch-name", false).rect);
+                });
+            }).textures_delta.clear();
+        }
+        assert!(seen.iter().all(|r| (r.height() - 32.0).abs() < 0.5), "{seen:?}");
+        assert!(seen.iter().all(|r| r.width() >= 200.0 && (r.width() - seen[0].width()).abs() < 0.5), "{seen:?}");
+    }
+
     /// Every text field with a frame goes through [`super::input`], so that it has the stroke the
     /// others have. A field drawn without a frame (inside a box of its own) may be added directly.
     #[test]
@@ -182,7 +285,7 @@ mod tests {
         }
         let mut all = Vec::new();
         files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
-        let add = regex::Regex::new(r"\.(?:add|add_enabled)\(\s*egui::TextEdit::").unwrap();
+        let add = regex::Regex::new(r"\.(?:add|add_enabled)\(\s*eframe::egui::TextEdit::").unwrap();
         let mut bad = Vec::new();
         for path in all {
             let text = std::fs::read_to_string(&path).unwrap();
@@ -195,6 +298,80 @@ mod tests {
                 }
             }
         }
-        assert!(bad.is_empty(), "add these with `theme::input(ui, egui::TextEdit::…)`: {bad:?}");
+        assert!(bad.is_empty(), "add these with `theme::input(ui, eframe::egui::TextEdit::…)`: {bad:?}");
+    }
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::*;
+
+    fn rect_fills(shape: &egui::Shape, out: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Rect(r) => out.push(r.fill),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| rect_fills(s, out)),
+            _ => {}
+        }
+    }
+
+    fn text_colors(shape: &egui::Shape, out: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Text(t) => out.extend(t.galley.job.sections.iter().map(|s| s.format.color)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| text_colors(s, out)),
+            _ => {}
+        }
+    }
+
+    /// A hover tip is black with white text and goes back to the theme's look afterwards.
+    #[test]
+    fn hover_tips_are_black_with_white_text_and_leave_the_style_alone() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        ctx.global_style_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let before = ctx.global_style();
+        let mut button = egui::Rect::NOTHING;
+        let (mut fills, mut colors) = (Vec::new(), Vec::new());
+        for frame in 0..5 {
+            let events = if frame == 0 { vec![] } else { vec![egui::Event::PointerMoved(button.center())] };
+            let input = egui::RawInput { time: Some(frame as f64 * 0.1), events, screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = ui.button("Hover me").tip("Server memory\n1.91 GiB");
+                button = r.rect;
+            });
+            (fills.clear(), colors.clear());
+            for s in &out.shapes {
+                rect_fills(&s.shape, &mut fills);
+                text_colors(&s.shape, &mut colors);
+            }
+            out.textures_delta.clear();
+        }
+        assert!(fills.contains(&Color32::BLACK), "the tip is on a black frame: {fills:?}");
+        assert!(colors.contains(&Color32::WHITE), "its text is white: {colors:?}");
+        assert!(*ctx.global_style() == *before, "the theme's style is back");
+    }
+
+    /// Tips come from `Tip::tip`: egui's own `on_hover_text` would draw them in the theme's look.
+    #[test]
+    fn no_hover_tip_is_drawn_by_egui_directly() {
+        fn walk(dir: &std::path::Path, bad: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    walk(&path, bad);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let call = [".on_hover", "_text("].concat();
+                    if text.lines().any(|l| l.contains(&call) && !l.trim_start().starts_with("//")) {
+                        bad.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let mut bad = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut bad);
+        assert!(bad.is_empty(), "use `.tip(..)` instead of egui's on_hover_text in {bad:?}");
     }
 }

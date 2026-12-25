@@ -146,7 +146,7 @@ impl State {
     /// The agent's side session answered: a title, and a guess at the next message.
     fn on_assist(&mut self, thread: &str, title: Option<String>, next: Option<String>) {
         if let Some(t) = self.thread_mut(thread) {
-            if let Some(title) = title {
+            if let Some(title) = title.filter(|_| !t.title_given) {
                 t.title = title.chars().take(40).collect();
             }
             // an answer that arrives after the user has moved on is stale

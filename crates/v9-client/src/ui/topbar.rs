@@ -35,7 +35,7 @@ impl App {
     }
 
     /// Sidebar toggle, back and forward: the first thing in the top strip, after the macOS window buttons.
-    pub(super) fn nav_controls(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, margin: f32) {
+    fn nav_controls(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, margin: f32) {
         ui.spacing_mut().item_spacing.x = 4.0;
         if cfg!(windows) {
             window_caption(ui, margin);
@@ -56,7 +56,7 @@ impl App {
                     let on = cmd.is_some();
                     ui.painter().circle_filled(c, 6.0, if on { color } else { p.weak.gamma_multiply(0.35) });
                     if on {
-                        let r = r.on_hover_text(tip);
+                        let r = r.tip(tip);
                         if r.clicked() {
                             ctx.send_viewport_cmd(cmd.unwrap());
                         }
@@ -65,11 +65,15 @@ impl App {
                 }
                 ui.add_space(8.0);
             } else {
-                ui.add_space(72.0 - margin);
+                // room for the system's close, minimise and zoom buttons, and a clear gap before the first icon
+                ui.add_space(86.0 - margin);
             }
         }
-        if icons::button(ui, Icon::Sidebar, tr("Toggle sidebar (Cmd+B)"), false, p).clicked() {
-            self.sidebar_open = !self.sidebar_open;
+        if self.settings_open {
+            return;
+        }
+        if icons::button(ui, Icon::Sidebar, tr("Toggle sidebar (Cmd+B)"), self.sidebar_open, p).clicked() {
+            self.toggle_sidebar();
         }
         for (step, icon, tip) in [(-1, Icon::ChevronLeft, tr("Back")), (1, Icon::ChevronRight, tr("Forward"))] {
             match self.nav_target(step) {
@@ -88,78 +92,50 @@ impl App {
         }
     }
 
-    /// The Chat / Code switch.
-    pub(super) fn mode_tabs(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let mode = self.state.code_mode as usize;
-        if let Some(m) = mode_switch(ui, mode, p) {
-            self.state.code_mode = m == 1;
-            self.dirty = true;
-        }
-    }
-
-    /// The strip along the top of the window: sidebar, back and forward, the Chat / Code
-    /// switch, the thread's title and menu, and the panel buttons on the right.
+    /// The window controls, history, title or editor tabs, and right panel controls.
     pub(super) fn topbar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let p = theme::pal(ui);
+        if self.state.tend_thread_tabs() {
+            self.dirty = true;
+        }
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8, 0));
         egui::Panel::top("topbar").exact_size(BAR_HEIGHT).frame(frame).show(ui, |ui| {
             window_grab(ui);
             let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
-            let chat = !(self.state.code_mode && self.code.file_front);
-            let pane_btn = !self.state.code_mode;
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                // with the sidebar folded the controls stay here, beside the window buttons
-                if !self.sidebar_open {
-                    self.nav_controls(ui, actions, &p, 8.0);
-                    ui.add_space(6.0);
-                    self.mode_tabs(ui, &p);
-                    ui.add_space(10.0);
+                self.nav_controls(ui, actions, &p, 8.0);
+                ui.add_space(10.0);
+                if self.settings_open {
+                    ui.label(RichText::new(tr("Settings")).size(15.0).bold());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::button(ui, Icon::Close, tr("Done"), false, &p).clicked() {
+                            self.settings_open = false;
+                        }
+                    });
+                    return;
                 }
-                // on the right: the side panel and export; the title takes what is left
+                // on the right: the version and the side panel; the tabs take what is left
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.state.code_mode {
-                        // code mode: the conversation and the open files are tabs in this strip
-                        if let Some(t) = selected.as_ref().filter(|_| chat).and_then(|id| self.state.thread(id)) {
-                            if icons::button(ui, Icon::Share, tr("Export conversation"), false, &p).clicked() {
-                                ui.ctx().copy_text(thread_markdown(t));
-                            }
-                        }
-                        let title = selected.as_ref().and_then(|t| self.state.thread(t)).map(|t| t.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| tr("Chat").to_string());
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.code.tab_strip(ui, &p, &title));
+                        // code mode: the open files are the tabs in this strip (the conversations have theirs in the chat view)
+                        self.version_button(ui, &p);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.code.tab_strip(ui, &p));
                         return;
                     }
-                    let Some(id) = selected.as_ref().filter(|_| chat) else { return };
-                    if pane_btn && icons::button(ui, Icon::PaneRight, tr("Side panel: changes and terminal"), self.pane_open, &p).clicked() {
+                    if selected.is_none() {
+                        return;
+                    }
+                    let pane_shown = self.pane_open && !self.source_diff_visible();
+                    if icons::button(ui, Icon::PaneRight, tr("Side panel: changes and terminal"), pane_shown, &p).clicked() {
                         actions.push(Action::TogglePane);
                     }
-                    let share = icons::button(ui, Icon::Share, tr("Export conversation"), false, &p);
-                    if share.clicked() {
-                        if let Some(t) = self.state.thread(id) {
-                            ui.ctx().copy_text(thread_markdown(t));
-                        }
-                    }
+                    // the app's version (export and delete are in the right-click menu of a thread and of its tab)
+                    self.version_button(ui, &p);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let title = self.state.thread(id).map(|t| t.title.clone()).unwrap_or_default();
-                        let more_w = 34.0;
-                        // as tall as the buttons, so the title and the dots share one centre line
-                        let w = (ui.available_width() - more_w).max(40.0);
-                        ui.allocate_ui_with_layout(egui::vec2(w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(title).size(15.0)).truncate());
-                        });
-                        let more = icons::button(ui, Icon::More, tr("More"), false, &p);
-                        egui::Popup::menu(&more).align(egui::RectAlign::BOTTOM_START).show(|ui| {
-                            ui.set_min_width(180.0);
-                            if ui.button(tr("Export conversation")).clicked() {
-                                if let Some(t) = self.state.thread(id) {
-                                    ui.ctx().copy_text(thread_markdown(t));
-                                }
-                                ui.close();
-                            }
-                            if ui.button(tr("Delete thread")).clicked() {
-                                actions.push(Action::DeleteThread(id.clone()));
-                                ui.close();
-                            }
+                        // as tall as the buttons, so the tabs share one centre line with them
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            self.thread_tab_strip(ui, &p, actions);
                         });
                     });
                 });
@@ -167,75 +143,177 @@ impl App {
         });
     }
 
+    /// The chat view's strip of tabs, one for each thread opened (see `State::thread_tabs`): a click shows the
+    /// thread, the cross (or a middle click) takes the tab away and leaves the thread. The thread of the
+    /// start page, which has no tab yet, is shown as one that cannot be closed.
+    fn thread_tab_strip(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>) {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let selected = self.state.selected.as_deref();
+        let mut shown: Vec<(&crate::model::Thread, bool)> = self.state.thread_tabs.iter().filter_map(|id| self.state.thread(id)).map(|t| (t, true)).collect();
+        if let Some(t) = selected.and_then(|id| self.state.thread(id)).filter(|t| t.start) {
+            shown.push((t, false));
+        }
+        egui::ScrollArea::horizontal().id_salt("thread_tabs").max_width(ui.available_width()).auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (t, closable) in shown {
+                    let on = selected == Some(t.id.as_str());
+                    let title = if t.title.is_empty() { tr("New thread").to_string() } else { t.title.clone() };
+                    let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font.clone(), if on { p.text } else { p.weak });
+                    job.wrap = egui::text::TextWrapping { max_width: 170.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                    let galley = ui.painter().layout_job(job);
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 66.0, theme::TOP_TAB_HEIGHT), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(title);
+                    resp.context_menu(|ui| {
+                        theme::menu_look(ui);
+                        if closable && ui.button(tr("Close tab")).clicked() {
+                            actions.push(Action::CloseThreadTab(t.id.clone()));
+                            ui.close();
+                        }
+                        if ui.button(tr("Export conversation")).clicked() {
+                            ui.ctx().copy_text(thread_markdown(t));
+                            ui.close();
+                        }
+                        if ui.button(tr("Delete thread")).clicked() {
+                            actions.push(Action::DeleteThread(t.id.clone()));
+                            ui.close();
+                        }
+                    });
+                    if on {
+                        ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 8.0, p.bubble);
+                    }
+                    // the mark of the agent the thread talks to, then its title
+                    let brand = self.state.connection(&t.connection).map(|c| icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()])).unwrap_or(icons::Brand::Other);
+                    icons::paint_brand(ui.painter(), brand, egui::pos2(rect.left() + 17.0, rect.center().y), 14.0, p.weak);
+                    // the glyphs centred, without the font's extra line spacing
+                    let text_center = if galley.mesh_bounds.is_positive() { galley.mesh_bounds.center().y } else { galley.rect.center().y };
+                    ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - text_center), galley, p.text);
+                    let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(18.0, 18.0));
+                    let cross = closable.then(|| ui.interact(x, resp.id.with("x"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand));
+                    let (cross_hovered, cross_clicked) = cross.as_ref().map_or((false, false), |c| (c.hovered(), c.clicked()));
+                    if cross_hovered {
+                        ui.painter().rect_filled(x, 5.0, p.line);
+                    }
+                    if closable && (on || resp.hovered() || cross_hovered) {
+                        icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(x.center(), egui::vec2(11.0, 11.0)), p.weak);
+                    } else if t.busy || t.connecting {
+                        // the thread works behind its tab
+                        ui.painter().circle_filled(x.center(), 3.5, p.accent);
+                    }
+                    if closable && (cross_clicked || resp.middle_clicked()) {
+                        actions.push(Action::CloseThreadTab(t.id.clone()));
+                    } else if resp.clicked() && !on {
+                        actions.push(Action::Select(t.id.clone()));
+                    }
+                }
+            });
+        });
+    }
+
+    /// The app's version at the right end of the bar, in both modes. A click checks for a newer release;
+    /// the answer is shown beside it for a few seconds (a found release stays as the download button of the
+    /// status bar, and the answer here opens its page).
+    fn version_button(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        use crate::update::Status;
+        let galley = ui.painter().layout_no_wrap(concat!("v", env!("CARGO_PKG_VERSION")).to_string(), egui::FontId::proportional(12.0), egui::Color32::PLACEHOLDER);
+        let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 8.0), egui::Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Check for updates"));
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 6.0, p.bubble);
+        }
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, if resp.hovered() { p.text } else { p.weak });
+        let status = self.update.status.lock().unwrap().clone();
+        if resp.clicked() && !matches!(status, Status::Checking) {
+            self.update.check();
+            self.version_check = Some(None);
+            ui.ctx().request_repaint();
+        }
+        let Some(arrived) = self.version_check else { return };
+        // the answer stays a few seconds after it arrived
+        let arrived = match (&status, arrived) {
+            (Status::Checking | Status::Idle, _) => None,
+            (_, None) => Some(Instant::now()),
+            (_, at) => at,
+        };
+        if arrived.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
+            self.version_check = None;
+            return;
+        }
+        self.version_check = Some(arrived);
+        if let Some(at) = arrived {
+            ui.ctx().request_repaint_after(Duration::from_secs(4).saturating_sub(at.elapsed()) + Duration::from_millis(50));
+        }
+        match &status {
+            Status::Idle | Status::Checking => {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(RichText::new(tr("Checking for updates…")).size(12.0).color(p.weak));
+            }
+            Status::Current => {
+                ui.label(RichText::new(tr("Up to date")).size(12.0).color(p.ok));
+            }
+            Status::Failed => {
+                ui.label(RichText::new(tr("Check failed")).size(12.0).color(p.bad));
+            }
+            Status::Available(u) => {
+                let link = ui.add(egui::Label::new(RichText::new(format!("{} v{}", tr("New version"), u.version)).size(12.0).color(p.accent)).sense(egui::Sense::click()));
+                if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    crate::code::open_external(std::path::Path::new(&u.url), false);
+                }
+            }
+        }
+    }
+
     /// Window rules: the conversation keeps a minimum width; the side pane gives way (closes) when
     /// the window gets too narrow for it; opening it widens the window to the right when the screen
     /// has room, else it pushes the conversation over, and when even that is too tight the pane
     /// fills the window.
     pub(super) fn layout_rules(&mut self, ctx: &egui::Context) {
+        if (MIN_WINDOW_W - self.last_min_w).abs() > 0.5 {
+            self.last_min_w = MIN_WINDOW_W;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(MIN_WINDOW_W, 420.0)));
+        }
+        if self.settings_open {
+            return;
+        }
         let screen_w = ctx.content_rect().width();
-        let chat = !self.state.code_mode;
-        let side = if self.sidebar_open { self.side_w } else { 0.0 };
+        let available = screen_w - ACTIVITY_WIDTH;
+        let chat = !self.state.code_mode && !self.source_diff_visible();
+        let pane_max = chat && self.pane_max;
+        let sidebar_width = if self.state.code_mode { self.code_w } else { self.side_w };
+        let side = if self.sidebar_open { sidebar_width } else { 0.0 };
         if self.pane_open != self.prev_pane_open {
             self.prev_pane_open = self.pane_open;
-            if self.pane_open {
-                // not enough room beside the conversation: it folds away and the pane fills the window
-                if chat && !self.pane_max && screen_w - side < CENTER_MIN + self.pane_w {
-                    self.pane_max = true;
-                }
+            if self.pane_open && chat && !pane_max && available - side < CENTER_MIN + self.pane_w {
+                self.pane_max = true;
             }
         }
-        let t = if self.pane_max || !chat { self.pane_open as u8 as f32 } else { ctx.animate_bool_with_time(egui::Id::unique("pane_t"), self.pane_open, 0.2) };
+        let t = if pane_max || !chat { self.pane_open as u8 as f32 } else { ctx.animate_bool_with_time(egui::Id::unique("pane_t"), self.pane_open, 0.2) };
         self.pane_t = t;
         if t > 0.0 && t < 1.0 {
             ctx.request_repaint();
         }
-        // As the window narrows the conversation keeps its width: the right side (the pane, or the
-        // explorer in code mode) folds first, then the sidebar. They come back, sidebar first, as
-        // the window widens again (the pane is only opened by hand).
-        let code = self.state.code_mode;
         let narrowing = screen_w < self.last_screen_w - 0.5;
         let widening = screen_w > self.last_screen_w + 0.5;
         self.last_screen_w = screen_w;
-        if self.sidebar_open {
-            self.side_auto_folded = false;
+        let pane_shown = chat && self.pane_open && self.state.selected.is_some() && !pane_max;
+        let mut right = if pane_shown { self.pane_w } else { 0.0 };
+        if pane_shown
+            && (available - side < CENTER_MIN + PANE_MIN - 2.0
+                || (narrowing && t >= 1.0 && available - side - right < CENTER_MIN - 2.0))
+        {
+            self.pane_open = false;
+            self.prev_pane_open = false;
+            self.pane_t = 0.0;
+            right = 0.0;
         }
-        let pane_shown = chat && self.pane_open && self.state.selected.is_some() && !self.pane_max;
-        let explorer_shown = code && !self.explorer_folded;
-        if narrowing && !self.pane_max && !(pane_shown && t < 1.0) {
-            let mut side = side;
-            let mut right = if pane_shown { self.pane_w } else if explorer_shown { self.code_w } else { 0.0 };
-            if screen_w - side - right < CENTER_MIN - 2.0 && right > 0.0 {
-                if pane_shown {
-                    self.pane_open = false;
-                    self.prev_pane_open = false;
-                } else {
-                    self.explorer_folded = true;
-                }
-                right = 0.0;
-            }
-            if screen_w - side - right < CENTER_MIN - 2.0 && self.sidebar_open {
-                self.sidebar_open = false;
-                self.side_auto_folded = true;
-                self.side_gen += 1;
-                side = 0.0;
-            }
-            let _ = side;
+        if narrowing && !pane_max && self.sidebar_open && available - side - right < CENTER_MIN - 2.0 {
+            self.sidebar_open = false;
+            self.side_auto_folded = true;
         }
-        if widening && !self.pane_max {
-            if self.side_auto_folded && screen_w - self.side_w >= CENTER_MIN + 20.0 {
-                self.sidebar_open = true;
-                self.side_auto_folded = false;
-            } else if !self.side_auto_folded && code && self.explorer_folded {
-                let side = if self.sidebar_open { self.side_w } else { 0.0 };
-                if screen_w - side - self.code_w >= CENTER_MIN + 20.0 {
-                    self.explorer_folded = false;
-                }
-            }
-        }
-        // the window never goes narrower than the conversation and its top bar need
-        if (MIN_WINDOW_W - self.last_min_w).abs() > 0.5 {
-            self.last_min_w = MIN_WINDOW_W;
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(MIN_WINDOW_W, 420.0)));
+        if widening && self.side_auto_folded && !pane_max && available - sidebar_width - right >= CENTER_MIN + 20.0 {
+            self.show_sidebar();
         }
     }
 }

@@ -398,7 +398,7 @@ fn large_source_open() {
 fn viewport_keeps_global_positions_and_limits_meshes() {
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let font = egui::FontId::monospace(EDITOR_FONT);
+        let font = editor_font();
         let width = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let viewport = egui::Rect::from_min_size(egui::pos2(width * 18000., 0.), egui::vec2(800., 600.));
         let text = format!("{}\n中文\n\n{}\n", "abc\n".repeat(900), "x".repeat(30000));
@@ -410,7 +410,7 @@ fn viewport_keeps_global_positions_and_limits_meshes() {
         assert!(g.num_vertices < 2000);
         let index = 3605 + 18020;
         let rect = g.pos_from_cursor(CCursor::new(index));
-        assert!((rect.top() - 903. * EDITOR_LINE).abs() < 1.);
+        assert!((rect.top() - 903. * editor_line()).abs() < 1.);
         assert_eq!(g.cursor_from_pos(rect.center().to_vec2()).index.0, index);
     });
     out.textures_delta.clear();
@@ -547,7 +547,7 @@ mod structure_tests {
             _ => None,
         }).collect::<Vec<_>>();
         assert!(pinned(&frame(&mut cv, vec![])).is_empty(), "nothing is pinned at the top");
-        cv.scroll_to = Some(EDITOR_LINE * 100.0);
+        cv.scroll_to = Some(editor_line() * 100.0);
         frame(&mut cv, vec![]);
         let out = frame(&mut cv, vec![]);
         let at = pinned(&out);
@@ -557,11 +557,11 @@ mod structure_tests {
         let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(&mut cv, vec![egui::Event::PointerMoved(pos), button(true)]);
         frame(&mut cv, vec![button(false)]);
-        assert!(cv.select.is_some() || cv.scroll_to.is_some() || cv.scroll.0 < EDITOR_LINE * 100.0, "the click was taken by the pinned line");
+        assert!(cv.select.is_some() || cv.scroll_to.is_some() || cv.scroll.0 < editor_line() * 100.0, "the click was taken by the pinned line");
         for _ in 0..3 {
             frame(&mut cv, vec![]);
         }
-        assert!(cv.scroll.0 < EDITOR_LINE, "scrolled back to the header: {}", cv.scroll.0);
+        assert!(cv.scroll.0 < editor_line(), "scrolled back to the header: {}", cv.scroll.0);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -592,11 +592,11 @@ mod structure_tests {
             });
             out.textures_delta.clear();
         };
-        cv.scroll_to = Some(EDITOR_LINE * 100.0);
+        cv.scroll_to = Some(editor_line() * 100.0);
         for _ in 0..3 {
             frame(&mut cv, vec![], false);
         }
-        assert!((cv.scroll.0 - EDITOR_LINE * 100.0).abs() < 1.0, "scrolled to line 100: {}", cv.scroll.0);
+        assert!((cv.scroll.0 - editor_line() * 100.0).abs() < 1.0, "scrolled to line 100: {}", cv.scroll.0);
         // the caret on line 101, just below the one pinned row
         let at = text.lines().take(101).map(|l| l.len() + 1).sum::<usize>();
         cv.select = Some((at, at));
@@ -609,7 +609,7 @@ mod structure_tests {
             frame(&mut cv, vec![], true);
         }
         assert_eq!(cv.cursor.0, 101, "the caret is on line 101 (from 1) after going up once");
-        assert!(cv.scroll.0 < EDITOR_LINE * 100.0 - EDITOR_LINE * 0.5, "scrolled up to keep the caret below the pinned line: {}", cv.scroll.0);
+        assert!(cv.scroll.0 < editor_line() * 100.0 - editor_line() * 0.5, "scrolled up to keep the caret below the pinned line: {}", cv.scroll.0);
         std::fs::remove_file(path).unwrap();
     }
 }
@@ -725,7 +725,7 @@ mod bracket_tests {
         assert_eq!(found.len(), 2, "{found:?}");
         // the `(` and the `)` are on one row, seven characters apart
         let (a, b) = (found[0], found[1]);
-        assert!((a.top() - b.top()).abs() < 0.5 && (a.height() - EDITOR_LINE).abs() < 0.5, "{a:?} {b:?}");
+        assert!((a.top() - b.top()).abs() < 0.5 && (a.height() - editor_line()).abs() < 0.5, "{a:?} {b:?}");
         let w = a.width();
         assert!(((b.left() - a.left()).abs() - 7.0 * w).abs() < 1.0, "{a:?} {b:?}");
         // not at a bracket: nothing is boxed
@@ -966,7 +966,7 @@ mod fold_tests {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let font = egui::FontId::monospace(EDITOR_FONT);
+            let font = editor_font();
             let text = "a\n{\nb\nc\n}\nd";
             let runs = [(0, 1, Kind::Keyword), (4, 5, Kind::Keyword)];
             let plain = layout_job(text, &runs, &font, Color32::WHITE, true);
@@ -975,9 +975,9 @@ mod fold_tests {
             assert_eq!(folded.text, plain.text);
             let (p, f) = ui.fonts_mut(|fo| (fo.layout_job(plain), fo.layout_job(folded)));
             assert_eq!(p.rows.len(), f.rows.len());
-            assert!((p.rect.height() - f.rect.height() - 2.0 * EDITOR_LINE).abs() < 0.5, "{} {}", p.rect.height(), f.rect.height());
+            assert!((p.rect.height() - f.rect.height() - 2.0 * editor_line()).abs() < 0.5, "{} {}", p.rect.height(), f.rect.height());
             assert_eq!((f.rows[2].size.y, f.rows[3].size.y), (0.0, 0.0));
-            assert_eq!(f.rows[4].pos.y, 2.0 * EDITOR_LINE);
+            assert_eq!(f.rows[4].pos.y, 2.0 * editor_line());
             // the cursor of a character in the folded text is still valid
             assert_eq!(f.end().index.0, 11);
         });
@@ -1077,7 +1077,7 @@ mod fold_tests {
             fold_second_function(&mut h);
             let out = h.frames(3, false);
             // three lines fewer in the window, and in the numbers
-            assert!((height - h.cv.scroll.2 - 3.0 * EDITOR_LINE).abs() < 1.0, "{blocks}: {height} -> {}", h.cv.scroll.2);
+            assert!((height - h.cv.scroll.2 - 3.0 * editor_line()).abs() < 1.0, "{blocks}: {height} -> {}", h.cv.scroll.2);
             let numbers = Harness::gutter(&out);
             assert!(numbers.starts_with("1\n2\n3\n4\n5\n6\n10\n11\n"), "{blocks}: {numbers:?}");
             // the text and its offsets are untouched
@@ -1251,7 +1251,7 @@ mod fold_tests {
         let out = h.frames(2, true);
         let lit: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Vec(v) if v.len() == 3 => match &v[0] {
-                egui::Shape::Rect(r) if (r.rect.height() - EDITOR_LINE).abs() < 0.5 => Some(r.rect),
+                egui::Shape::Rect(r) if (r.rect.height() - editor_line()).abs() < 0.5 => Some(r.rect),
                 _ => None,
             },
             _ => None,
@@ -1262,7 +1262,7 @@ mod fold_tests {
             egui::Shape::Text(t) if t.galley.text().starts_with("1\n") => Some(t.pos.y),
             _ => None,
         }).next().unwrap();
-        assert!((lit[0].top() - top - 2.0 * EDITOR_LINE).abs() < 2.0, "{} {}", lit[0].top(), top);
+        assert!((lit[0].top() - top - 2.0 * editor_line()).abs() < 2.0, "{} {}", lit[0].top(), top);
     }
 
     const CRUMB_PHP: &str = "<?php\nnamespace App;\n\nfinal class Svc extends Base\n{\n    public function run($a)\n    {\n        $f = function () use ($a) {\n            return 1;\n        };\n        if ($a) {\n            foo();\n        }\n    }\n\n    private static function make(): static\n    {\n        return new static();\n    }\n}\n";
@@ -1807,7 +1807,7 @@ mod option_tests {
         let mut w = Win::new(&[("a.rs", long_fn())]);
         w.cv.open(&w.path("a.rs"));
         w.frames(3);
-        w.cv.scroll_to = Some(EDITOR_LINE * 100.0);
+        w.cv.scroll_to = Some(editor_line() * 100.0);
         w.frames(2);
         let all = w.frames(2);
         assert_eq!(pinned(&all), 1);
@@ -1872,10 +1872,10 @@ mod option_tests {
         let mut w = Win::new(&[("a.rs", long_fn())]);
         w.cv.open(&w.path("a.rs"));
         w.frames(3);
-        w.cv.scroll_to = Some(EDITOR_LINE * 150.0);
+        w.cv.scroll_to = Some(editor_line() * 150.0);
         w.frames(3);
         let y = w.cv.scroll_memory()[0];
-        assert!((y - EDITOR_LINE * 150.0).abs() < 1.0, "{y}");
+        assert!((y - editor_line() * 150.0).abs() < 1.0, "{y}");
         // a new window: the caret was at the top, the scroll far down; the scroll is kept
         let pa = w.path("a.rs").to_string_lossy().into_owned();
         let mut cv = CodeView::default();
@@ -1913,7 +1913,7 @@ mod option_tests {
             _ => None,
         }).next().expect("the button");
         assert!(end < 900.0 - 92.0, "ends at {end}");
-        assert!(query.y < closed + 4.0 * EDITOR_LINE, "y = {}", query.y);
+        assert!(query.y < closed + 4.0 * editor_line(), "y = {}", query.y);
     }
 
     #[test]
@@ -2244,6 +2244,36 @@ mod search_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fn bar() {}\nlet x = foo();\n");
         assert_eq!(cv.tabs[0].text, "fn bar() {}\nlet x = foo();\n");
         assert!(cv.search.notice.contains('1'));
+    }
+
+    #[test]
+    fn search_guides_join_hits_only_within_expanded_files() {
+        let pr = Project::new(&[("a.rs", "foo\nfoo\n"), ("b.rs", "foo\n")]);
+        let (mut cv, ctx) = searched(&pr, "foo");
+        let p = crate::theme::palette(true);
+        let roots = cv.roots.clone();
+        let guides = |cv: &mut CodeView| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| cv.search_panel(ui, &roots, &p));
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == p.weak.gamma_multiply(0.35) => Some(points),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+
+        let segments = guides(&mut cv);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0][1], segments[1][0]);
+        assert!(segments[1][1].y < segments[2][0].y);
+
+        cv.search_fold_all();
+        assert!(guides(&mut cv).is_empty());
     }
 
     #[test]
@@ -2653,6 +2683,77 @@ mod disk_tests {
     }
 
     #[test]
+    fn explorer_hover_shows_the_full_ancestor_guides() {
+        let d = Dir::new(&[("root.txt", "")]);
+        let outer = d.path("outer");
+        let inner = outer.join("inner");
+        let leaf = inner.join("leaf.txt");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(&leaf, "").unwrap();
+        std::fs::write(inner.join("other.txt"), "").unwrap();
+        std::fs::write(outer.join("peer.txt"), "").unwrap();
+
+        let mut cv = CodeView::default();
+        cv.expanded.extend([outer, inner]);
+        cv.open(&leaf);
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let scm = crate::scm::Scm::default();
+        let p = crate::theme::palette(true);
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    cv.explorer(ui, std::slice::from_ref(&d.dir), &scm, &p);
+                });
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let guides = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == p.weak.gamma_multiply(0.35) => Some(*points),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+
+        let initial = frame(vec![]);
+        assert!(guides(&initial).is_empty());
+        let row_center = |name| {
+            initial.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            }).unwrap()
+        };
+        let hover = |name| vec![egui::Event::PointerMoved(row_center(name))];
+        let spans_row = |guide: [egui::Pos2; 2], name| {
+            (guide[0].y..guide[1].y).contains(&row_center(name).y)
+        };
+
+        let mut leaf_guides = guides(&frame(hover("leaf.txt")));
+        leaf_guides.sort_by(|a, b| a[0].x.total_cmp(&b[0].x));
+        let [outer_guide, inner_guide] = leaf_guides.as_slice() else {
+            panic!("expected both ancestor guides, got {leaf_guides:?}");
+        };
+        assert!(outer_guide[0].x < inner_guide[0].x);
+        for name in ["inner", "leaf.txt", "other.txt", "peer.txt"] {
+            assert!(spans_row(*outer_guide, name), "{name}");
+        }
+        for name in ["leaf.txt", "other.txt"] {
+            assert!(spans_row(*inner_guide, name), "{name}");
+        }
+        assert!(!spans_row(*outer_guide, "outer"));
+        assert!(!spans_row(*outer_guide, "root.txt"));
+        assert!(!spans_row(*inner_guide, "inner"));
+        assert!(!spans_row(*inner_guide, "peer.txt"));
+        assert_eq!(guides(&frame(hover("peer.txt"))), [*outer_guide]);
+        assert!(guides(&frame(vec![egui::Event::PointerGone])).is_empty());
+        assert!(guides(&frame(hover("root.txt"))).is_empty());
+    }
+
+    #[test]
     fn the_explorer_reads_a_folder_again_when_something_is_added_removed_or_renamed() {
         let d = Dir::new(&[("a.txt", "a")]);
         std::fs::create_dir_all(d.path("sub")).unwrap();
@@ -2925,10 +3026,10 @@ mod git_margin_tests {
             }
         }
         o.shapes.iter().for_each(|s| walk(&s.shape, blue, &mut rects));
-        let bar = rects.iter().find(|r| r.width() == 3.0 && r.height() == EDITOR_LINE && r.left() < 100.0).expect("a bar in the margin");
+        let bar = rects.iter().find(|r| r.width() == 3.0 && r.height() == editor_line() && r.left() < 100.0).expect("a bar in the margin");
         let mark = rects.iter().find(|r| r.width() == 3.0 && r.left() > 880.0).expect("a mark in the ruler");
         // the changed line is the 10th: the bar is as far down as its row, and the ruler's mark is in proportion
-        assert!((bar.top() - mark.top()).abs() < EDITOR_LINE * 12.0);
+        assert!((bar.top() - mark.top()).abs() < editor_line() * 12.0);
         std::fs::remove_dir_all(dir).ok();
     }
 }

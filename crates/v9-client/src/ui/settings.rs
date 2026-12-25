@@ -1,51 +1,90 @@
-//! The settings window and its pages.
+//! Settings navigation and pages.
 
 use super::*;
 
+const EDITOR_FONT_PENDING: &str = "settings_editor_font_pending";
+
 impl App {
-    pub(super) fn settings(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-        let p = palette_of(ctx);
-        let mut open = true;
-        let mut probe: Option<String> = None;
-        let frame = egui::Frame::window(&ctx.global_style()).corner_radius(16).inner_margin(Margin::ZERO).shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(60) });
-        let screen = ctx.content_rect();
-        let size = egui::vec2((screen.width() - 80.0).clamp(420.0, 860.0), (screen.height() - 80.0).clamp(300.0, 640.0));
-        if scrim(ctx, "settings_scrim") {
-            open = false;
-        }
-        egui::Window::new(tr("Settings")).order(egui::Order::Foreground).title_bar(false).frame(frame).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size(size).collapsible(false).show(ctx, |ui| {
-            let nav_w = (size.x * 0.34).clamp(164.0, 220.0);
-            let header_h = 44.0;
-            ui.spacing_mut().item_spacing.y = 0.0;
+    pub(super) fn open_settings_page(&mut self, title: &str) {
+        self.settings_search.clear();
+        self.settings_page = SETTINGS_PAGES.iter().position(|page| page.title == title).unwrap_or(0);
+        self.settings_open = true;
+    }
+
+    /// The settings categories occupy the resource sidebar.
+    pub(super) fn settings_sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let width = if self.state.code_mode { self.code_w } else { self.side_w };
+        let width = width.min(ui.available_width() * 0.38);
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 8 });
+        egui::Panel::left("settings_sidebar").exact_size(width).frame(frame).show(ui, |ui| {
+            let search = theme::input_with(
+                ui,
+                egui::TextEdit::singleline(&mut self.settings_search).hint_text(tr("Search")).desired_width(f32::INFINITY),
+                Margin { left: 32, right: 8, top: 8, bottom: 8 },
+            );
+            let icon = egui::Rect::from_center_size(search.rect.left_center() + egui::vec2(17.0, 0.0), egui::vec2(16.0, 16.0));
+            icons::paint(ui.painter(), Icon::Search, icon, p.weak);
+            ui.add_space(8.0);
+            let query = self.settings_search.trim().to_lowercase();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let mut last_group = None;
+                for (i, page) in SETTINGS_PAGES.iter().enumerate() {
+                    let label = tr(page.title);
+                    if !query.is_empty() && !label.to_lowercase().contains(&query) && !page.title.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    if last_group.is_some_and(|group| group != page.group) {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                    }
+                    last_group = Some(page.group);
+
+                    let selected = self.settings_page == i;
+                    let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, label));
+                    if selected || response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(row, 8.0, if selected { p.line } else { p.bubble });
+                    }
+                    let icon = egui::Rect::from_center_size(row.left_center() + egui::vec2(18.0, 0.0), egui::vec2(18.0, 18.0));
+                    icons::paint(ui.painter(), page.icon, icon, p.weak);
+                    let painter = ui.painter().with_clip_rect(row.shrink2(egui::vec2(6.0, 0.0)));
+                    painter.text(row.left_center() + egui::vec2(36.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), p.text);
+                    if response.clicked() {
+                        self.settings_page = i;
+                    }
+                }
+            });
+        });
+    }
+
+    /// The selected settings page fills the main area and scrolls independently of the categories.
+    pub(super) fn settings_content(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let mut probe = None;
+        let frame = egui::Frame::new().fill(p.bg);
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
                 ui.style_mut().text_styles.insert(style, egui::FontId::proportional(14.0));
             }
-            self.settings_header(ui, &p, size.x, header_h, &mut open);
-            let y = ui.cursor().top();
-            ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
-            let body_h = size.y - header_h;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                // ---- navigation
-                self.settings_nav(ui, &p, nav_w, body_h);
-                let x = ui.cursor().left();
-                let top = ui.cursor().top();
-                ui.painter().vline(x, top..=top + body_h, egui::Stroke::new(1.0, p.line));
-                // ---- page
-                let page_w = size.x - nav_w - 1.0;
-                ui.allocate_ui_with_layout(egui::vec2(page_w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        egui::Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
-                            ui.set_width(page_w - 32.0 - 8.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            self.settings_page(ui, &p, &mut probe);
+            egui::ScrollArea::vertical()
+                .id_salt(("settings_content", self.settings_page))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Frame::new().inner_margin(Margin::symmetric(20, 18)).show(ui, |ui| {
+                        let width = ui.available_width().min(820.0);
+                        ui.vertical_centered(|ui| {
+                            ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                self.settings_page(ui, &p, &mut probe);
+                            });
                         });
                     });
                 });
-            });
         });
         if let Some(id) = probe {
             if let Some(c) = self.state.connection(&id) {
@@ -53,87 +92,18 @@ impl App {
                 self.backend.send(Cmd::Probe { connection: id, link: c.link() });
             }
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            open = false;
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.settings_open = false;
         }
-        self.settings_open = open;
-    }
-
-    /// The title bar: "Settings" and the button that closes the window.
-    fn settings_header(&mut self, ui: &mut egui::Ui, p: &theme::Palette, width: f32, header_h: f32, open: &mut bool) {
-        ui.allocate_ui_with_layout(egui::vec2(width, header_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add_space(16.0);
-            ui.label(RichText::new(tr("Settings")).size(15.0).bold());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(14.0);
-                if icons::button(ui, Icon::Close, tr("Done"), false, p).clicked() {
-                    *open = false;
-                }
-            });
-        });
-    }
-
-    /// The list of pages at the left, with a search box over it.
-    fn settings_nav(&mut self, ui: &mut egui::Ui, p: &theme::Palette, nav_w: f32, body_h: f32) {
-        ui.allocate_ui_with_layout(egui::vec2(nav_w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_height(body_h);
-            egui::Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
-                ui.set_width(nav_w - 32.0);
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
-                // search
-                // the look of every field: its fill and stroke, the rounding, and room round the text
-                let (fill, stroke, radius) = (ui.visuals().extreme_bg_color, theme::input_stroke(ui), ui.visuals().widgets.inactive.corner_radius);
-                egui::Frame::new().fill(fill).stroke(stroke).corner_radius(radius).inner_margin(Margin { left: 12, right: 8, top: 0, bottom: 0 }).show(ui, |ui| {
-                    ui.set_height(32.0);
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                        icons::paint(ui.painter(), Icon::Search, r, p.weak);
-                        ui.add(egui::TextEdit::singleline(&mut self.settings_search).hint_text(tr("Search")).frame(egui::Frame::new()).margin(Margin::ZERO).desired_width(f32::INFINITY));
-                    });
-                });
-                ui.add_space(10.0);
-                let query = self.settings_search.trim().to_lowercase();
-                egui::ScrollArea::vertical().id_salt("settings_nav").max_height(body_h - 71.0).show(ui, |ui| {
-                    let mut last_group = 0;
-                    for (i, page) in SETTINGS_PAGES.iter().enumerate() {
-                        let label = tr(page.title);
-                        if !query.is_empty() && !label.to_lowercase().contains(&query) && !page.title.to_lowercase().contains(&query) {
-                            continue;
-                        }
-                        if page.group != last_group && last_group != 0 {
-                            ui.add_space(11.0);
-                            let y = ui.cursor().top();
-                            ui.painter().hline(ui.max_rect().shrink(12.0).x_range(), y, egui::Stroke::new(1.0, p.line));
-                            ui.add_space(12.0);
-                        }
-                        last_group = page.group;
-                        let selected = self.settings_page == i;
-                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-                        let hover_id = ui.make_persistent_id(("settings_nav_hover", i));
-                        let hover = ui.ctx().animate_bool_with_time(hover_id, resp.hovered(), 0.14);
-                        let highlight = r.shrink2(egui::vec2(0.0, 1.0));
-                        if selected || resp.is_pointer_button_down_on() {
-                            ui.painter().rect_filled(highlight, 8, p.line);
-                        } else if hover > 0.0 {
-                            ui.painter().rect_filled(highlight, 8, p.bubble.gamma_multiply(0.75 * hover));
-                        }
-                        let ink = p.text;
-                        icons::paint(ui.painter(), page.icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(18.0, 0.0), egui::vec2(18.0, 18.0)), ink);
-                        ui.painter().text(r.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), ink);
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.settings_page = i;
-                        }
-                    }
-                });
-            });
-        });
     }
 
     /// The page chosen in the list: its title, its hint and its controls.
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &theme::Palette, probe: &mut Option<String>) {
         let page = &SETTINGS_PAGES[self.settings_page.min(SETTINGS_PAGES.len() - 1)];
-        ui.label(RichText::new(tr(page.title)).size(15.0).bold());
+        if page.title != "Editor" {
+            self.apply_pending_editor_font(ui.ctx());
+        }
+        ui.label(RichText::new(tr(page.title)).size(20.0).bold());
         if !page.hint.is_empty() {
             ui.add_space(4.0);
             ui.label(RichText::new(tr(page.hint)).color(p.weak));
@@ -142,6 +112,7 @@ impl App {
         match page.title {
             "Connections" => self.settings_connections(ui, p, probe),
             "Usage" => self.settings_usage(ui, p),
+            "Skills" => self.settings_skills(ui, p),
             "About Us" => about_page(ui, p, &self.update),
             "Appearance" => {
                 let mut theme = self.state.theme.clone();
@@ -155,7 +126,7 @@ impl App {
                 }
             }
             "Agents" => {
-                if let Some(on) = toggle_row(ui, p, tr("Let agents operate the app"), tr("The agent can look at the window (the thread, panes, project and open files), switch panes and threads, open project files in the editor and fill the message box. It cannot send messages, change settings or delete anything. On by default."), self.state.agent_app) {
+                if let Some(on) = toggle_row(ui, p, tr("Let agents operate the app"), tr("The agent can look at the window (the thread, panes, project and open files), switch panes and threads, open project files in the editor, fill the message box, and open sub-threads for parts of a big task (each runs its own agent turn, listed under the thread). It cannot send messages in your name, change settings or delete anything. On by default."), self.state.agent_app) {
                     self.state.agent_app = on;
                     crate::local::set_agent_app(on);
                     self.dirty = true;
@@ -196,6 +167,7 @@ impl App {
                         self.dirty = true;
                     }
                 }
+                self.editor_font_rows(ui, p);
             }
             _ => {
                 let mut lang = self.state.language.clone();
@@ -208,6 +180,64 @@ impl App {
                     self.dirty = true;
                 }
             }
+        }
+    }
+
+    /// Font family, size and line height of the code editor.
+    fn editor_font_rows(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let family_id = ui.make_persistent_id("editor_font_family");
+        // the families that no font file was found for, looked up once per text
+        let missing = |ui: &egui::Ui, list: &str| -> Vec<String> {
+            let id = family_id.with("missing");
+            if let Some((for_list, names)) = ui.data(|d| d.get_temp::<(String, Vec<String>)>(id)) {
+                if for_list == list {
+                    return names;
+                }
+            }
+            let names = crate::code::resolve(list).1;
+            ui.data_mut(|d| d.insert_temp(id, (list.to_string(), names.clone())));
+            names
+        };
+        let mut family = self.state.editor_font.clone();
+        let mut applied = false;
+        row_frame(ui, p, |ui| {
+            ui.label(RichText::new(tr("Font family")).size(14.0));
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr("A comma separated list, tried in order: fonts are found by the name of their file in the system font folders. Applied when you leave the field.")).color(p.weak));
+            ui.add_space(8.0);
+            let r = crate::theme::input(ui, egui::TextEdit::singleline(&mut family).hint_text("JetBrains Mono, Consolas, 'Courier New', monospace").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+            applied = r.lost_focus();
+            let gone = missing(ui, &self.state.editor_font);
+            if !gone.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(trf("Not found: {}", &[&gone.join(", ")])).color(egui::Color32::from_rgb(214, 96, 96)));
+            }
+        });
+        let changed = family != self.state.editor_font;
+        self.state.editor_font = family;
+        if changed {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(EDITOR_FONT_PENDING), true));
+            self.dirty = true;
+        }
+        if applied {
+            self.apply_pending_editor_font(ui.ctx());
+        }
+        let o = self.state.editor;
+        if let Some(v) = number_row(ui, p, tr("Font size"), tr("The size of the code, in points."), o.font_size, 8.0..=40.0) {
+            self.state.editor.font_size = v;
+            self.dirty = true;
+        }
+        if let Some(v) = number_row(ui, p, tr("Line height"), tr("The height of a line, in points; 0 follows the font size."), o.line_height, 0.0..=100.0) {
+            self.state.editor.line_height = v;
+            self.dirty = true;
+        }
+    }
+
+    /// Apply an edited font when its field loses focus or the editor settings are left.
+    pub(super) fn apply_pending_editor_font(&self, ctx: &egui::Context) {
+        let pending = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(EDITOR_FONT_PENDING)));
+        if pending == Some(true) {
+            crate::ui::install_fonts_with(ctx, &self.state.editor_font);
         }
     }
 
@@ -264,7 +294,7 @@ impl App {
             let agent = if c.agent.is_empty() { String::new() } else { trf(", agent {}", &[&c.agent]) };
             let desc = format!("{}{agent}", c.address);
             row_frame(ui, p, |ui| {
-                split_row(ui, 0.6, |ui| {
+                let details = |ui: &mut egui::Ui| {
                     ui.horizontal(|ui| {
                         // the agent's mark, with the test result as a dot in its corner
                         let brand = icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()]);
@@ -284,7 +314,8 @@ impl App {
                             }
                         });
                     });
-                }, |ui| {
+                };
+                let buttons = |ui: &mut egui::Ui| {
                     if dialog_button(ui, tr("Remove"), true).clicked() {
                         remove = Some(c.id.clone());
                     }
@@ -294,7 +325,14 @@ impl App {
                     if dialog_button(ui, tr("Edit"), true).clicked() {
                         edit = Some(c.clone());
                     }
-                });
+                };
+                if ui.available_width() < 530.0 {
+                    details(ui);
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), buttons);
+                } else {
+                    split_row(ui, 0.6, details, buttons);
+                }
             });
         }
         if let Some(id) = remove {
@@ -407,15 +445,16 @@ impl App {
                 let agent = &mut self.add_connection.agent;
                 let shown = if agent.is_empty() { tr("Default agent").to_string() } else { agent.clone() };
                 egui::ComboBox::from_id_salt("pick_agent").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                    theme::menu_look(ui);
                     let default_label = match default {
                         Some(d) => format!("{} ({d})", tr("Default agent")),
                         None => tr("Default agent").to_string(),
                     };
-                    if ui.selectable_label(agent.is_empty(), default_label).clicked() {
+                    if theme::menu_option(ui, default_label, agent.is_empty()).clicked() {
                         agent.clear();
                     }
                     for n in names {
-                        if ui.selectable_label(agent.eq_ignore_ascii_case(n), n).clicked() {
+                        if theme::menu_option(ui, n.as_str(), agent.eq_ignore_ascii_case(n)).clicked() {
                             *agent = n.clone();
                         }
                     }

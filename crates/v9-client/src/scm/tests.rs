@@ -55,9 +55,126 @@ fn ready(dir: &Path) -> RepoView {
 
 fn commit_all(v: &mut RepoView, msg: &str) {
     v.message = msg.into();
-    v.commit();
+    v.commit(CommitMode::Commit);
     assert!(v.notice.is_none(), "{:?}", v.notice);
     v.load();
+}
+
+#[test]
+fn amend_keeps_the_message_and_includes_only_staged_changes() {
+    let dir = temp("amend");
+    std::fs::write(dir.join("a.txt"), "first\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "first\n").unwrap();
+    let mut v = ready(&dir);
+    commit_all(&mut v, "first");
+    std::fs::write(dir.join("a.txt"), "staged\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "unstaged\n").unwrap();
+    v.act(&["add", "--", "a.txt"]);
+    v.load();
+
+    v.commit(CommitMode::Amend);
+    assert!(v.notice.is_none(), "{:?}", v.notice);
+    v.load();
+    assert_eq!(v.log.len(), 1);
+    assert_eq!(v.log[0].subject, "first");
+    assert_eq!(git(&dir, &["show", "HEAD:a.txt"]).unwrap(), "staged\n");
+    assert_eq!(git(&dir, &["show", "HEAD:b.txt"]).unwrap(), "first\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sidebar_renders_change_guides_and_opens_commit_options_from_the_arrow() {
+    let mut v = RepoView::new(0, PathBuf::new());
+    v.repo = Repo::Found(Box::new(Info {
+        branch: "main".into(),
+        has_commits: true,
+        has_remote: true,
+        changes: vec![
+            Change { path: "staged.txt".into(), x: 'M', y: ' ' },
+            Change { path: "first.txt".into(), x: ' ', y: 'M' },
+            Change { path: "second.txt".into(), x: ' ', y: 'M' },
+        ],
+        ..Info::default()
+    }));
+    v.message = "changes".into();
+    let p = crate::theme::palette(true);
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let frame = |v: &mut RepoView, events| {
+        let mut width = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                width = ui.available_width();
+                v.body(ui, &p, false);
+            });
+        });
+        out.textures_delta.clear();
+        (out.shapes, width)
+    };
+    let guides = |shapes: &[egui::epaint::ClippedShape]| {
+        shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke } if stroke.color == p.weak.gamma_multiply(0.35) => Some(*points),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+
+    let (shapes, width) = frame(&mut v, vec![]);
+    let button = shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.fill == p.accent && r.rect.height() == 32.0 => Some(r.rect),
+        _ => None,
+    }).expect("full-width commit button");
+    assert_eq!(button.width(), width);
+    let segments = guides(&shapes);
+    assert_eq!(segments.len(), 3);
+    assert!(segments[0][1].y < segments[1][0].y);
+    assert_eq!(segments[1][1], segments[2][0]);
+    v.changes_open = false;
+    assert_eq!(guides(&frame(&mut v, vec![]).0).len(), 1);
+
+    let pos = egui::pos2(button.right() - 14.0, button.center().y);
+    for pressed in [true, false] {
+        frame(&mut v, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let (shapes, _) = frame(&mut v, vec![]);
+    for label in ["Commit (Amend)", "Commit and Push", "Commit and Sync"] {
+        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == tr(label))), "{label}");
+    }
+    assert_eq!(v.message, "changes");
+    assert!(v.notice.is_none());
+}
+
+#[test]
+fn commit_and_push_sets_up_the_only_remote() {
+    let base = temp("commit-push");
+    let remote = base.join("remote.git");
+    let local = base.join("local");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::create_dir(&local).unwrap();
+    git(&remote, &["init", "--bare", "-b", "main"]).unwrap();
+    let mut v = ready(&local);
+    v.act(&["remote", "add", "upstream", remote.to_str().unwrap()]);
+    std::fs::write(local.join("file.txt"), "content\n").unwrap();
+    v.load();
+
+    v.message = "publish this change".into();
+    v.commit(CommitMode::Push);
+    let job = v.job.take().expect("push started after commit");
+    assert!(job.rx.recv_timeout(Duration::from_secs(10)).unwrap().is_ok());
+    assert!(v.message.is_empty());
+    assert_eq!(git(&remote, &["log", "-1", "--format=%s"]).unwrap().trim(), "publish this change");
+    v.load();
+    assert!(v.info().unwrap().upstream);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -102,7 +219,7 @@ fn branches_switch_and_a_merge_conflict_is_settled() {
     assert!(v.diff.as_ref().unwrap().lines.iter().any(|(k, _)| *k == Kind::Hunk));
     // committing is refused until it is settled
     v.message = "merge".into();
-    v.commit();
+    v.commit(CommitMode::Commit);
     assert!(v.notice.is_some());
     v.act(&["checkout", "--theirs", "--", "a.txt"]);
     v.act(&["add", "--", "a.txt"]);
@@ -155,8 +272,9 @@ fn sync_merges_a_diverged_branch_and_stops_on_conflict() {
     git(&b, &["push"]).unwrap();
     std::fs::write(a.join("f.txt"), "from a\n").unwrap();
     va.load();
-    commit_all(&mut va, "a");
-    va.sync();
+    va.message = "a".into();
+    va.commit(CommitMode::Sync);
+    assert!(va.job.is_some(), "{:?}", va.notice);
     while va.job.is_some() {
         std::thread::sleep(Duration::from_millis(50));
         let r = va.job.as_ref().unwrap().rx.try_recv();
@@ -168,6 +286,7 @@ fn sync_merges_a_diverged_branch_and_stops_on_conflict() {
     assert!(va.notice.as_deref().is_some_and(|n| n.contains("conflicts")), "{:?}", va.notice);
     va.load();
     assert!(va.info().unwrap().merging);
+    assert_eq!(va.log[0].subject, "a");
     let _ = std::fs::remove_dir_all(&base);
 }
 

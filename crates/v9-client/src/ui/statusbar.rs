@@ -1,0 +1,77 @@
+//! The status strip across the bottom of the window.
+
+use super::*;
+
+const STATUS_HEIGHT: f32 = 30.0;
+
+impl App {
+    pub(super) fn statusbar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let frame = egui::Frame::new().fill(p.side).inner_margin(Margin::symmetric(10, 0));
+        let code = self.state.code_mode;
+        egui::Panel::bottom("window_status").exact_size(STATUS_HEIGHT).frame(frame).show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                self.status_usage(ui, &p);
+                let update = self.update.available.lock().unwrap().clone();
+                if let Some(update) = update {
+                    update_button(ui, &update, &p);
+                }
+                if !self.settings_open && code && self.code.file_front {
+                    self.code.status_items(ui, &p);
+                } else {
+                    self.status_connection(ui, &p);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let (icon, label) = if self.settings_open {
+                        (Icon::Gear, "Settings")
+                    } else if code {
+                        (Icon::ModeCode, "Code")
+                    } else {
+                        (Icon::Chat, "Chat")
+                    };
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    icons::paint(ui.painter(), icon, rect, p.weak);
+                    ui.label(RichText::new(tr(label)).small().color(p.text));
+                    self.status_server_memory(ui, &p);
+                });
+            });
+        });
+    }
+
+    fn status_connection(&self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let thread = self.state.selected.as_ref().and_then(|id| self.state.thread(id));
+        let (status, color) = match thread {
+            Some(t) if t.connecting => ("connecting…", p.accent),
+            Some(t) if t.busy => ("working…", p.accent),
+            Some(t) if t.live => ("connected", p.ok),
+            _ => ("not connected", p.weak),
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 3.0, color);
+            ui.label(RichText::new(tr(status)).small().color(p.weak));
+        });
+    }
+
+    fn status_usage(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let thread = self.state.selected.as_ref().and_then(|id| self.state.thread(id));
+        // Use the nearest quota window when the agent reports one, or the context window.
+        let quota = thread.and_then(|t| self.state.limits.iter().find(|(id, _)| *id == t.connection))
+            .and_then(|(_, windows)| windows.first())
+            .map(|window| window.used as f32);
+        let fraction = quota.or_else(|| thread.and_then(|t| t.usage).map(|(used, size)| used as f32 / size.max(1) as f32))
+            .unwrap_or(0.0).clamp(0.0, 1.0);
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Usage"));
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 8.0, p.bubble);
+        }
+        let color = if fraction >= 0.9 { p.bad } else if fraction >= 0.7 { p.warn_line } else { p.gauge };
+        ring_gauge(ui.painter(), rect.center(), fraction, color, p.gauge_track);
+        if response.clicked() {
+            self.open_settings_page("Usage");
+        }
+    }
+}

@@ -26,10 +26,13 @@ struct ThreadTask {
     agent_term: Arc<crate::agentterm::AgentTerm>,
     /// Permission requests waiting for the user: the request's id as the window knows it, and as the agent sent it.
     asking: HashMap<String, Value>,
+    /// The agent this thread talks to, as its connection names it: which skills it may be given.
+    agent: Option<String>,
 }
 
 pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<(String, Vec<acp::Image>)>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
     let root = local::workspace(&cwd);
+    let agent = link.agent.clone();
     // an open that hangs (a dead route, a proxy that never answers) must fail, or reconnecting stalls on it
     let (status, mut recovery) = tmpsc::unbounded_channel();
     let opened = tokio::time::timeout(Duration::from_secs(30), open_session(&link, &cwd, resume.as_deref(), root.is_some(), status))
@@ -54,7 +57,7 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
     let agent_http = Arc::new(crate::agenthttp::AgentHttp::new(thread.clone(), emit.clone()));
     let agent_terms = Arc::new(AgentTerms::default());
     let agent_term = Arc::new(crate::agentterm::AgentTerm::new(shells.clone(), thread.clone(), root.clone(), emit.clone()));
-    let mut task = ThreadTask { thread, cwd, session, root, client, emit, done_tx, side, side_text, comp, shells, agent_http, agent_terms, agent_term, asking: HashMap::new() };
+    let mut task = ThreadTask { thread, cwd, session, root, client, emit, done_tx, side, side_text, comp, shells, agent_http, agent_terms, agent_term, asking: HashMap::new(), agent };
     if let Some((text, images)) = first {
         task.prompt(text, images);
     }
@@ -240,6 +243,18 @@ impl ThreadTask {
                 tokio::spawn(async move {
                     let result = crate::appctl::call(&emit, &thread, &params).await;
                     client.respond(id, result);
+                });
+            }
+            _ if method == "v9/skill" => {
+                // a skill of this computer, asked for by name
+                let (client, cwd, agent, id) = (self.client.clone(), self.cwd.clone(), self.agent.clone(), id);
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || crate::skills::tool_call(&cwd, agent.as_deref(), &params)).await;
+                    client.respond(id, match result {
+                        Ok(Ok(v)) => Ok(v),
+                        Ok(Err(e)) => Err(RpcError::internal(e)),
+                        Err(e) => Err(RpcError::internal(e.to_string())),
+                    });
                 });
             }
             _ if method == "v9/http" => {

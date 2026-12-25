@@ -38,7 +38,18 @@ impl App {
                 }
             }
             Action::RemoveProject(id) => self.on_remove_project(&id),
-            Action::Select(id) => self.state.selected = Some(id),
+            Action::Select(id) => {
+                if self.source_sidebar {
+                    self.scm.clear_selection();
+                }
+                self.state.selected = Some(id);
+            }
+            Action::CloseThreadTab(id) => {
+                if let Some(next) = self.state.close_thread_tab(&id) {
+                    self.apply(Action::Select(next));
+                }
+                self.dirty = true;
+            }
             Action::DeleteThread(id) => self.on_delete_thread(id),
             Action::Stop(thread) => {
                 self.backend.send(Cmd::Cancel { thread: thread.clone() });
@@ -51,7 +62,13 @@ impl App {
             // needs the window context for the pictures: see `edit_send`
             Action::EditSend { .. } => {}
             Action::AttachMessage(text) => self.on_attach_message(&text),
-            Action::SetChoice { thread, kind, via, value } => self.backend.send(Cmd::SetChoice { thread, kind, via, value }),
+            Action::SetChoice { thread, kind, via, value } => {
+                // remembered, so that a reconnect or a restart goes on with it
+                self.state.remember_choice(&thread, kind, &value);
+                // a pick made while the old ones are still being put back wins over them
+                self.restoring.remove(&thread);
+                self.backend.send(Cmd::SetChoice { thread, kind, via, value });
+            }
             Action::Answer { thread, req, option, label } => self.on_answer(thread, req, option, label),
             Action::Send(thread) => self.send(&thread),
             Action::StartThread => {
@@ -66,21 +83,14 @@ impl App {
             Action::ToggleTerminal => self.toggle_tab(Pane::Terminal),
             Action::ToggleBrowser => self.toggle_tab(Pane::Browser),
             Action::TogglePane => {
-                self.pane_open = !self.pane_open;
+                self.pane_open = self.source_diff_visible() || !self.pane_open;
+                if self.source_sidebar {
+                    self.scm.clear_selection();
+                }
                 self.pane_max = false;
             }
             Action::TogglePaneMax => self.pane_max = !self.pane_max,
             Action::OpenTab(pane) => self.show_tab(pane),
-            Action::OpenSource(project) => {
-                self.scm_project = Some(project.clone());
-                // the pane belongs to a thread: with none open, the project's latest one
-                if self.state.selected.as_ref().is_none_or(|s| self.state.thread(s).is_none()) {
-                    if let Some(id) = self.state.threads.iter().rev().find(|t| t.project.as_deref() == Some(project.as_str())).map(|t| t.id.clone()) {
-                        self.apply(Action::Select(id));
-                    }
-                }
-                self.show_tab(Pane::Source);
-            }
             Action::CloseTab(pane) => self.close_tab(pane),
             Action::TermRestart(thread, id) => {
                 if let Some(t) = self.state.thread_mut(&thread) {
@@ -145,6 +155,12 @@ impl App {
             }
             self.draft.text.clear();
             self.draft.images.clear();
+            self.settings_open = false;
+            self.source_sidebar = false;
+            self.state.code_mode = false;
+            self.code.file_front = false;
+            self.pane_max = false;
+            self.focus_box = true;
         }
     }
 
@@ -168,12 +184,17 @@ impl App {
     }
 
     fn on_delete_thread(&mut self, id: String) {
-        self.clear_completion_notice(&id);
-        self.live_questions.remove(&id);
-        self.permission_notices.remove(&id);
-        self.questions.remove(&id);
-        self.backend.send(Cmd::Forget { thread: id.clone() });
-        crate::local::drop_shells(&id);
+        // its sub-threads go with it: their agents are let go too
+        let subs: Vec<String> = self.state.children_of(&id).map(|t| t.id.clone()).collect();
+        for gone in subs.into_iter().chain([id.clone()]) {
+            self.clear_completion_notice(&gone);
+            self.live_questions.remove(&gone);
+            self.permission_notices.remove(&gone);
+            self.questions.remove(&gone);
+            self.queue.remove(&gone);
+            self.backend.send(Cmd::Forget { thread: gone.clone() });
+            crate::local::drop_shells(&gone);
+        }
         self.state.delete_thread(&id);
     }
 
@@ -260,16 +281,10 @@ impl App {
         self.compare = Compare::Checkpoint(checkpoint);
         self.focus_file = Some(path);
         self.show_chat_changes();
-        // an old conversation has no connection; the diff is read from the agent's machine
-        if let Some(id) = self.state.selected.clone() {
-            if self.state.thread(&id).is_some_and(|t| !t.live && !t.connecting) && !self.reconnect.contains_key(&id) {
-                self.reconnect.insert(id, (1, Instant::now()));
-            }
-        }
     }
 
-    /// Carries out one operation of `appctl` for an agent. Everything here only moves around the
-    /// window; nothing is sent, changed or deleted.
+    /// Carries out one operation of `appctl` for an agent. Everything here moves around the window or
+    /// looks, except `spawn_thread`, which starts a sub-thread; nothing is changed or deleted.
     pub(super) fn run_agent_op(&mut self, thread: &str, op: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
         use serde_json::json;
         let pane = |args: &serde_json::Value| match args["pane"].as_str().unwrap_or("") {
@@ -296,6 +311,7 @@ impl App {
                     "panes": panes(self),
                     "view": if self.state.code_mode { "code" } else { "chat" },
                     "message_box": self.draft.text,
+                    "agents": self.state.connections.iter().map(|c| json!({"name": c.name, "agent": c.agent})).collect::<Vec<_>>(),
                     "threads": self.state.threads.iter().take(40).map(|t| json!({"id": t.id, "title": t.title, "project": t.project})).collect::<Vec<_>>(),
                 }))
             }
@@ -349,10 +365,59 @@ impl App {
                 // it is only put in the box: the user decides whether to send it
                 Ok(json!({"message_box": self.draft.text}))
             }
+            "spawn_thread" => {
+                let prompt = args["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()).ok_or("\"prompt\" is required")?;
+                let title = args["title"].as_str().unwrap_or("").trim();
+                let caller = self.state.thread(thread).ok_or("this thread does not exist")?;
+                if caller.parent.is_some() {
+                    return Err("a sub-thread cannot open sub-threads: do the work here, or report back what is needed".into());
+                }
+                let running = self.state.children_of(thread).filter(|t| t.busy || t.connecting).count();
+                if running >= MAX_RUNNING_CHILDREN {
+                    return Err(format!("{running} sub-threads are still running: wait for some with thread_status before opening more"));
+                }
+                // another agent when asked for: by the name of its connection (or its id), else the thread's own
+                let connection = match args["agent"].as_str().map(str::trim).filter(|a| !a.is_empty()) {
+                    None => None,
+                    Some(want) => {
+                        let found = self.state.connections.iter().find(|c| c.id == want || c.name.eq_ignore_ascii_case(want)).or_else(|| self.state.connections.iter().find(|c| !c.agent.is_empty() && c.agent.eq_ignore_ascii_case(want)));
+                        let names: Vec<&str> = self.state.connections.iter().map(|c| c.name.as_str()).collect();
+                        Some(found.ok_or_else(|| format!("no agent {want:?}: use one of {names:?}"))?.id.clone())
+                    }
+                };
+                let id = self.state.new_child_thread(thread, title, connection.as_deref()).ok_or("this thread does not exist")?;
+                // the prompt goes out as if typed into the child's message box
+                let (text, images, files, snippets) = (std::mem::take(&mut self.draft.text), std::mem::take(&mut self.draft.images), std::mem::take(&mut self.draft.files), std::mem::take(&mut self.draft.snippets));
+                self.draft.text = prompt.to_string();
+                self.send(&id);
+                (self.draft.text, self.draft.images, self.draft.files, self.draft.snippets) = (text, images, files, snippets);
+                if !title.is_empty() {
+                    // the first message names a thread; an agent-given title wins
+                    if let Some(t) = self.state.thread_mut(&id) {
+                        t.title = title.to_string();
+                    }
+                }
+                self.dirty = true;
+                self.save_soon(true);
+                Ok(json!({"id": id, "busy": true, "note": "working; read it with thread_status"}))
+            }
+            "thread_status" => {
+                let id = args["id"].as_str().ok_or("\"id\" is required")?;
+                let t = self.state.children_of(thread).find(|t| t.id == id).ok_or_else(|| format!("no sub-thread {id} of this thread"))?;
+                let busy = t.busy || t.connecting;
+                let reply = t.last_reply();
+                let reply: String = if reply.chars().count() > MAX_REPLY_CHARS { reply.chars().take(MAX_REPLY_CHARS).chain("… (cut)".chars()).collect() } else { reply };
+                Ok(json!({"id": t.id, "title": t.title, "busy": busy, "reply": if busy { None } else { Some(reply) }, "problem": if busy { None } else { t.last_failure() }}))
+            }
             other => Err(format!("unknown operation {other:?}")),
         }
     }
 }
+
+/// How many sub-threads of one thread may work at the same time.
+pub(super) const MAX_RUNNING_CHILDREN: usize = 5;
+/// The longest reply of a sub-thread that is handed back to the agent that opened it.
+const MAX_REPLY_CHARS: usize = 20_000;
 
 impl App {
     /// Shrinks the context of a thread: the agent's own /compact when it has one, else a summary

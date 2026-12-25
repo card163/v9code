@@ -290,7 +290,10 @@ pub(super) fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette,
     // links: a pointing hand over them and an underline under the whole link, a click opens web
     // addresses and files (those of the agent's computer are brought over first)
     let mut hovered_link: Option<(usize, usize)> = None;
-    if !link_spans.is_empty() && resp.hovered() {
+    // 指针下链接的地址，右键时用来判断是不是本机文件
+    let mut hovered_url: Option<String> = None;
+    // 别的控件叠在文字上方时 egui 不再认为文字被悬停，所以按「指针在文字范围内」判断
+    if !link_spans.is_empty() && (resp.hovered() || resp.contains_pointer()) {
         if let Some(at) = ui.input(|i| i.pointer.hover_pos()) {
             // Hit the glyph itself, including the right half of a link's last letter.
             let mut start = 0;
@@ -301,6 +304,7 @@ pub(super) fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette,
                         let index = start + offset;
                         if let Some((a, b, url)) = link_spans.iter().find(|(a, b, url)| !url.is_empty() && (*a..*b).contains(&index)) {
                             hovered_link = Some((*a, *b));
+                            hovered_url = Some(url.clone());
                             if ui.input(|i| i.pointer.primary_clicked()) && !document::follow(ui, url) {
                                 open_link(ui.ctx(), url);
                             }
@@ -311,6 +315,11 @@ pub(super) fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette,
                 start += row.glyphs.len() + usize::from(row.ends_with_newline);
             }
         }
+    }
+    // 正文里指向本机文件的链接：右键弹出文件菜单
+    let local_file = hovered_url.as_deref().and_then(|u| artifact::file_link(u, artifact::current_root(ui.ctx()).as_deref())).map(|(path, _)| path);
+    if !link_spans.is_empty() {
+        file_menu::attach_link(&resp, local_file.as_deref());
     }
     if let Some((a, b)) = hovered_link {
         let mut index = 0usize;
@@ -362,7 +371,12 @@ pub(super) fn inline_label_ex(ui: &mut egui::Ui, text: &str, p: &theme::Palette,
             }
             flush(&mut span);
         }
-        if ui.style().interaction.selectable_labels {
+        // egui 把右键按下也当成选择文字的开始：右键点在文件链接上时（那一下归文件菜单）不走它，直接画文字
+        let right_on_file = local_file.is_some() && ui.input(|i| {
+            let secondary = egui::PointerButton::Secondary;
+            i.pointer.button_pressed(secondary) || i.pointer.button_down(secondary) || i.pointer.button_released(secondary)
+        });
+        if ui.style().interaction.selectable_labels && !right_on_file {
             egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, pos, galley, p.text, egui::Stroke::NONE);
         } else {
             ui.painter().galley(pos, galley, p.text);

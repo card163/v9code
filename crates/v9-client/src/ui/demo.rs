@@ -7,7 +7,7 @@ impl App {
         let Some(mut d) = self.demo.take() else { return };
         d.frame += 1;
         if d.frame == 3 && std::env::var_os("V9_DEMO_SETTINGS").is_some() {
-            // look at the settings window instead of a conversation
+            // Show the selected settings page.
             self.settings_open = std::env::var("V9_DEMO_PROJECT").is_err();
             self.adding_project = std::env::var("V9_DEMO_PROJECT").as_deref() == Ok("add");
             self.settings_page = std::env::var("V9_DEMO_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);

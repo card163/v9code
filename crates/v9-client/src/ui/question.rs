@@ -188,7 +188,7 @@ impl App {
                                 }
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.add(egui::Label::new(RichText::new(title).strong().size(14.).color(p.text)).truncate())
-                                        .on_hover_text(title);
+                                        .tip(title);
                                 });
                             });
                         });

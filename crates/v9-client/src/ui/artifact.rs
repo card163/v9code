@@ -126,6 +126,16 @@ pub(super) fn open_link(ctx: &egui::Context, url: &str) {
     }
     let thread: String = ctx.data_mut(|d| d.get_temp(ui_key("cur-thread"))).unwrap_or_default();
     let root: Option<std::path::PathBuf> = ctx.data_mut(|d| d.get_temp(ui_key(("root", thread.clone()))));
+    // 本机上的代码、文本文件（含「文件:行号」写法）在应用内的编辑器里打开，并跳到那一行
+    if let Some((path, line)) = file_link(url, root.as_deref()) {
+        if opens_in_app(&path) {
+            super::file_menu::request(ctx, match line {
+                Some(line) => super::file_menu::FileCmd::OpenAt(path, line),
+                None => super::file_menu::FileCmd::OpenSide(path),
+            });
+            return;
+        }
+    }
     let Some(a) = artifacts(&format!("[link]({url})"), root.as_deref()).into_iter().next() else {
         if url.starts_with("file://") {
             ctx.open_url(egui::OpenUrl::new_tab(url.to_string()));
@@ -183,6 +193,58 @@ pub(super) fn fetch_done(thread: &str, path: &str, result: &Result<String, Strin
 pub(super) fn is_image_path(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+}
+
+/// 当前对话所在项目的文件夹，用来解析相对路径的链接。
+pub(super) fn current_root(ctx: &egui::Context) -> Option<std::path::PathBuf> {
+    let thread: String = ctx.data_mut(|d| d.get_temp(ui_key("cur-thread"))).unwrap_or_default();
+    ctx.data_mut(|d| d.get_temp(ui_key(("root", thread))))
+}
+
+/// 链接指向本机上已存在的文件时，返回它的路径和行号（从 1 起）。
+/// 认 `file://`、绝对路径和相对项目文件夹的路径，行号可以写成 `#L5`、`#L5-L9`、`#L5C3`、`:5`、`:5:3`。
+pub(super) fn file_link(url: &str, root: Option<&std::path::Path>) -> Option<(std::path::PathBuf, Option<usize>)> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with("http://") || url.starts_with("https://") || url.starts_with('#') || url.starts_with("//") {
+        return None;
+    }
+    let decoded = match url.strip_prefix("file://") {
+        Some(rest) => percent_decode(rest),
+        None if url.contains('%') => percent_decode(url),
+        None => url.to_string(),
+    };
+    // #L12、#L12-L20、#L12C3：取第一个数字
+    let (mut raw, fragment) = match decoded.split_once('#') {
+        Some((head, tail)) => (head.to_string(), Some(tail.to_string())),
+        None => (decoded, None),
+    };
+    let mut line = fragment.and_then(|f| f.strip_prefix('L').and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok())));
+    // 末尾的 :12 或 :12:3（行号:列号）
+    let mut numbers = Vec::new();
+    while numbers.len() < 2 {
+        let Some((head, tail)) = raw.rsplit_once(':') else { break };
+        if head.is_empty() || tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
+            break;
+        }
+        numbers.push(tail.parse::<usize>().ok());
+        raw = head.to_string();
+    }
+    if let Some(found) = numbers.last() {
+        line = line.or(*found);
+    }
+    let path = std::path::PathBuf::from(&raw);
+    let path = if path.is_absolute() || raw.as_bytes().get(1) == Some(&b':') {
+        path
+    } else {
+        root?.join(path)
+    };
+    path.is_file().then_some((path, line.filter(|l| *l > 0)))
+}
+
+/// 这类文件在应用内的编辑器里看；图片、Office、PDF、压缩包和音视频仍交给系统应用。
+pub(super) fn opens_in_app(path: &std::path::Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "zip" | "mp3" | "wav" | "mp4" | "mov")
 }
 
 /// `%20` and friends in a `file://` address.
@@ -357,7 +419,7 @@ fn gallery_rail(ui: &mut egui::Ui, id: egui::Id, strip: egui::Rect, thread: &str
                     else { egui::Stroke::new(1.0, if resp.hovered() { p.weak } else { p.line }) };
                 ui.painter().rect_stroke(rect, 7, stroke, egui::StrokeKind::Inside);
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(images[i].path.file_name().unwrap_or_default().to_string_lossy());
+                    .tip(images[i].path.file_name().unwrap_or_default().to_string_lossy());
             }
         });
     }
@@ -500,6 +562,7 @@ pub(super) fn artifact_ui(ui: &mut egui::Ui, thread: &str, a: &Artifact, p: &the
             crate::code::open_external(&a.path, false);
         }
         egui::Popup::menu(&arrow_resp).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+            theme::menu_look(ui);
             if ui.button(tr("Open with default app")).clicked() {
                 crate::code::open_external(&a.path, false);
                 ui.close();

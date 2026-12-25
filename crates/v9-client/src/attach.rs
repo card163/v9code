@@ -160,11 +160,41 @@ fn encode_within(img: &egui::ColorImage, max_side: u32) -> Result<Encoded, Strin
         rgba = imageops::resize(&rgba, nw, nh, imageops::FilterType::Triangle);
     }
     let (w, h) = rgba.dimensions();
+    let (mime_type, bytes) = pack(&rgba)?;
+    Ok(Encoded { image: acp::Image { mime_type: mime_type.into(), data: STANDARD.encode(&bytes) }, size: [w as usize, h as usize] })
+}
+
+/// PNG 超过这个大小、又没有透明部分时，试一试 JPEG。
+const TRY_JPEG_OVER: usize = 400 * 1024;
+
+/// 把像素编成尽量小的一张图，返回 MIME 类型和字节。图片要经海外链路上传，越小越不容易超时：
+/// - 黑白、灰度的图（扫描页）存成单通道 PNG，只有彩色 PNG 的三分之一不到；
+/// - 没有透明部分的彩色图去掉透明通道；
+/// - PNG 仍然很大（照片、渐变）且没有透明部分时，改用 JPEG，取小的那个。
+fn pack(rgba: &RgbaImage) -> Result<(&'static str, Vec<u8>), String> {
+    use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
+    let (w, h) = rgba.dimensions();
+    let opaque = rgba.pixels().all(|p| p.0[3] == 255);
+    let gray = opaque && rgba.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]);
+    // 实际编码的像素：灰度一个通道、不透明的彩色三个通道、其余四个通道
+    let (data, color): (Vec<u8>, ExtendedColorType) = if gray {
+        (rgba.pixels().map(|p| p.0[0]).collect(), ExtendedColorType::L8)
+    } else if opaque {
+        (rgba.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect(), ExtendedColorType::Rgb8)
+    } else {
+        (rgba.as_raw().clone(), ExtendedColorType::Rgba8)
+    };
     let mut png = Vec::new();
-    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
-        .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::Adaptive)
+        .write_image(&data, w, h, color)
         .map_err(|e| e.to_string())?;
-    Ok(Encoded { image: acp::Image { mime_type: "image/png".into(), data: STANDARD.encode(&png) }, size: [w as usize, h as usize] })
+    if opaque && png.len() > TRY_JPEG_OVER {
+        let mut jpeg = Vec::new();
+        if JpegEncoder::new_with_quality(&mut jpeg, 85).write_image(&data, w, h, color).is_ok() && jpeg.len() < png.len() * 7 / 10 {
+            return Ok(("image/jpeg", jpeg));
+        }
+    }
+    Ok(("image/png", png))
 }
 
 #[cfg(test)]
@@ -194,6 +224,59 @@ mod tests {
         let img = egui::ColorImage::filled([10000, 2000], egui::Color32::from_rgb(1, 2, 3));
         assert_eq!(fit_texture(img).size, [8192, 1638]);
         assert_eq!(fit_texture(egui::ColorImage::filled([800, 600], egui::Color32::WHITE)).size, [800, 600]);
+    }
+
+    #[test]
+    fn a_black_and_white_scan_is_sent_as_a_small_grey_png() {
+        // a page of text-like stripes in black on white, the kind a scanner makes
+        let mut page = egui::ColorImage::filled([1280, 1750], egui::Color32::WHITE);
+        for y in (40..1700).step_by(14) {
+            for x in 60..1220 {
+                if (x / 7 + y / 14) % 3 != 0 {
+                    page.pixels[y * 1280 + x] = egui::Color32::BLACK;
+                }
+            }
+        }
+        let e = encode(&page).unwrap();
+        assert_eq!(e.image.mime_type, "image/png");
+        let bytes = STANDARD.decode(&e.image.data).unwrap();
+        // what it was before: an RGBA PNG at the fastest compression
+        let mut old = Vec::new();
+        let rgba = RgbaImage::from_raw(1280, 1750, page.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect()).unwrap();
+        PngEncoder::new_with_quality(&mut old, CompressionType::Fast, FilterType::Adaptive).write_image(rgba.as_raw(), 1280, 1750, image::ExtendedColorType::Rgba8).unwrap();
+        assert!(bytes.len() * 3 < old.len(), "{} bytes now, {} before", bytes.len(), old.len());
+        // the same pixels come back
+        let back = decode_bytes(&bytes).unwrap();
+        assert_eq!(back.size, [1280, 1750]);
+        assert!(back.pixels.iter().zip(&page.pixels).all(|(a, b)| a == b));
+    }
+
+    #[test]
+    fn a_large_photo_without_transparency_goes_as_jpeg_and_a_transparent_picture_stays_png() {
+        // smooth colour with a little noise: PNG cannot shrink it, JPEG can
+        let mut seed = 1u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 24) % 9) as f32 - 4.0
+        };
+        let mut photo = egui::ColorImage::filled([1200, 1200], egui::Color32::WHITE);
+        for y in 0..1200 {
+            for x in 0..1200 {
+                let (fx, fy) = (x as f32 / 90.0, y as f32 / 70.0);
+                let mut c = |k: f32| (128.0 + 100.0 * (fx * k).sin() * (fy + k).cos() + noise()).clamp(0.0, 255.0) as u8;
+                photo.pixels[y * 1200 + x] = egui::Color32::from_rgb(c(1.0), c(1.7), c(2.3));
+            }
+        }
+        let e = encode(&photo).unwrap();
+        assert_eq!(e.image.mime_type, "image/jpeg");
+        assert_eq!(decode_bytes(&STANDARD.decode(&e.image.data).unwrap()).unwrap().size, [1200, 1200]);
+        // a see-through picture keeps its transparency, so it stays a PNG
+        for p in photo.pixels.iter_mut().take(600) {
+            *p = egui::Color32::TRANSPARENT;
+        }
+        let e = encode(&photo).unwrap();
+        assert_eq!(e.image.mime_type, "image/png");
+        assert_eq!(decode_bytes(&STANDARD.decode(&e.image.data).unwrap()).unwrap().pixels[0].a(), 0);
     }
 
     #[test]

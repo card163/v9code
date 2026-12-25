@@ -51,7 +51,7 @@ pub(super) async fn open_session(link: &ProxyLink, cwd: &str, resume: Option<&st
     let rpc = |e: RpcError| e.to_string();
     let mut init_params = acp::initialize_params_with("v9-client", env!("CARGO_PKG_VERSION"), workspace);
     if workspace {
-        init_params["_meta"] = json!({"v9": {"computer": local::computer_info(cwd)}});
+        init_params["_meta"] = json!({"v9": {"computer": local::computer_info(cwd, link.agent.as_deref())}});
     }
     let init = client.request("initialize", init_params).await.map_err(rpc)?;
     // ACP: an agent takes images only when it says so

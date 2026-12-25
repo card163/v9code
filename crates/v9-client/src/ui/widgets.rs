@@ -50,15 +50,7 @@ pub(super) fn launcher(ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::
         if pane == Pane::Simulator && !cfg!(target_os = "macos") {
             continue;
         }
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, 8.0, p.bubble.gamma_multiply(0.7));
-        }
-        icons::paint(ui.painter(), icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(16.0, 16.0)), p.text);
-        ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, tr(label), egui::FontId::proportional(15.0), p.text);
-        ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(12.0), p.weak);
-        if resp.clicked() {
+        if menu_row_with(ui, icon, tr(label), keys, p) {
             // another shell when the panel already has one: that is what "+" is for
             match (pane, new_shell) {
                 (Pane::Terminal, Some(thread)) => actions.push(Action::NewTerminal(thread.to_string())),
@@ -126,32 +118,6 @@ pub(super) fn scrim(ctx: &egui::Context, id: &str) -> bool {
     }).inner
 }
 
-pub(super) fn mode_switch(ui: &mut egui::Ui, mode: usize, p: &theme::Palette) -> Option<usize> {
-    let mut picked = None;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(70.0, theme::TOP_TAB_HEIGHT), egui::Sense::hover());
-    let (track, selected, border) = if ui.visuals().dark_mode {
-        (p.bubble, Color32::from_rgb(61, 68, 83), Color32::from_rgb(78, 86, 102))
-    } else {
-        (p.line, p.card, Color32::from_gray(216))
-    };
-    ui.painter().rect_filled(rect, 8.0, track);
-    for (n, (icon, tip)) in [(Icon::Chat, tr("Chat")), (Icon::ModeCode, tr("Code"))].into_iter().enumerate() {
-        let width = rect.width() / 2.0;
-        let cell = egui::Rect::from_min_size(rect.min + egui::vec2(n as f32 * width, 0.0), egui::vec2(width, rect.height()));
-        let resp = ui.interact(cell, ui.make_persistent_id(("mode", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-        if mode == n {
-            ui.painter().rect(cell, 8.0, selected, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(cell, 8.0, selected.gamma_multiply(0.5));
-        }
-        icons::paint(ui.painter(), icon, cell, p.text);
-        if resp.clicked() && mode != n {
-            picked = Some(n);
-        }
-    }
-    picked
-}
-
 /// 47 -> "47s", 167 -> "2m 47s", 3700 -> "1h 1m".
 pub(super) fn elapsed(secs: u64) -> String {
     match secs {
@@ -169,11 +135,19 @@ pub(super) fn field(ui: &mut egui::Ui, p: &theme::Palette, label: &str, input: i
     ui.add_space(12.0);
 }
 
-/// A section title with the turning chevron after it, folding on a click. Returns the fold state, the row and its response.
-pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, title: &str) -> (egui::collapsing_header::CollapsingState, egui::Rect, egui::Response) {
+/// A folding sidebar section and its add button. Returns the fold state and whether add was clicked.
+pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, title: &str, add_tip: &str) -> (egui::collapsing_header::CollapsingState, bool) {
     let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(("section", id)), true);
-    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (row, row_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+    let fold_rect = egui::Rect::from_min_max(row.min, row.max - egui::vec2(28.0, 0.0));
+    let resp = ui.interact(fold_rect, row_resp.id.with("fold"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let add = egui::Rect::from_center_size(row.right_center() - egui::vec2(14.0, 0.0), egui::vec2(22.0, 22.0));
+    let add_resp = ui.interact(add, row_resp.id.with("add"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(add_tip);
+    add_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, add_tip));
+    if add_resp.hovered() || add_resp.has_focus() {
+        ui.painter().rect_filled(add, 6.0, p.bubble);
+    }
+    icons::paint(ui.painter(), Icon::Plus, add.shrink(4.0), if add_resp.hovered() { p.text } else { p.weak });
     let galley = ui.painter().layout_no_wrap(title.to_string(), egui::FontId::proportional(13.5), p.weak);
     let w = galley.size().x;
     ui.painter().galley(egui::pos2(row.left() + 6.0, row.center().y - galley.size().y / 2.0), galley, p.weak);
@@ -183,33 +157,72 @@ pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, titl
     let chev = egui::Rect::from_center_size(egui::pos2(row.left() + 6.0 + w + 12.0, row.center().y), egui::vec2(14.0, 14.0));
     icons::chevron_icon(ui, fold.openness(ui.ctx()) , &resp.clone().with_new_rect(chev));
     fold.store(ui.ctx());
-    (fold, row, resp)
+    (fold, add_resp.clicked())
 }
 
-/// A sidebar thread row: highlight on hover/selection, text cut with "…", an optional busy dot. The bool is true when its hover trash icon was clicked.
-pub(super) fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, busy: bool, deletable: bool, p: &theme::Palette) -> (egui::Response, bool) {
+/// What a sidebar thread row shows besides its title.
+#[derive(Clone, Copy)]
+pub(super) struct RowOpts {
+    /// A dot at the end while the thread works.
+    pub busy: bool,
+    /// The trash icon on hover.
+    pub deletable: bool,
+    /// For a row with sub-threads: whether they are shown. A fold arrow then appears on hover, and
+    /// stays while they are folded away.
+    pub fold: Option<bool>,
+}
+
+/// What a click on a sidebar thread row hit.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum RowHit {
+    Row,
+    Delete,
+    Fold,
+}
+
+/// A sidebar thread row: highlight on hover/selection, text cut with "…", an optional busy dot, and on
+/// hover a fold arrow (when it has sub-threads) and a trash icon. The hit is set when it was clicked.
+pub(super) fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, lead: Option<icons::Brand>, opts: RowOpts, p: &theme::Palette) -> (egui::Response, Option<RowHit>) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
     if selected || resp.hovered() {
         let fill = if selected { p.bubble } else { p.bubble.gamma_multiply(0.55) };
         ui.painter().rect_filled(rect, 8.0, fill);
     }
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let over = |r: egui::Rect| pointer.is_some_and(|pos| r.contains(pos));
     let trash = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(22.0, 22.0));
-    let show_trash = deletable && resp.hovered();
-    let over_trash = show_trash && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| trash.contains(pos));
-    let reserve = if show_trash || busy { 36.0 } else { 20.0 };
+    let show_trash = opts.deletable && resp.hovered();
+    let over_trash = show_trash && over(trash);
+    // the fold arrow sits left of the trash icon
+    let fold = egui::Rect::from_center_size(egui::pos2(rect.right() - 40.0, rect.center().y), egui::vec2(22.0, 22.0));
+    let show_fold = opts.fold.is_some_and(|open| resp.hovered() || !open);
+    let over_fold = show_fold && over(fold);
+    // the mark of the agent the row's thread talks to, ahead of the title
+    let text_left = if lead.is_some() { 32.0 } else { 10.0 };
+    if let Some(brand) = lead {
+        icons::paint_brand(ui.painter(), brand, egui::pos2(rect.left() + 19.0, rect.center().y), 15.0, p.weak);
+    }
+    let reserve = text_left + if show_trash || opts.busy { 26.0 } else { 10.0 } + if show_fold { 24.0 } else { 0.0 };
     let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(egui::FontId::proportional(15.0), p.text));
     job.wrap = egui::text::TextWrapping { max_width: rect.width() - reserve, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let galley = ui.painter().layout_job(job);
-    ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    ui.painter().galley(egui::pos2(rect.left() + text_left, rect.center().y - galley.size().y / 2.0), galley, p.text);
     if show_trash {
         if over_trash {
             ui.painter().rect_filled(trash, 6.0, p.line);
         }
         icons::paint(ui.painter(), Icon::Trash, trash, if over_trash { p.bad } else { p.weak });
-    } else if busy {
+    } else if opts.busy {
         ui.painter().circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 3.5, p.accent);
     }
+    if show_fold {
+        if over_fold {
+            ui.painter().rect_filled(fold, 6.0, p.line);
+        }
+        let arrow = if opts.fold == Some(true) { Icon::ChevronDown } else { Icon::ChevronRight };
+        icons::paint(ui.painter(), arrow, egui::Rect::from_center_size(fold.center(), egui::vec2(14.0, 14.0)), if over_fold { p.text } else { p.weak });
+    }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let delete = resp.clicked() && over_trash;
-    (resp, delete)
+    let hit = resp.clicked().then(|| if over_trash { RowHit::Delete } else if over_fold { RowHit::Fold } else { RowHit::Row });
+    (resp, hit)
 }

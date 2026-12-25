@@ -79,7 +79,7 @@ fn main() -> eframe::Result<()> {
                     }
                 }
             }
-            ui::install_fonts(&cc.egui_ctx);
+            ui::install_fonts_with(&cc.egui_ctx, &state.editor_font);
             v9_client::theme::install(&cc.egui_ctx);
             match std::env::var("V9_THEME").as_deref() {
                 Ok("dark") => cc.egui_ctx.set_theme(eframe::egui::ThemePreference::Dark),

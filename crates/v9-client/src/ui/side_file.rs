@@ -228,13 +228,22 @@ impl App {
                 self.side_file = Some(self.side_view_of(&path));
                 self.show_tab(Pane::File);
             }
+            FileCmd::OpenAt(path, line) => {
+                self.on_file_cmd(FileCmd::OpenSide(path.clone()));
+                // 只有作为代码标签页打开的文件才有行可跳（图片等没有）
+                if self.code.tabs.iter().any(|t| t.path == path) {
+                    let front = self.code.file_front;
+                    self.code.open_at_line(&path, line);
+                    self.code.file_front = front;
+                }
+            }
             FileCmd::RevealInExplorer(path) => {
                 let Some(project) = self.state.projects.iter().find(|p| p.roots().iter().any(|r| path.starts_with(r))).map(|p| p.id.clone()) else { return };
                 self.code.project = Some(project.clone());
                 self.code.set_project(Some(project));
                 self.code.reveal(&path);
                 self.state.code_mode = true;
-                self.explorer_folded = false;
+                self.show_sidebar();
                 self.dirty = true;
             }
         }

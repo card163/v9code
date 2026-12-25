@@ -11,8 +11,7 @@ impl App {
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 12 });
         let maximized = self.pane_max;
         let (t, pane_w) = (self.pane_t, self.pane_w);
-        let side = if self.sidebar_open { self.side_w } else { 0.0 };
-        let max_w = (ui.ctx().content_rect().width() - side - CENTER_MIN).clamp(PANE_MIN, 900.0);
+        let max_w = (ui.available_width() - CENTER_MIN).clamp(PANE_MIN, 900.0);
         let body = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -107,8 +106,10 @@ impl App {
             egui::CentralPanel::default().frame(frame).show(ui, body);
         } else {
             if t < 1.0 {
-                // sliding in or out
-                egui::Panel::right("pane").frame(frame).exact_size((pane_w * t).max(1.0)).show(ui, |_| {});
+                // Keep the conversation visible as the panel slides out of a narrow window.
+                let room = (ui.available_width() - CENTER_MIN).max(1.0);
+                let width = (pane_w * t).clamp(1.0, room);
+                egui::Panel::right("pane").frame(frame).exact_size(width).show(ui, |_| {});
             } else {
                 let r = egui::Panel::right("pane").frame(frame).resizable(true).default_size(pane_w).size_range(PANE_MIN..=max_w).show(ui, body);
                 self.pane_w = r.response.rect.width();
@@ -116,47 +117,97 @@ impl App {
         }
     }
 
-    /// The project whose source control the tab shows: the one chosen from the sidebar, else the open thread's, else the first.
-    fn source_project(&self) -> Option<crate::model::Project> {
-        let valid = |id: &String| self.state.project(id).is_some();
-        let id = self.scm_project.clone().filter(valid).or_else(|| self.state.selected.as_ref().and_then(|t| self.state.thread(t)).and_then(|t| t.project.clone()).filter(valid)).or_else(|| self.state.projects.first().map(|p| p.id.clone()));
-        id.and_then(|id| self.state.project(&id).cloned())
+    /// The chosen project, the current workspace, or the first available project.
+    pub(super) fn source_project(&self) -> Option<&crate::model::Project> {
+        self.scm_project.as_deref().and_then(|id| self.state.project(id))
+            .or_else(|| {
+                if self.state.code_mode {
+                    self.code.project.as_deref().and_then(|id| self.state.project(id))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.target_project(self.state.selected.as_deref().unwrap_or(""))
+                .and_then(|id| self.state.project(&id)))
+            .or_else(|| self.state.projects.first())
     }
 
-    /// Source control in the side pane: the project's changes above, and under them the diff of the chosen one.
-    fn source_body(&mut self, ui: &mut egui::Ui) {
+    /// The project's Git controls. The source sidebar has a separate workspace for the diff.
+    pub(super) fn source_body(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         let Some(project) = self.source_project() else {
             ui.label(RichText::new(tr("Add a project to see its source control.")).color(p.weak));
             return;
         };
-        self.scm.set_dirs(project.roots().into_iter().map(std::path::PathBuf::from).collect());
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(&project.name).size(14.0).bold()).truncate());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(ui, Icon::Refresh, tr("Refresh"), false, &p).clicked() {
-                    self.scm.refresh();
+        let project_id = project.id.clone();
+        let mut picked = None;
+        let width = ui.available_width() - f32::from(crate::scm::sidebar_scroll_margin(ui).right);
+        let (response, label_rect, refresh) = crate::scm::selector_row(ui, width, &project.name, tr("Projects"), Some(tr("Refresh")), &p);
+        let painter = ui.painter().with_clip_rect(label_rect);
+        let mut label = egui::text::LayoutJob::simple_singleline(project.name.clone(), egui::FontId::proportional(14.0), p.text);
+        label.wrap = egui::text::TextWrapping {
+            max_width: label_rect.width(),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let text = painter.layout_job(label);
+        painter.galley(label_rect.left_center() - egui::vec2(0.0, text.size().y / 2.0), text, p.text);
+        egui::Popup::menu(&response).align(egui::RectAlign::BOTTOM_START).width(width).show(|ui| {
+            theme::menu_look(ui);
+            for candidate in &self.state.projects {
+                if theme::menu_option(ui, candidate.name.as_str(), candidate.id == project_id).clicked() {
+                    picked = Some(candidate.id.clone());
+                    ui.close();
                 }
-            });
+            }
         });
+        let project_id = if let Some(id) = picked {
+            self.scm_project = Some(id.clone());
+            id
+        } else {
+            project_id
+        };
+        let Some(project) = self.state.project(&project_id) else { return };
+        self.scm.set_dirs(project.roots().into_iter().map(std::path::PathBuf::from).collect());
+        if refresh {
+            self.scm.refresh();
+        }
         ui.add_space(4.0);
         let height = ui.available_height();
         let width = ui.available_width();
-        if self.scm.has_selection() {
+        if !self.source_sidebar && self.scm.has_selection() {
             ui.allocate_ui(egui::vec2(width, height * 0.45), |ui| self.scm.sidebar(ui, &p));
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(4.0);
-            self.scm.panel(ui, &p);
+            self.scm.panel(ui, &p, false);
         } else {
             ui.allocate_ui(egui::vec2(width, height), |ui| self.scm.sidebar(ui, &p));
         }
         // a file the user asked to open goes to the editor
         if let Some(f) = self.scm.open_request.take() {
+            if self.source_sidebar {
+                self.scm.clear_selection();
+            }
+            self.code.set_project(Some(project_id));
             self.code.open(&f);
             self.state.code_mode = true;
             self.dirty = true;
         }
+    }
+
+    pub(super) fn source_diff_visible(&self) -> bool {
+        self.source_sidebar && self.scm.has_selection()
+    }
+
+    pub(super) fn source_diff_panel(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        if !self.sidebar_open {
+            self.scm.poll(ui.ctx());
+        }
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14, 8));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| self.scm.panel(ui, &p, true));
     }
 
     /// The browser and the iOS Simulator the agent drives: their picture, and the user's own taps on it.
@@ -324,14 +375,15 @@ impl App {
                     state.bg_stroke = egui::Stroke::new(1.0, p.line);
                 }
                 egui::ComboBox::from_id_salt("compare").width(ui.available_width()).selected_text(label_of(&self.compare)).show_ui(ui, |ui| {
+                    theme::menu_look(ui);
                     for c in [Compare::Latest, Compare::Head] {
-                        if ui.selectable_label(self.compare == c, label_of(&c)).clicked() {
+                        if theme::menu_option(ui, label_of(&c), self.compare == c).clicked() {
                             actions.push(Action::Compare(c));
                         }
                     }
                     for cp in t.checkpoints.iter().rev() {
                         let c = Compare::Checkpoint(cp.id.clone());
-                        if ui.selectable_label(self.compare == c, &cp.label).clicked() {
+                        if theme::menu_option(ui, cp.label.as_str(), self.compare == c).clicked() {
                             actions.push(Action::Compare(c));
                         }
                     }

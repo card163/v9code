@@ -140,7 +140,24 @@ impl App {
                         Event::Closed { thread } if self.compacting.contains(thread) => Some((thread.clone(), false)),
                         _ => None,
                     };
+                    // an opened session offers its choices next: they are put back to the user's picks
+                    match &e {
+                        Event::Opened { thread, .. } => {
+                            self.restoring.insert(thread.clone(), None);
+                        }
+                        Event::Closed { thread } | Event::OpenFailed { thread, .. } => {
+                            self.restoring.remove(thread);
+                        }
+                        _ => {}
+                    }
+                    let choices_of = match &e {
+                        Event::Choices { thread, .. } | Event::ChoiceSet { thread, .. } | Event::ChoiceFailed { thread, .. } => Some(thread.clone()),
+                        _ => None,
+                    };
                     self.state.apply(e);
+                    if let Some(id) = choices_of {
+                        self.restore_choices(&id);
+                    }
                     if let Some((id, answered)) = summarized {
                         self.compacting.remove(&id);
                         let summary = self.state.thread(&id).and_then(|t| t.items.iter().rev().find_map(|i| if let Item::Agent(s) = i { Some(s.clone()) } else { None }));
@@ -185,8 +202,10 @@ impl App {
                     }
                 }
                 Out::Stats { host, result } => {
-                    let asked = self.server_stats.get(&host).map_or_else(Instant::now, |s| s.asked);
-                    self.server_stats.insert(host, trend::ServerStats { asked, result: Some(result) });
+                    if let Some(stats) = self.server_stats.get_mut(&host) {
+                        stats.pending = false;
+                        stats.result = Some(result);
+                    }
                 }
                 Out::Agents { key, result } => {
                     if self.sniffed.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -371,6 +390,7 @@ impl App {
         // the scroll goes along with the files, like a caret that only moved
         self.state.code_scroll = self.code.scroll_memory();
         self.code.opts = self.state.editor;
+        crate::code::set_editor_metrics(self.state.editor.font_size, self.state.editor.line_height);
         if std::mem::take(&mut self.code.fold_memory_dirty) {
             self.state.code_folds = self.code.fold_memory.clone();
             self.dirty = true;
@@ -388,10 +408,36 @@ impl App {
     }
 
     pub(super) fn connection_for_new(&self) -> Option<String> {
+        // the one chosen in this run, else the one used last (also in an earlier run), else the first
         self.draft
             .new_connection
             .clone()
             .filter(|c| self.state.connection(c).is_some())
+            .or_else(|| self.state.last_agent.clone().filter(|c| self.state.connection(c).is_some()))
             .or_else(|| self.state.connections.first().map(|c| c.id.clone()))
+    }
+
+    /// Puts a freshly opened session back to the mode, model and effort the user picked before. The agent
+    /// answers each change with its new options, which the next one needs (the effort levels depend on the
+    /// model), so they go one at a time: `restoring` holds, per thread, what is still to do, or nothing
+    /// while the choices of the opened session have not arrived.
+    pub(super) fn restore_choices(&mut self, id: &str) {
+        let Some(entry) = self.restoring.remove(id) else { return };
+        let mut queue = entry.unwrap_or_else(|| {
+            let want = self.state.wanted_choices(id);
+            [ChoiceKind::Model, ChoiceKind::Effort, ChoiceKind::Mode].into_iter().filter_map(|k| want.get(k).map(|v| (k, v.to_string()))).collect()
+        });
+        while !queue.is_empty() {
+            let (kind, value) = queue.remove(0);
+            let Some(c) = self.state.thread(id).and_then(|t| t.choices.get(kind)) else { continue };
+            // already so, or no longer offered: nothing to change
+            if c.current == value || !c.options.iter().any(|o| o.value == value) {
+                continue;
+            }
+            let via = c.via.clone();
+            self.backend.send(Cmd::SetChoice { thread: id.to_string(), kind, via, value });
+            self.restoring.insert(id.to_string(), Some(queue));
+            return;
+        }
     }
 }

@@ -103,20 +103,29 @@ async fn session(stream: TcpStream, peer: SocketAddr, cfg: Arc<Config>, collab: 
     }
     let Some((Admitted { agent, depth }, route)) = admitted.lock().unwrap().take() else { return };
     let (registration, _slot) = match route {
-        Route::Attach(tx) => { let _ = tx.try_send(ws); return; }
+        Route::Attach(tx) => {
+            log!("{peer}: socket re-attached to a running session (agent {})", agent.name);
+            let _ = tx.try_send(ws);
+            return;
+        }
         Route::New(reg, permit) => (reg, permit),
     };
     let _counted = crate::stats::Connected::new();
+    let started = std::time::Instant::now();
     log!("{peer}: session started (agent {}, depth {depth})", agent.name);
     match open_agent(&cfg, &agent, depth).await {
         Ok((lines, child)) => {
             // a chained proxy owns the real working directory, so it answers the extensions
             let running = idle::Running { lines, child };
             let (client, wire) = v9_core::recovery::pair();
-            tokio::select! {
-                _ = streams::serve_socket(ws, wire, registration) => {},
-                _ = relay(client, running, &cfg, collab.as_deref(), depth, &agent) => {},
-            }
+            let label = format!("{peer} ({})", agent.name);
+            // whichever side ends first ends the session; the log says which, and why
+            let why = tokio::select! {
+                w = streams::serve_socket(ws, wire, registration, &label) => format!("connection: {w}"),
+                w = relay(client, running, &cfg, collab.as_deref(), depth, &agent) => format!("relay: {w}"),
+            };
+            log!("{peer}: session ended after {}s ({why})", started.elapsed().as_secs());
+            return;
         }
         Err(e) => log!("{peer}: {e}"),
     }
@@ -149,7 +158,7 @@ pub struct Negotiated {
     attached: std::collections::HashMap<String, Vec<Value>>,
 }
 
-async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Option<&Collab>, depth: u32, target: &Agent) {
+async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Option<&Collab>, depth: u32, target: &Agent) -> String {
     let local = agent.child.is_some();
     let mut running = Some(agent);
     let mut idle = (local && cfg.idle_secs > 0).then(idle::Idle::default);
@@ -173,16 +182,22 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
         },
         false => (None, None),
     };
+    // 正在进行的一轮对话（用来在日志里看出 agent 是不是卡住了）和每 30 秒一次的检查
+    let mut turn: Option<Turn> = None;
+    let mut watch = tokio::time::interval(std::time::Duration::from_secs(30));
+    watch.tick().await;
+    // 循环结束时带回原因，写进日志
+    let stalled = "the client side did not take a message within 12s";
     loop {
         let line = tokio::select! {
             input = client.rx.recv() => {
-                let Some(text) = input else { break };
+                let Some(text) = input else { return "the connection side ended".into() };
                 if bridge.as_ref().is_some_and(|b| b.complete(&text)) {
                     continue;
                 }
                 if local {
                     if let Some(reply) = crate::files::upload(&text).await {
-                        if client.tx.forward(reply).await.is_err() { break; }
+                        if client.tx.forward(reply).await.is_err() { return stalled.into(); }
                         continue;
                     }
                 }
@@ -196,7 +211,7 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                             None => Err("no home folder".into()),
                         };
                         log!("{}: forget session: {removed:?}", target.name);
-                        if client.tx.forward(crate::forget::reply(id, removed)).await.is_err() { break; }
+                        if client.tx.forward(crate::forget::reply(id, removed)).await.is_err() { return stalled.into(); }
                         continue;
                     }
                 }
@@ -205,13 +220,13 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                         downloads.push(crate::files::read(id, path));
                     } else {
                         let busy = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"too many pending downloads"}});
-                        if client.tx.forward(busy.to_string()).await.is_err() { break; }
+                        if client.tx.forward(busy.to_string()).await.is_err() { return stalled.into(); }
                     }
                     continue;
                 }
                 // a command the operator did not allow never reaches the agent, and does not wake it
                 if let Some(refusal) = crate::fence::check(&text, cfg) {
-                    if client.tx.forward(refusal).await.is_err() { break; }
+                    if client.tx.forward(refusal).await.is_err() { return stalled.into(); }
                     continue;
                 }
                 if running.is_none() {
@@ -239,18 +254,26 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                             log!("{}: idle session restore failed: {e}", target.name);
                             let error = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,
                                 "message":format!("Could not restore the original session ({e}). Request not sent. Retry to restore.")}});
-                            if client.tx.forward(error.to_string()).await.is_err() { break; }
+                            if client.tx.forward(error.to_string()).await.is_err() { return stalled.into(); }
                             continue;
                         }
                     }
                 }
+                if let Some(t) = Turn::of_prompt(&text) {
+                    log!("{}: prompt sent to the agent: {} image(s), {} KB", target.name, t.images, t.kb);
+                    turn = Some(t);
+                }
                 let line = rewrite_client_line(&text, cfg, offer, depth, &state, bridge.as_deref(), local);
                 if let Some(tracker) = &mut idle { tracker.client(&line); }
-                if running.as_ref().unwrap().lines.tx.forward(line).await.is_err() { break; }
+                if running.as_ref().unwrap().lines.tx.forward(line).await.is_err() {
+                    return format!("the agent stopped taking input ({})", agent_exit(running.as_mut()).await);
+                }
                 continue;
             }
             l = async { running.as_mut().unwrap().lines.rx.recv().await }, if running.is_some() => {
-                let Some(line) = l else { break };
+                let Some(line) = l else {
+                    return format!("the agent's output closed ({})", agent_exit(running.as_mut()).await);
+                };
                 line
             }
             _ = tokio::time::sleep(timeout), if running.is_some() && downloads.is_empty() && idle.as_ref().is_some_and(idle::Idle::ready) => {
@@ -262,18 +285,83 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                 log!("{}: released idle agent after {}s", target.name, cfg.idle_secs);
                 continue;
             }
+            _ = watch.tick(), if turn.is_some() => {
+                let t = turn.as_ref().unwrap();
+                if t.last.elapsed() >= std::time::Duration::from_secs(30) {
+                    log!("{}: no output from the agent for {}s, {}s into a turn (prompt had {} image(s), {} KB)", target.name, t.last.elapsed().as_secs(), t.started.elapsed().as_secs(), t.images, t.kb);
+                }
+                continue;
+            }
             Some(l) = own_rx.recv() => {
-                if client.tx.forward(l).await.is_err() { break; }
+                if client.tx.forward(l).await.is_err() { return stalled.into(); }
                 continue;
             }
             Some(reply) = downloads.next(), if !downloads.is_empty() => {
                 // Local file replies contain no agent metadata or paths to authorize.
-                if client.tx.forward(reply).await.is_err() { break; }
+                if client.tx.forward(reply).await.is_err() { return stalled.into(); }
                 continue;
             }
         };
         seen.note(&line);
-        if client.tx.forward(note_agent_line(line, &state, cfg, idle.as_mut())).await.is_err() { break; }
+        if let Some(t) = &mut turn {
+            t.last = std::time::Instant::now();
+            if let Some(reason) = t.answered_by(&line) {
+                log!("{}: turn finished after {}s ({reason})", target.name, t.started.elapsed().as_secs());
+                turn = None;
+            }
+        }
+        if client.tx.forward(note_agent_line(line, &state, cfg, idle.as_mut())).await.is_err() { return stalled.into(); }
+    }
+}
+
+/// 一轮对话：从客户端的 `session/prompt` 到 agent 回复它为止。只用来写日志。
+struct Turn {
+    id: Value,
+    started: std::time::Instant,
+    /// agent 最近一次发来任何内容的时间
+    last: std::time::Instant,
+    images: usize,
+    kb: usize,
+}
+
+impl Turn {
+    /// 客户端发来的是一条提示就记下它：几张图、多大。
+    fn of_prompt(text: &str) -> Option<Turn> {
+        #[derive(serde::Deserialize)]
+        struct Head { id: Option<Value>, method: Option<String> }
+        let head: Head = serde_json::from_str(text).ok()?;
+        if head.method.as_deref() != Some("session/prompt") {
+            return None;
+        }
+        let v: Value = serde_json::from_str(text).ok()?;
+        let images = v["params"]["prompt"].as_array().map_or(0, |a| a.iter().filter(|b| b["type"] == "image").count());
+        let now = std::time::Instant::now();
+        Some(Turn { id: head.id?, started: now, last: now, images, kb: text.len() / 1024 })
+    }
+
+    /// 这行是 agent 对该提示的回复时，给出结束原因。
+    fn answered_by(&self, line: &str) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Head { id: Option<Value>, method: Option<String> }
+        let head: Head = serde_json::from_str(line).ok()?;
+        if head.method.is_some() || head.id.as_ref() != Some(&self.id) {
+            return None;
+        }
+        let v: Value = serde_json::from_str(line).ok()?;
+        Some(match v["result"]["stopReason"].as_str() {
+            Some(reason) => format!("stop reason {reason}"),
+            None => format!("error: {}", v["error"]["message"].as_str().unwrap_or("none given")),
+        })
+    }
+}
+
+/// 本地 agent 的进程怎么结束的（退出码或信号），给日志用；远端 agent 没有进程。
+async fn agent_exit(running: Option<&mut idle::Running>) -> String {
+    let Some(child) = running.and_then(|r| r.child.as_mut()) else { return "no local process".into() };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) => format!("process exited: {status}"),
+        Ok(Err(e)) => format!("process status unknown: {e}"),
+        Err(_) => "process still running".into(),
     }
 }
 
@@ -404,6 +492,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_turn_counts_its_images_and_ends_with_the_answer_to_its_prompt() {
+        let prompt = r#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":"look"},{"type":"image","mimeType":"image/png","data":"AAAA"},{"type":"image","mimeType":"image/png","data":"BBBB"}]}}"#;
+        let turn = Turn::of_prompt(prompt).unwrap();
+        assert_eq!(turn.images, 2);
+        // other requests are no turn
+        assert!(Turn::of_prompt(r#"{"id":1,"method":"session/new","params":{}}"#).is_none());
+        assert!(Turn::of_prompt("not json").is_none());
+        // updates and the answers to other requests do not end it; the answer to the prompt does
+        assert_eq!(turn.answered_by(r#"{"method":"session/update","params":{}}"#), None);
+        assert_eq!(turn.answered_by(r#"{"id":8,"result":{}}"#), None);
+        assert_eq!(turn.answered_by(r#"{"id":7,"result":{"stopReason":"end_turn"}}"#).as_deref(), Some("stop reason end_turn"));
+        assert_eq!(turn.answered_by(r#"{"id":7,"error":{"code":-1,"message":"boom"}}"#).as_deref(), Some("error: boom"));
+    }
 
     fn cfg() -> Config {
         crate::config::parse_args(

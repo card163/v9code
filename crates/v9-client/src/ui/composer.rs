@@ -96,7 +96,7 @@ impl BoxFrame {
     /// `Some(true)` when stop was clicked, `Some(false)` for send.
     fn send_button(&self, ui: &mut egui::Ui, can: bool, p: &theme::Palette) -> Option<bool> {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if self.busy { tr("Stop") } else { tr("Send (Enter)") });
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(if self.busy { tr("Stop") } else { tr("Send (Enter)") });
         let c = rect.center();
         if self.busy {
             let phase = ui.input(|i| (i.time % 1.6) as f32) * std::f32::consts::TAU / 1.6;
@@ -133,6 +133,7 @@ impl App {
         let busy = !start && self.state.thread(id).is_some_and(|t| t.busy);
         self.composer_status(ui, id, busy, p);
         let box_id = ui.make_persistent_id(("composer", id));
+        self.refresh_mention(id);
         let focused = ui.ctx().memory(|m| m.has_focus(box_id));
         if self.slash_dismissed.as_ref() != Some(&self.draft.text) || !focused {
             self.slash_dismissed = None;
@@ -143,8 +144,12 @@ impl App {
             .and_then(|r| plugin_range(&self.draft.text, r.primary.index.into()));
         let mut list = if let Some(range) = &mention {
             let query = self.draft.text[range.start + 1..range.end].to_ascii_lowercase();
-            plugin_tools().filter(|(name, ..)| name.starts_with(&query) || (*name == "spreadsheets" && "excel".starts_with(&query)))
-                .map(|(name, _, desc, _)| (name.to_owned(), tr(desc).to_string())).collect()
+            let tools = plugin_tools().filter(|(name, ..)| name.starts_with(&query) || (*name == "spreadsheets" && "excel".starts_with(&query)))
+                .map(|(name, _, desc, _)| (name.to_owned(), tr(desc).to_string()));
+            // the user's skills after the tools
+            let skills = self.skills.mention.iter().filter(|s| s.name.to_ascii_lowercase().starts_with(&query) && !plugin_tools().any(|(name, ..)| name == s.name))
+                .map(|s| (s.name.clone(), s.description.clone()));
+            tools.chain(skills).collect()
         } else {
             self.slash_matches(id, focused)
         };
@@ -521,7 +526,7 @@ impl App {
                 let size = egui::vec2(8.0 + 14.0 + 6.0 + 16.0 + 6.0 + galley.size().x + 10.0, 26.0);
                 let (rect, chip) = ui.allocate_exact_size(size, egui::Sense::click());
                 let tip = if attached { tr("Remove file") } else { tr("Add file to chat") };
-                let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\n{tip}", f.display()));
+                let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).tip(format!("{}\n{tip}", f.display()));
                 super::file_menu::attach(&chip, f);
                 if chip.hovered() {
                     ui.painter().rect_filled(rect, 6, p.bubble);
@@ -591,7 +596,7 @@ impl App {
                     enlarge = Some(n);
                 }
                 let cross = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-9.0, 9.0), egui::vec2(18.0, 18.0));
-                let resp = ui.interact(cross, ui.make_persistent_id(("remove-image", id, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove image"));
+                let resp = ui.interact(cross, ui.make_persistent_id(("remove-image", id, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Remove image"));
                 ui.painter().circle_filled(cross.center(), 8.0, Color32::from_black_alpha(if resp.hovered() { 200 } else { 140 }));
                 let st = egui::Stroke::new(1.5, Color32::WHITE);
                 for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
@@ -759,14 +764,20 @@ impl App {
     }
 
     /// The list above the box. Returns the command that was clicked.
-    fn completion_popup(&self, ui: &mut egui::Ui, list: &[(String, String)], prefix: char, p: &theme::Palette) -> Option<String> {
+    pub(super) fn completion_popup(&self, ui: &mut egui::Ui, list: &[(String, String)], prefix: char, p: &theme::Palette) -> Option<String> {
         let rect = self.box_rect?;
+        // what the list last scrolled to: only a new selection or a new list scrolls it. Scrolling to the selected row on
+        // every frame holds the list there against the wheel (the first row is selected at first, so it flew back to the top)
+        let scrolled_key = egui::Id::NULL.with("slash-list-scrolled");
         if list.is_empty() {
+            ui.data_mut(|d| d.remove::<(usize, usize)>(scrolled_key));
             return None;
         }
+        let shown = (self.slash_sel, list.len());
+        let scroll_to_selected = ui.data(|d| d.get_temp::<(usize, usize)>(scrolled_key)) != Some(shown);
         let mut picked = None;
         egui::Area::new(egui::Id::NULL.with("slash-list")).order(egui::Order::Foreground).fixed_pos(egui::pos2(rect.left(), rect.top() - 8.0)).pivot(egui::Align2::LEFT_BOTTOM).show(ui.ctx(), |ui| {
-            egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8)).show(ui, |ui| {
+            egui::Frame::menu(ui.style()).show(ui, |ui| {
                 ui.set_width((rect.width() - 16.0).clamp(240.0, 560.0));
                 ui.spacing_mut().item_spacing.y = 2.0;
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -776,18 +787,18 @@ impl App {
                         if i == self.slash_sel || resp.hovered() {
                             ui.painter().rect_filled(row, 8.0, p.bubble);
                         }
-                        if i == self.slash_sel {
+                        if i == self.slash_sel && scroll_to_selected {
                             ui.scroll_to_rect(row, None);
                         }
                         let font = egui::TextStyle::Body.resolve(ui.style());
                         let title = ui.painter().layout_no_wrap(format!("{prefix}{name}"), font.clone(), p.text);
                         let mut left = row.left() + 12.0;
                         if prefix == '@' {
-                            if let Some((_, _, _, icon)) = plugin_tools().find(|(tool, ..)| tool == name) {
-                                let center = egui::pos2(left + 9.0, row.center().y);
-                                icons::paint(ui.painter(), icon, egui::Rect::from_center_size(center, egui::Vec2::splat(18.0)), p.weak);
-                                left += 26.0;
-                            }
+                            // a tool has its own mark; anything else after an @ is a skill
+                            let icon = plugin_tools().find(|(tool, ..)| tool == name).map_or(Icon::Sparkle, |(_, _, _, icon)| icon);
+                            let center = egui::pos2(left + 9.0, row.center().y);
+                            icons::paint(ui.painter(), icon, egui::Rect::from_center_size(center, egui::Vec2::splat(18.0)), p.weak);
+                            left += 26.0;
                         }
                         let right = left + title.size().x;
                         ui.painter().galley(egui::pos2(left, row.center().y - title.size().y / 2.0), title, p.text);
@@ -800,6 +811,7 @@ impl App {
                 });
             });
         });
+        ui.data_mut(|d| d.insert_temp(scrolled_key, shown));
         picked
     }
 
@@ -813,7 +825,7 @@ impl App {
         let live = self.state.thread(id).is_some_and(|t| t.live);
         let commands = self.slash_commands(id);
         let plugins: Vec<(String, String)> = self.state.thread(id).map(|t| t.plugins.clone()).unwrap_or_default();
-        let frame = egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8));
+        let frame = egui::Frame::menu(ui.style());
         let mut popup = egui::Popup::menu(&plus).align(egui::RectAlign::TOP_START).gap(8.0).frame(frame);
         if let Some(r) = self.box_rect {
             popup = popup.anchor(egui::PopupAnchor::ParentRect(r));
@@ -836,11 +848,8 @@ impl App {
                     ui.set_width(320.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for (name, desc) in &commands {
-                            let row = ui.add(egui::Button::new(RichText::new(format!("/{name}")).bold()).frame(false)).on_hover_text(desc);
-                            if !desc.is_empty() {
-                                ui.label(RichText::new(desc).small().color(p.weak));
-                            }
-                            if row.clicked() {
+                            let note: String = desc.lines().next().unwrap_or("").chars().take(70).collect();
+                            if menu_note_row(ui, &format!("/{name}"), &note, p) {
                                 bf.insert = Some(format!("/{name} "));
                                 ui.close();
                             }
@@ -876,6 +885,26 @@ impl App {
                         }
                         ui.add_space(6.0);
                     }
+                });
+            }
+            // the skills that are switched on: one picked is named in the message with an @
+            let (resp, enabled) = submenu_row(ui, Icon::Sparkle, tr("Skills"), !self.skills.mention.is_empty(), p);
+            if enabled {
+                egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+                    ui.set_width(344.0);
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for skill in &self.skills.mention {
+                            let note: String = skill.description.chars().take(70).collect();
+                            if menu_note_row(ui, &skill.name, &note, p) {
+                                let tag = format!("@{}", skill.name);
+                                if !self.draft.text.split_whitespace().any(|part| part == tag) {
+                                    bf.insert = Some(format!("{tag} "));
+                                }
+                                ui.memory_mut(|m| m.request_focus(bf.box_id));
+                                ui.close();
+                            }
+                        }
+                    });
                 });
             }
             if !bf.start {
@@ -985,7 +1014,7 @@ pub(super) fn attachment_card(ui: &mut egui::Ui, p: &theme::Palette, f: &std::pa
     let sub_g = ui.painter().layout_no_wrap(sub, sub_font, p.weak);
     let w = 8.0 + 38.0 + 12.0 + title_g.size().x.max(sub_g.size().x) + 16.0;
     let (rect, card) = ui.allocate_exact_size(egui::vec2(w, 62.0), egui::Sense::click());
-    super::file_menu::attach(&card.on_hover_text(f.display().to_string()), f);
+    super::file_menu::attach(&card.tip(f.display().to_string()), f);
     ui.painter().rect_filled(rect, 14, p.bubble);
     // the badge: a small sheet with the file type under it
     let badge = egui::Rect::from_min_size(rect.left_top() + egui::vec2(8.0, 8.0), egui::vec2(38.0, 46.0));
@@ -1013,7 +1042,7 @@ pub(super) fn attachment_card(ui: &mut egui::Ui, p: &theme::Palette, f: &std::pa
     // the close button sits on the card's top-right corner
     let center = egui::pos2(rect.right() - 2.0, rect.top() + 2.0);
     let close_rect = egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0));
-    let close = ui.interact(close_rect, ui.make_persistent_id((salt, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Remove file"));
+    let close = ui.interact(close_rect, ui.make_persistent_id((salt, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Remove file"));
     ui.painter().circle(center, 11.0, if close.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
     let st = egui::Stroke::new(1.4, p.text);
     for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
@@ -1061,7 +1090,7 @@ pub(super) fn snippet_chip(ui: &mut egui::Ui, name: &str, path: &std::path::Path
         ChipLead::Chevron(true) => tr("Hide the code"),
         ChipLead::Chevron(false) => tr("Show the code"),
     };
-    let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}:{lines}\n{tip}", path.display()));
+    let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand).tip(format!("{}:{lines}\n{tip}", path.display()));
     if chip.hovered() {
         ui.painter().rect_filled(rect, 6, p.bubble);
     }

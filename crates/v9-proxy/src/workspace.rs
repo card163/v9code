@@ -200,7 +200,7 @@ impl Bridge {
             "edit_file" => self.edit_file(args).await,
             "run_command" => self.run_command(args).await,
             "computer" if !self.computer.lock().unwrap().contains(MAC_TOOLS) => Err("Computer requires a macOS client".into()),
-            "documents" | "pdf" | "spreadsheets" | "computer" | "ask_user" | "browser" | "simulator" | "terminal" | "app" | "http" => return self.device(name, args).await,
+            "documents" | "pdf" | "spreadsheets" | "computer" | "ask_user" | "browser" | "simulator" | "terminal" | "app" | "http" | "skill" => return self.device(name, args).await,
             other => Err(format!("unknown tool {other}")),
         };
         match outcome {
@@ -319,7 +319,46 @@ const SHEETS_TOOL: &str = "Use spreadsheets for Excel .xlsx workbooks.\n";
 const WINDOWS_DOCS: &str = "Use documents for Word and text files and pdf for PDF files. RTF edits save plain text formatting.\n";
 const MAC_TOOLS: &str = "Use documents for Word and text files, pdf for PDF files, and computer for Mac apps.\n";
 
+/// Opens the block of `describe_computer` that lists the user's skills, one `- name: description` line each.
+/// It is always last, so what is before it is the facts about the computer and what is after it the skills.
+const SKILL_HEAD: &str = "Skills on this computer:\n";
+
+/// At most this many skills, and this much of each description, are taken from what a client says.
+const MAX_SKILLS: usize = 60;
+const MAX_SKILL_DESCRIPTION: usize = 300;
+const MAX_SKILL_TEXT: usize = 16_000;
+
+/// The facts about the computer, and the list of skills that follows them.
+fn split_skills(computer: &str) -> (&str, &str) {
+    match computer.find(SKILL_HEAD) {
+        Some(at) => (&computer[..at], &computer[at + SKILL_HEAD.len()..]),
+        None => (computer, ""),
+    }
+}
+
+/// One line of at most `max` characters, without control characters.
+fn plain_line(s: &str, max: usize) -> String {
+    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max { format!("{}…", flat.chars().take(max - 1).collect::<String>().trim_end()) } else { flat }
+}
+
+/// The skills a client announced (`[{name, description}]`) as lines of text; empty when there are none.
+fn describe_skills(list: &Value) -> String {
+    let mut lines = String::new();
+    for item in list.as_array().into_iter().flatten().take(MAX_SKILLS) {
+        let name = plain_line(item["name"].as_str().unwrap_or(""), 64);
+        if name.is_empty() || lines.len() > MAX_SKILL_TEXT {
+            continue;
+        }
+        let description = plain_line(item["description"].as_str().unwrap_or(""), MAX_SKILL_DESCRIPTION);
+        lines.push_str(&format!("- {name}: {description}\n"));
+    }
+    if lines.is_empty() { String::new() } else { format!("{SKILL_HEAD}{lines}") }
+}
+
 fn tools(computer: &str) -> Value {
+    // the skills are told once, on their own tool; the other tools carry the facts about the computer
+    let (computer, skills) = split_skills(computer);
     let mut list = json!([
         {
             "name": "read_file",
@@ -366,9 +405,9 @@ fn tools(computer: &str) -> Value {
         },
         {
             "name": "app",
-            "description": "Operate the V9 Code window on the user's own computer: see which thread, panes and files are open, switch side panes and threads, open a project file in the editor, or put text in the message box (it is never sent for you). Call it with op \"list\" first: the app tells you what it offers, and more operations may appear over time. The user must have allowed this in Settings.",
+            "description": "Operate the V9 Code window on the user's own computer: see which thread, panes and files are open, switch side panes and threads, open a project file in the editor, put text in the message box (it is never sent for you), or open sub-threads for the parts of a big task (spawn_thread, then read each with thread_status; they run side by side, on this agent or another one named in `agent`; op state lists the agents). Call it with op \"list\" first: the app tells you what it offers, and more operations may appear over time. The user must have allowed this in Settings.",
             "inputSchema": {"type": "object", "properties": {
-                "op": {"type": "string", "description": "An operation name from op \"list\" (list, state, open_pane, close_pane, select_thread, open_file, prefill_prompt, ...)"},
+                "op": {"type": "string", "description": "An operation name from op \"list\" (list, state, open_pane, close_pane, select_thread, open_file, prefill_prompt, spawn_thread, thread_status, ...)"},
                 "args": {"type": "object", "description": "The operation's arguments"}}, "required": ["op"]},
         },
         {
@@ -440,6 +479,17 @@ fn tools(computer: &str) -> Value {
             }}
         }));
     }
+    if !skills.trim().is_empty() {
+        list.as_array_mut().unwrap().push(json!({
+            "name": "skill",
+            "description": format!("The user's skills: instructions for kinds of task, kept on their own computer. When a task matches a skill's description, call this with the skill's `name`, read what it returns and follow it. \
+                With `file` it reads one of the files that go with the skill (the first call names them). A script of a skill runs with run_command, by its full path. \
+                Skills (name: when to use it):\n{skills}"),
+            "inputSchema": {"type": "object", "required": ["name"], "properties": {
+                "name": {"type": "string", "description": "The skill's name, as listed"},
+                "file": {"type": "string", "description": "A file that goes with the skill, relative to its folder"}}},
+        }));
+    }
     for tool in list.as_array_mut().unwrap() {
         if tool["name"] != "ask_user" {
             tool["inputSchema"]["properties"]["purpose"] = json!({
@@ -462,6 +512,8 @@ fn tools(computer: &str) -> Value {
 
 /// What the agent is told about where its work happens.
 pub fn instructions(root: &str, computer: &str) -> String {
+    let (computer, skills) = split_skills(computer);
+    let computer = if skills.trim().is_empty() { computer.to_string() } else { format!("{computer}The user has skills on this computer: see the `skill` tool.\n\n") };
     format!(
         "The user's project is a folder on the user's own computer: {root}. You are running on a different machine, so \
          your own file and shell tools do not see it. Use the {SERVER_NAME} tools (read_file, write_file, edit_file, run_command) for \
@@ -517,6 +569,8 @@ pub fn describe_computer(info: &Value) -> String {
         out.push_str("The `app` tool operates the V9 client's window (call op list first).\n");
     }
     out.push('\n');
+    // last: `split_skills` takes everything after this line for the skills
+    out.push_str(&describe_skills(&info["skills"]));
     out
 }
 
@@ -542,6 +596,35 @@ pub fn lock_down(params: &mut serde_json::Map<String, Value>) {
         "tools": KEPT_BUILT_IN_TOOLS,
         "disallowedTools": BLOCKED_BUILT_IN_TOOLS,
     }}}));
+}
+
+#[test]
+fn the_skills_a_client_has_are_listed_on_their_own_tool() {
+    let info = json!({"os": "macOS", "terminal": true, "skills": [
+        {"name": "pdf", "description": "Makes\n PDFs   from text"},
+        {"name": "  ", "description": "no name: dropped"},
+        {"name": "long", "description": "x".repeat(1000)},
+    ]});
+    let text = describe_computer(&info);
+    let (facts, skills) = split_skills(&text);
+    assert!(facts.contains("The user's computer: macOS") && !facts.contains("pdf"), "{facts}");
+    assert!(skills.starts_with("- pdf: Makes PDFs from text\n"), "{skills}");
+    assert!(!skills.contains("dropped"));
+    assert!(skills.lines().all(|l| l.chars().count() < 400), "descriptions are cut");
+    let list = tools(&text);
+    let tool = list.as_array().unwrap().iter().find(|t| t["name"] == "skill").expect("the skill tool");
+    assert!(tool["description"].as_str().unwrap().contains("- pdf: Makes PDFs from text"));
+    assert_eq!(tool["inputSchema"]["required"], json!(["name"]));
+    // the list is told once: not on the shell tools, not in the instructions
+    let shell = list.as_array().unwrap().iter().find(|t| t["name"] == "run_command").unwrap();
+    assert!(shell["description"].as_str().unwrap().contains("macOS") && !shell["description"].as_str().unwrap().contains("Makes PDFs"));
+    let said = instructions("/p", &text);
+    assert!(said.contains("`skill` tool") && !said.contains("Makes PDFs"), "{said}");
+    // no skills, no tool; more than MAX_SKILLS are cut
+    let none = tools(&describe_computer(&json!({"os": "macOS", "skills": []})));
+    assert!(none.as_array().unwrap().iter().all(|t| t["name"] != "skill"));
+    let many: Vec<Value> = (0..100).map(|i| json!({"name": format!("s{i}"), "description": "d"})).collect();
+    assert_eq!(split_skills(&describe_computer(&json!({"os": "macOS", "skills": many}))).1.lines().count(), MAX_SKILLS);
 }
 
 #[test]

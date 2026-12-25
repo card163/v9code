@@ -15,6 +15,8 @@ pub enum FileCmd {
     OpenSide(PathBuf),
     /// Switch to the explorer and select the file in its tree.
     RevealInExplorer(PathBuf),
+    /// 在侧边打开文件，并把光标放到指定行（从 1 起）。
+    OpenAt(PathBuf, usize),
 }
 
 fn roots_id() -> egui::Id {
@@ -128,6 +130,31 @@ pub fn attach(resp: &egui::Response, path: &Path) {
     egui::Popup::menu(resp).open_memory(command).at_pointer_fixed().show(|ui| file_menu(ui, path));
 }
 
+/// 正文里的文件链接：对着链接右键，弹出和文件卡片一样的菜单。
+/// `over` 是指针此刻指着的本机文件（没有就是 `None`）；菜单打开后记住它，指针移开也不变。
+pub fn attach_link(resp: &egui::Response, over: Option<&Path>) {
+    let ctx = &resp.ctx;
+    let key = resp.id.with("file-link-menu");
+    let mut command = None;
+    if let Some(path) = over {
+        // 菜单的快捷键作用于指针下的文件（别的控件叠在上方时 egui 不算悬停，所以这里直接记下）
+        ctx.data_mut(|d| d.insert_temp(hover_id(), path.to_path_buf()));
+        let press: Option<egui::Pos2> = ctx.data_mut(|d| d.get_temp::<Option<egui::Pos2>>(press_id())).flatten();
+        if press.is_some_and(|at| resp.rect.contains(at)) {
+            // 这一下右键归文件菜单，消息自己的菜单不再打开
+            ctx.data_mut(|d| {
+                d.insert_temp(claim_id(), true);
+                d.insert_temp(key, path.to_path_buf());
+            });
+            command = Some(egui::SetOpenCommand::Bool(true));
+        }
+    }
+    let shown: Option<PathBuf> = ctx.data_mut(|d| d.get_temp(key));
+    if let Some(path) = shown {
+        egui::Popup::menu(resp).open_memory(command).at_pointer_fixed().show(|ui| file_menu(ui, &path));
+    }
+}
+
 /// Does what the keys of the menu say to `path`; true when one was pressed (and is taken from the input).
 pub fn run_keys(ctx: &egui::Context, path: &Path) -> bool {
     // Return in a text box is a new line: its keys are left alone while one is being typed in
@@ -156,6 +183,7 @@ pub fn run_keys(ctx: &egui::Context, path: &Path) -> bool {
 
 /// The menu of a file: put it in `response.context_menu(|ui| file_menu(ui, &path))`.
 pub fn file_menu(ui: &mut egui::Ui, path: &Path) {
+    crate::theme::menu_look(ui);
     ui.set_min_width(260.0);
     let ctx = ui.ctx().clone();
     let rel = relative(&ctx, path);
@@ -164,7 +192,7 @@ pub fn file_menu(ui: &mut egui::Ui, path: &Path) {
         if let Some(k) = key {
             button = button.shortcut_text(ctx.format_shortcut(&k));
         }
-        ui.add_enabled(enabled, button).clicked()
+        ui.add_enabled(enabled, button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     };
     if item(ui, tr("Open to the side"), Some(open_side_key()), true) {
         request(&ctx, FileCmd::OpenSide(path.to_path_buf()));
@@ -215,6 +243,33 @@ mod tests {
         let mut all = shown.clone();
         all.dedup();
         assert_eq!(all.len(), 4, "{shown:?}");
+    }
+
+    #[test]
+    fn a_right_press_on_a_file_link_opens_the_file_menu_and_keeps_the_message_menu_shut() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(40.0, 30.0);
+        let screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0)));
+        // 一帧：指针在链接上，`press` 是这一帧的右键位置；返回（这次右键被文件菜单收下，菜单已打开）
+        let frame = |events: Vec<egui::Event>, press: Option<egui::Pos2>, over: bool| {
+            let (mut taken, mut open) = (false, false);
+            let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: screen, ..Default::default() }, |ui| {
+                publish_press(ui.ctx(), press);
+                let (_, resp) = ui.allocate_exact_size(egui::vec2(120.0, 60.0), egui::Sense::hover());
+                attach_link(&resp, over.then_some(Path::new("/w/src/a.rs")));
+                taken = claimed(ui.ctx());
+                open = egui::Popup::is_id_open(ui.ctx(), resp.id.with("popup"));
+            });
+            out.textures_delta.clear();
+            (taken, open)
+        };
+        frame(vec![egui::Event::PointerMoved(at)], None, true);
+        // 没按右键、或按在别处：什么都不发生
+        assert_eq!(frame(vec![], None, true), (false, false));
+        assert_eq!(frame(vec![], Some(egui::pos2(250.0, 190.0)), true), (false, false));
+        // 按在链接上：右键归文件菜单，菜单打开，并且之后的帧里一直开着
+        assert_eq!(frame(vec![], Some(at), true), (true, true));
+        assert!(frame(vec![], None, false).1);
     }
 
     #[test]

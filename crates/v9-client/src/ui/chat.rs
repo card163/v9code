@@ -118,7 +118,7 @@ impl App {
                     ui.label(RichText::new(tr("Add a connection first: the proxy address and its access token.")).color(p.weak));
                     ui.add_space(8.0);
                     if primary_button(ui, tr("Add a connection"), true, p) {
-                        self.settings_open = true;
+                        self.open_settings_page("Connections");
                     }
                     return;
                 }
@@ -153,7 +153,7 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_width(col);
                 // Include the question in composer_h so the message list reserves its space.
-                if self.settings_open || !self.question_card(ui, id, p, avail.height()) {
+                if !self.question_card(ui, id, p, avail.height()) {
                     self.composer(ui, id, actions, p);
                 }
             });
@@ -189,7 +189,7 @@ impl App {
         let c = egui::pos2(view.center().x, view.bottom() - self.composer_h - 22.0);
         egui::Area::new(ui.make_persistent_id("jump_bottom")).fixed_pos(c - egui::vec2(16.0, 16.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Jump to latest"));
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Jump to latest"));
             ui.painter().circle(rect.center(), 16.0, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
             icons::paint(ui.painter(), Icon::ArrowDown, rect, p.text);
             if resp.clicked() {
@@ -204,23 +204,12 @@ impl App {
         let Some(menu) = &self.ctx_menu else { return };
         let mut done = false;
         let mut copy: Option<String> = None;
-        let frame = egui::Frame::menu(&ctx.global_style()).corner_radius(14).inner_margin(Margin::same(6));
+        let frame = egui::Frame::menu(&ctx.global_style());
         let resp = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(menu.pos).constrain(true).show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(250.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let row = |ui: &mut egui::Ui, text: &str, hint: &str, enabled: bool| -> bool {
-                    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
-                    if enabled && r.hovered() {
-                        ui.painter().rect_filled(rect, 8.0, p.bubble);
-                    }
-                    let ink = if enabled { p.text } else { p.weak };
-                    ui.painter().text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), ink);
-                    if !hint.is_empty() {
-                        ui.painter().text(rect.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, hint, egui::TextStyle::Small.resolve(ui.style()), p.weak);
-                    }
-                    enabled && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                };
+                let row = |ui: &mut egui::Ui, text: &str, hint: &str, enabled: bool| -> bool { menu_text_row(ui, text, hint, enabled, p) };
                 let hint = if cfg!(target_os = "macos") { "⌘C" } else { "Ctrl+C" };
                 // the selection already went to the clipboard when the menu opened
                 if row(ui, tr("Copy"), hint, menu.selection) {
@@ -239,16 +228,7 @@ impl App {
                     done = true;
                 }
                 ui.separator();
-                let sub = |ui: &mut egui::Ui, text: &str, note: &str| -> bool {
-                    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::click());
-                    if r.hovered() {
-                        ui.painter().rect_filled(rect, 8.0, p.bubble);
-                    }
-                    ui.painter().text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
-                    let g = ui.painter().layout(note.to_string(), egui::TextStyle::Small.resolve(ui.style()), p.weak, rect.width() - 20.0);
-                    ui.painter().galley(rect.left_top() + egui::vec2(10.0, 28.0), g, p.weak);
-                    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                };
+                let sub = |ui: &mut egui::Ui, text: &str, note: &str| -> bool { menu_note_row(ui, text, note, p) };
                 if menu.user && sub(ui, tr("Rewind to here"), tr("Takes this and what follows out of the conversation")) {
                     actions.push(Action::Rewind { thread: menu.thread.clone(), index: menu.index });
                     done = true;

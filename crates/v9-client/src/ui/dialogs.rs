@@ -55,7 +55,7 @@ impl App {
         for (_, pr) in projects {
             let selected = current.as_deref() == Some(pr.id.as_str());
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(pr.roots().join("\n"));
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(pr.roots().join("\n"));
             if resp.hovered() {
                 ui.painter().rect_filled(rect, 8.0, p.bubble);
             }
@@ -191,7 +191,7 @@ impl App {
                         if over && ui.input(|i| i.pointer.primary_clicked()) {
                             drop_at = Some(i);
                         }
-                        resp.on_hover_text(path);
+                        resp.tip(path);
                         ui.painter().hline(row.x_range(), row.bottom(), stroke);
                     }
                 });

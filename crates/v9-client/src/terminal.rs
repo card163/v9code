@@ -414,6 +414,7 @@ impl Frame<'_> {
         // the right-click menu
         let mut menu = None;
         resp.context_menu(|ui| {
+            crate::theme::menu_look(ui);
             let has_sel = view.anchor.is_some();
             if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::tr("Copy"))).clicked() {
                 menu = Some("copy");

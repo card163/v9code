@@ -77,12 +77,12 @@ pub(super) fn voice_controls(ui: &mut egui::Ui, v: &VoiceUi, p: &theme::Palette)
         act = Some(VoiceAct::Dictate);
     }
     let (r, more) = ui.allocate_exact_size(egui::vec2(18.0, 30.0), egui::Sense::click());
-    let more = more.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Dictation settings"));
+    let more = more.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Dictation settings"));
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "\u{2304}", egui::FontId::proportional(15.0), if more.hovered() { p.text } else { p.weak });
     if more.clicked() {
         act = Some(VoiceAct::Refresh);
     }
-    egui::Popup::menu(&more).align(egui::RectAlign::TOP_END).gap(8.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8))).show(|ui| {
+    egui::Popup::menu(&more).align(egui::RectAlign::TOP_END).gap(8.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(egui::Frame::menu(ui.style())).show(|ui| {
         ui.set_width(280.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(tr("Microphone")).small().color(p.weak));

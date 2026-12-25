@@ -184,6 +184,10 @@ impl App {
         self.draft.text.clear();
         // a forked or rewound thread's new session starts from the earlier conversation
         let shown_text = text.clone();
+        // the skills the message names with an @: the agent is told to load them first
+        self.refresh_mention(thread);
+        let skills = crate::skills::mentioned(&text, &self.skills.mention);
+        let text = if skills.is_empty() { text } else { format!("{}\n{text}", crate::skills::use_prompt(&skills)) };
         let selected = super::composer::plugin_tools().map(|(name, ..)| name)
             .filter(|name| text.split_whitespace().any(|word| word.strip_prefix('@') == Some(*name)))
             .collect::<Vec<_>>();

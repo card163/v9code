@@ -39,7 +39,7 @@ pub(super) fn about_page(ui: &mut egui::Ui, p: &theme::Palette, update: &crate::
             ui.label(RichText::new(tr("Version")).color(p.weak));
         });
         let link = egui::Link::new(env!("CARGO_PKG_VERSION"));
-        if ui.add_enabled(!matches!(status, Status::Checking), link).on_hover_text(tr("Check for updates")).clicked() {
+        if ui.add_enabled(!matches!(status, Status::Checking), link).tip(tr("Check for updates")).clicked() {
             update.check();
             ui.ctx().request_repaint();
         }
@@ -109,13 +109,14 @@ pub(super) struct SettingsPage {
     pub(super) group: u8,
 }
 
-pub(super) const SETTINGS_PAGES: [SettingsPage; 8] = [
+pub(super) const SETTINGS_PAGES: [SettingsPage; 9] = [
     SettingsPage { title: "Connections", hint: "", icon: Icon::Link, group: 1 },
     SettingsPage { title: "Usage", hint: "Tokens spent and the account quota left.", icon: Icon::Diff, group: 1 },
     SettingsPage { title: "Appearance", hint: "", icon: Icon::Palette, group: 2 },
     SettingsPage { title: "Editor", hint: "", icon: Icon::Code, group: 2 },
     SettingsPage { title: "Terminal", hint: "", icon: Icon::Terminal, group: 2 },
     SettingsPage { title: "Agents", hint: "", icon: Icon::Sparkle, group: 2 },
+    SettingsPage { title: "Skills", hint: "", icon: Icon::Plug, group: 2 },
     SettingsPage { title: "Language", hint: "", icon: Icon::Translate, group: 2 },
     SettingsPage { title: "About Us", hint: "", icon: Icon::Globe, group: 3 },
 ];
@@ -162,6 +163,26 @@ pub(super) fn row_frame(ui: &mut egui::Ui, p: &theme::Palette, content: impl FnO
     let y = ui.cursor().top();
     let r = ui.max_rect();
     ui.painter().hline(r.x_range(), y, egui::Stroke::new(1.0, p.line.gamma_multiply(0.6)));
+}
+
+/// A row with a number field. Returns the value when a number within `range` was typed; the field
+/// shows the current value again once it loses focus.
+pub(super) fn number_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, current: f32, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
+    let id = ui.make_persistent_id(("number_row", title));
+    let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| current.to_string());
+    let mut typed = None;
+    setting_row(ui, p, title, desc, |ui| {
+        let r = crate::theme::input(ui, egui::TextEdit::singleline(&mut text).desired_width(72.0).margin(Margin::symmetric(8, 6)));
+        if r.changed() {
+            typed = text.trim().parse::<f32>().ok().filter(|v| range.contains(v));
+        }
+        if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(id));
+        }
+    });
+    typed
 }
 
 /// A row of exclusive choices in one rounded track; the chosen one is raised.

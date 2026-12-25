@@ -10,14 +10,14 @@ pub(super) fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, c: 
     let resp = ui
         .add(egui::Button::new(RichText::new(current).size(14.0).color(if kind == ChoiceKind::Model { p.text } else { p.weak })).frame(false))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(kind_label(kind));
+        .tip(kind_label(kind));
     if kind == ChoiceKind::Model && std::env::var_os("V9_DEMO_MENU").is_some() && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
     }
     const SHOWN: usize = 4;
     const KEYS: [Key; SHOWN] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
     let mut pick: Option<usize> = None;
-    let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
+    let frame = egui::Frame::popup(ui.style());
     egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
         ui.set_width(310.0);
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -53,9 +53,9 @@ pub(super) fn effort_menu(ui: &mut egui::Ui, thread: &str, e: &v9_core::acp::Cho
     let resp = ui
         .add(egui::Button::new(RichText::new(e.current_name()).size(14.0).color(p.weak)).frame(false))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tr("Effort"));
+        .tip(tr("Effort"));
     let mut pick: Option<usize> = None;
-    let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
+    let frame = egui::Frame::popup(ui.style());
     egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
         ui.set_width(160.0);
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -105,7 +105,7 @@ fn choice_row(ui: &mut egui::Ui, row: ChoiceRow, p: &theme::Palette) -> bool {
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(400.0), 32.0), egui::Sense::click());
     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !description.is_empty() {
-        resp = resp.on_hover_text(description);
+        resp = resp.tip(description);
     }
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.bubble);
@@ -124,16 +124,7 @@ fn choice_row(ui: &mut egui::Ui, row: ChoiceRow, p: &theme::Palette) -> bool {
 /// A roomy menu row with an icon, for actions rather than choices.
 /// A row of a menu that picks one value: the chosen one has a check at its end.
 pub(super) fn menu_choice(ui: &mut egui::Ui, text: &str, selected: bool, p: &theme::Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 8.0, p.bubble);
-    }
-    ui.painter().text(rect.left_center() + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
-    if selected {
-        icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.text);
-    }
-    resp.clicked()
+    menu_row_full(ui, None, text, "", selected, true, p)
 }
 
 pub(super) fn agent_menu_row(ui: &mut egui::Ui, agent: &str, name: &str, selected: bool, p: &theme::Palette) -> bool {
@@ -172,15 +163,56 @@ pub(super) fn submenu_row(ui: &mut egui::Ui, icon: Icon, text: &str, enabled: bo
 
 /// A menu row with a keyboard hint at its right edge.
 pub(super) fn menu_row_with(ui: &mut egui::Ui, icon: Icon, text: &str, hint: &str, p: &theme::Palette) -> bool {
+    menu_row_full(ui, Some(icon), text, hint, false, true, p)
+}
+
+/// A row of a menu with an icon that picks one value: the chosen one has a check at its end.
+pub(super) fn menu_row_checked(ui: &mut egui::Ui, icon: Icon, text: &str, checked: bool, p: &theme::Palette) -> bool {
+    menu_row_full(ui, Some(icon), text, "", checked, true, p)
+}
+
+/// A text-only row of a menu, which can be greyed out, with an optional keyboard hint.
+pub(super) fn menu_text_row(ui: &mut egui::Ui, text: &str, hint: &str, enabled: bool, p: &theme::Palette) -> bool {
+    menu_row_full(ui, None, text, hint, false, enabled, p)
+}
+
+/// The one row of every menu that is drawn by hand: 32 high, text 12 in from the highlight (34 when it has an
+/// icon), a hint or a check at the end.
+fn menu_row_full(ui: &mut egui::Ui, icon: Option<Icon>, text: &str, hint: &str, checked: bool, enabled: bool, p: &theme::Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, p.bubble);
+    }
+    let ink = if enabled { p.text } else { p.weak };
+    let mut x = 12.0;
+    if let Some(icon) = icon {
+        icons::paint(ui.painter(), icon, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+        x = 34.0;
+    }
+    ui.painter().text(rect.left_center() + egui::vec2(x, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), ink);
+    if checked {
+        icons::paint(ui.painter(), Icon::Check, egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.text);
+    } else if !hint.is_empty() {
+        ui.painter().text(rect.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, hint, egui::TextStyle::Small.resolve(ui.style()), p.weak);
+    }
+    enabled && resp.clicked()
+}
+
+/// A two-line row of a menu: the name, and under it what it does in small grey type.
+pub(super) fn menu_note_row(ui: &mut egui::Ui, text: &str, note: &str, p: &theme::Palette) -> bool {
+    let height = if note.is_empty() { 32.0 } else { 52.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.bubble);
     }
-    icons::paint(ui.painter(), icon, egui::Rect::from_center_size(rect.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
-    ui.painter().text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
-    if !hint.is_empty() {
-        ui.painter().text(rect.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, hint, egui::TextStyle::Small.resolve(ui.style()), p.weak);
+    if note.is_empty() {
+        ui.painter().text(rect.left_center() + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
+    } else {
+        ui.painter().text(rect.left_top() + egui::vec2(12.0, 8.0), egui::Align2::LEFT_TOP, text, egui::TextStyle::Body.resolve(ui.style()), p.text);
+        let galley = ui.painter().layout(note.to_string(), egui::TextStyle::Small.resolve(ui.style()), p.weak, rect.width() - 24.0);
+        ui.painter().galley(rect.left_top() + egui::vec2(12.0, 28.0), galley, p.weak);
     }
     resp.clicked()
 }

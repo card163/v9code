@@ -139,7 +139,7 @@ pub(super) fn update_button(ui: &mut egui::Ui, u: &crate::update::Update, p: &th
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let ink = if resp.hovered() || resp.has_focus() { p.text } else { p.weak };
     icons::paint(ui.painter(), Icon::Download, rect, ink);
-    resp.clone().on_hover_text(format!("{} v{}", tr("Update"), u.version));
+    resp.clone().tip(format!("{} v{}", tr("Update"), u.version));
     if resp.clicked() {
         crate::code::open_external(std::path::Path::new(&u.url), false);
     }
@@ -150,7 +150,7 @@ pub(super) fn usage_ring(ui: &mut egui::Ui, used: u64, size: u64, p: &theme::Pal
     let frac = (used as f32 / size.max(1) as f32).clamp(0.0, 1.0);
     let color = if frac >= 0.9 { p.bad } else if frac >= 0.7 { p.warn_line } else { p.gauge };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("Context window: {}% used", &[&format!("{}", (frac * 100.0).round() as u32)]));
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(trf("Context window: {}% used", &[&format!("{}", (frac * 100.0).round() as u32)]));
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.bubble);
     }
@@ -158,7 +158,7 @@ pub(super) fn usage_ring(ui: &mut egui::Ui, used: u64, size: u64, p: &theme::Pal
     if std::env::var_os("V9_DEMO_USAGE").is_some() && ui.ctx().cumulative_frame_nr() > 20 && !DEMO_USAGE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         egui::Popup::open_id(ui.ctx(), resp.id.with("popup"));
     }
-    let frame = egui::Frame::popup(ui.style()).corner_radius(16).inner_margin(Margin::symmetric(18, 14));
+    let frame = egui::Frame::popup(ui.style()).inner_margin(Margin::symmetric(18, 14));
     egui::Popup::menu(&resp).align(egui::RectAlign::TOP_END).gap(8.0).frame(frame).show(|ui| {
         ui.set_width(300.0);
         ui.label(RichText::new(tr("Context window")).color(p.weak));

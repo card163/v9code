@@ -88,18 +88,20 @@ impl App {
         }
         if near {
             let width = 340.0f32.min(view.width() - 60.0).max(160.0);
-            let row_h = 34.0;
+            let (row_h, gap) = (28.0, 5.0);
             let max_h = (view.height() * 0.7).max(120.0);
-            let list_h = (users.len() as f32 * row_h + 12.0).min(max_h);
+            let full_h = users.len() as f32 * (row_h + gap) + 12.0;
+            let list_h = full_h.min(max_h);
+            let (opening, scrolls) = (popup_rect.is_none(), full_h > max_h);
             let top = (rail.center().y - list_h / 2.0).clamp(view.top() + 6.0, (view.bottom() - list_h - 6.0).max(view.top() + 6.0));
             let area = egui::Area::new(egui::Id::NULL.with(("message-rail-area", id)))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(rail.right() + 8.0, top))
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(6).show(ui, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_width(width);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        egui::ScrollArea::vertical().max_height(list_h - 12.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = gap;
+                        egui::ScrollArea::vertical().max_height(max_h - 12.0).auto_shrink([false, true]).show(ui, |ui| {
                             for (k, (i, label)) in users.iter().enumerate() {
                                 let (row, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
                                 let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -108,10 +110,12 @@ impl App {
                                 } else if k == active || hovered_dot == Some(*i) {
                                     ui.painter().rect_filled(row, 8.0, p.bubble.gamma_multiply(0.6));
                                 }
-                                if k == active && !r.hovered() {
+                                // bring the one being read into view once, as the list opens, and only when the
+                                // list scrolls at all: asking every frame keeps the row repainting and it flickers
+                                if k == active && opening && scrolls {
                                     r.scroll_to_me(Some(egui::Align::Center));
                                 }
-                                let font = egui::TextStyle::Body.resolve(ui.style());
+                                let font = egui::FontId::proportional(12.0);
                                 let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), font, if k == active { p.text } else { p.text.gamma_multiply(0.9) });
                                 job.wrap = egui::text::TextWrapping::truncate_at_width(row.width() - 24.0);
                                 let galley = ui.painter().layout_job(job);

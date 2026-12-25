@@ -67,7 +67,7 @@ impl App {
             };
             let galley = ui.painter().layout_no_wrap(format!("{label}  \u{2304}"), egui::FontId::proportional(15.0), p.weak);
             let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 30.0, 24.0), egui::Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if busy_now { tr("Not available while the agent is working.").to_string() } else { format!("{}: {}", tr("Agent for this thread"), status) });
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(if busy_now { tr("Not available while the agent is working.").to_string() } else { format!("{}: {}", tr("Agent for this thread"), status) });
             if resp.hovered() {
                 ui.painter().rect_filled(r.expand2(egui::vec2(4.0, 0.0)), 8, p.bubble);
             }
@@ -78,7 +78,7 @@ impl App {
             ui.painter().galley(r.left_center() + egui::vec2(24.0, -galley.size().y / 2.0), galley, p.weak);
             if !busy_now {
                 let others = self.state.connections.clone();
-                let frame = egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8));
+                let frame = egui::Frame::menu(ui.style());
                 egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).gap(8.0).frame(frame).show(|ui| {
                     ui.set_width(280.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -111,7 +111,7 @@ impl App {
         let dot = r.center() + egui::vec2(7.0, 7.0);
         ui.painter().circle_filled(dot, 4.5, p.bg);
         ui.painter().circle_filled(dot, 3.0, color);
-        resp.on_hover_text(if agent.is_empty() { status.to_string() } else { format!("{agent}: {status}") });
+        resp.tip(if agent.is_empty() { status.to_string() } else { format!("{agent}: {status}") });
     }
 
     /// The pickers of a thread, right to left: mode next to the agent mark, then effort, then model.
@@ -134,11 +134,11 @@ impl App {
     /// project folder it works in.
     fn workspace_picker(&mut self, ui: &mut egui::Ui, id: &str, p: &theme::Palette) {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let frame = egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(8);
+        let frame = egui::Frame::popup(ui.style());
         let chip = |ui: &mut egui::Ui, brand: Option<icons::Brand>, label: &str, tip: &str| {
             let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), p.weak);
             let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 54.0, 28.0), egui::Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
             let active = resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), resp.id.with("popup"));
             if active {
                 ui.painter().rect_filled(r, 8, p.card);
@@ -162,7 +162,7 @@ impl App {
             .unwrap_or((icons::Brand::Other, tr("Agent")));
         let resp = chip(ui, Some(brand), label, tr("Connection for this thread"));
         let mut pick_conn = None;
-        let agent_frame = egui::Frame::menu(ui.style()).corner_radius(16).inner_margin(Margin::same(8));
+        let agent_frame = egui::Frame::menu(ui.style());
         egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).gap(8.0).frame(agent_frame).show(|ui| {
             ui.set_width(280.0);
             ui.spacing_mut().item_spacing.y = 2.0;
