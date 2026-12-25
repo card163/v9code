@@ -1,0 +1,140 @@
+# JavaScript and TypeScript: name¦signature¦what it does. `@Owner.name` is reached through the owner itself (Math.max); `Owner.name` is a method of a value of that type.
+# globals
+parseInt¦parseInt(string: string, radix?: number): number¦Parses a string and returns an integer of the specified radix
+parseFloat¦parseFloat(string: string): number¦Parses a string and returns a floating point number
+isNaN¦isNaN(number: number): boolean¦Returns true if the value is NaN
+isFinite¦isFinite(number: number): boolean¦Returns true if the value is a finite number
+setTimeout¦setTimeout(handler: () => void, timeout?: number, ...args: any[]): number¦Calls a function once after a delay in milliseconds
+setInterval¦setInterval(handler: () => void, timeout?: number, ...args: any[]): number¦Calls a function repeatedly, with a fixed delay in milliseconds between the calls
+clearTimeout¦clearTimeout(id: number | undefined): void¦Cancels a timeout set with setTimeout
+clearInterval¦clearInterval(id: number | undefined): void¦Cancels an interval set with setInterval
+queueMicrotask¦queueMicrotask(callback: () => void): void¦Queues a microtask to run after the current task
+structuredClone¦structuredClone<T>(value: T, options?: StructuredSerializeOptions): T¦Creates a deep copy of a value
+fetch¦fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>¦Starts a network request and returns a promise of the response
+require¦require(id: string): any¦Loads a CommonJS module
+encodeURIComponent¦encodeURIComponent(uriComponent: string | number | boolean): string¦Encodes a text so that it can be used as a part of a URI
+decodeURIComponent¦decodeURIComponent(encodedURIComponent: string): string¦Decodes a text encoded by encodeURIComponent
+encodeURI¦encodeURI(uri: string): string¦Encodes a URI, leaving its reserved characters
+decodeURI¦decodeURI(encodedURI: string): string¦Decodes a URI encoded by encodeURI
+@console.log¦console.log(...data: any[]): void¦Prints to the console
+@console.error¦console.error(...data: any[]): void¦Prints an error message to the console
+@console.warn¦console.warn(...data: any[]): void¦Prints a warning to the console
+@console.info¦console.info(...data: any[]): void¦Prints an informational message to the console
+@console.debug¦console.debug(...data: any[]): void¦Prints a debug message to the console
+@console.table¦console.table(tabularData: any, properties?: string[]): void¦Prints data as a table
+@console.time¦console.time(label?: string): void¦Starts a timer
+@console.timeEnd¦console.timeEnd(label?: string): void¦Stops a timer and prints the time elapsed
+# JSON, Math, Object, Number, Date, Promise (reached through the name)
+@JSON.parse¦JSON.parse(text: string, reviver?: (key: string, value: any) => any): any¦Converts a JSON string into an object
+@JSON.stringify¦JSON.stringify(value: any, replacer?: (key: string, value: any) => any, space?: string | number): string¦Converts a value to a JSON string
+@Math.max¦Math.max(...values: number[]): number¦Returns the larger of the numbers
+@Math.min¦Math.min(...values: number[]): number¦Returns the smaller of the numbers
+@Math.floor¦Math.floor(x: number): number¦Returns the greatest integer less than or equal to the number
+@Math.ceil¦Math.ceil(x: number): number¦Returns the smallest integer greater than or equal to the number
+@Math.round¦Math.round(x: number): number¦Returns the number rounded to the nearest integer
+@Math.trunc¦Math.trunc(x: number): number¦Returns the integer part of the number
+@Math.abs¦Math.abs(x: number): number¦Returns the absolute value
+@Math.random¦Math.random(): number¦Returns a pseudo-random number from 0 up to, but not including, 1
+@Math.pow¦Math.pow(x: number, y: number): number¦Returns x raised to the power y
+@Math.sqrt¦Math.sqrt(x: number): number¦Returns the square root
+@Math.sign¦Math.sign(x: number): number¦Returns -1, 0 or 1 for a negative, zero or positive number
+@Object.keys¦Object.keys(o: object): string[]¦Returns the names of the own enumerable properties of an object
+@Object.values¦Object.values<T>(o: { [s: string]: T }): T[]¦Returns the values of the own enumerable properties of an object
+@Object.entries¦Object.entries<T>(o: { [s: string]: T }): [string, T][]¦Returns an array of the [key, value] pairs of an object
+@Object.assign¦Object.assign<T, U>(target: T, source: U): T & U¦Copies the properties of the sources onto the target
+@Object.freeze¦Object.freeze<T>(o: T): Readonly<T>¦Prevents the modification of the properties of an object
+@Object.fromEntries¦Object.fromEntries(entries: Iterable<readonly [PropertyKey, any]>): any¦Builds an object from a list of key-value pairs
+@Object.create¦Object.create(o: object | null, properties?: PropertyDescriptorMap): any¦Creates an object with the given prototype
+@Object.defineProperty¦Object.defineProperty<T>(o: T, p: PropertyKey, attributes: PropertyDescriptor): T¦Adds or changes a property of an object
+@Object.getPrototypeOf¦Object.getPrototypeOf(o: any): any¦Returns the prototype of an object
+@Object.hasOwn¦Object.hasOwn(o: object, v: PropertyKey): boolean¦Returns true if the object has the property as its own
+Object.hasOwnProperty¦hasOwnProperty(v: PropertyKey): boolean¦Returns true if the object has the property as its own
+@Array.isArray¦Array.isArray(arg: any): arg is any[]¦Returns true if the argument is an array
+@Array.from¦Array.from<T>(iterable: Iterable<T> | ArrayLike<T>, mapfn?: (v: T, k: number) => U): U[]¦Creates an array from an iterable or array-like object
+@Array.of¦Array.of<T>(...items: T[]): T[]¦Creates an array from its arguments
+@Number.isInteger¦Number.isInteger(number: unknown): boolean¦Returns true if the value is an integer
+@Number.isNaN¦Number.isNaN(number: unknown): boolean¦Returns true if the value is NaN, without converting it first
+@Number.parseFloat¦Number.parseFloat(string: string): number¦Parses a string and returns a floating point number
+Number.toFixed¦toFixed(fractionDigits?: number): string¦Returns the number as a string with a fixed number of digits after the point
+Number.toString¦toString(radix?: number): string¦Returns the number as a string in the radix
+@Date.now¦Date.now(): number¦Returns the number of milliseconds since the Unix epoch
+Date.getTime¦getTime(): number¦Returns the time as milliseconds since the Unix epoch
+Date.toISOString¦toISOString(): string¦Returns the date as a string in ISO 8601 format
+@Promise.all¦Promise.all<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>[]>¦Resolves when all the promises resolve, or rejects when one rejects
+@Promise.allSettled¦Promise.allSettled<T>(values: Iterable<T | PromiseLike<T>>): Promise<PromiseSettledResult<Awaited<T>>[]>¦Resolves when all the promises have settled
+@Promise.race¦Promise.race<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>>¦Settles like the first promise that settles
+@Promise.any¦Promise.any<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>>¦Resolves with the first promise to resolve
+@Promise.resolve¦Promise.resolve<T>(value: T | PromiseLike<T>): Promise<Awaited<T>>¦Creates a promise resolved with the value
+@Promise.reject¦Promise.reject<T = never>(reason?: any): Promise<T>¦Creates a promise rejected with the reason
+Promise.then¦then<T, U>(onfulfilled?: (value: T) => U, onrejected?: (reason: any) => U): Promise<U>¦Attaches callbacks for the resolution and rejection of the promise
+Promise.catch¦catch<U>(onrejected?: (reason: any) => U): Promise<T | U>¦Attaches a callback for the rejection of the promise
+Promise.finally¦finally(onfinally?: () => void): Promise<T>¦Attaches a callback that runs when the promise settles
+# arrays
+Array.push¦push(...items: T[]): number¦Appends items to the end of the array and returns the new length
+Array.pop¦pop(): T | undefined¦Removes the last element and returns it
+Array.shift¦shift(): T | undefined¦Removes the first element and returns it
+Array.unshift¦unshift(...items: T[]): number¦Inserts items at the start of the array and returns the new length
+Array.slice¦slice(start?: number, end?: number): T[]¦Returns a copy of a section of the array
+Array.splice¦splice(start: number, deleteCount?: number, ...items: T[]): T[]¦Removes elements and inserts new ones in their place, returning the removed ones
+Array.concat¦concat(...items: (T | ConcatArray<T>)[]): T[]¦Returns the array joined with other arrays and values
+Array.join¦join(separator?: string): string¦Joins all elements into a string
+Array.reverse¦reverse(): T[]¦Reverses the array in place
+Array.sort¦sort(compareFn?: (a: T, b: T) => number): this¦Sorts the array in place
+Array.indexOf¦indexOf(searchElement: T, fromIndex?: number): number¦Returns the index of the first occurrence of a value, or -1
+Array.lastIndexOf¦lastIndexOf(searchElement: T, fromIndex?: number): number¦Returns the index of the last occurrence of a value, or -1
+Array.includes¦includes(searchElement: T, fromIndex?: number): boolean¦Determines whether the array includes a value
+Array.find¦find(predicate: (value: T, index: number, obj: T[]) => unknown): T | undefined¦Returns the first element that satisfies the predicate
+Array.findIndex¦findIndex(predicate: (value: T, index: number, obj: T[]) => unknown): number¦Returns the index of the first element that satisfies the predicate, or -1
+Array.findLast¦findLast(predicate: (value: T, index: number, array: T[]) => unknown): T | undefined¦Returns the last element that satisfies the predicate
+Array.filter¦filter(predicate: (value: T, index: number, array: T[]) => unknown): T[]¦Returns the elements that satisfy the predicate
+Array.map¦map<U>(callbackfn: (value: T, index: number, array: T[]) => U): U[]¦Calls a function on every element and returns the results
+Array.forEach¦forEach(callbackfn: (value: T, index: number, array: T[]) => void): void¦Calls a function on every element
+Array.reduce¦reduce<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U, initialValue: U): U¦Reduces the array to a single value, from left to right
+Array.reduceRight¦reduceRight<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U, initialValue: U): U¦Reduces the array to a single value, from right to left
+Array.some¦some(predicate: (value: T, index: number, array: T[]) => unknown): boolean¦Returns true if any element satisfies the predicate
+Array.every¦every(predicate: (value: T, index: number, array: T[]) => unknown): boolean¦Returns true if every element satisfies the predicate
+Array.flat¦flat(depth?: number): FlatArray<T[], D>[]¦Returns a new array with the sub-arrays flattened to the depth
+Array.flatMap¦flatMap<U>(callback: (value: T, index: number, array: T[]) => U | readonly U[]): U[]¦Maps every element, then flattens the result one level
+Array.fill¦fill(value: T, start?: number, end?: number): this¦Changes the elements from start to end into a static value
+Array.at¦at(index: number): T | undefined¦Returns the element at the index; a negative index counts from the end
+Array.keys¦keys(): IterableIterator<number>¦Returns an iterator of the indexes
+Array.values¦values(): IterableIterator<T>¦Returns an iterator of the values
+Array.entries¦entries(): IterableIterator<[number, T]>¦Returns an iterator of [index, value] pairs
+# strings
+String.charAt¦charAt(pos: number): string¦Returns the character at the index
+String.charCodeAt¦charCodeAt(index: number): number¦Returns the UTF-16 code unit at the index
+String.indexOf¦indexOf(searchString: string, position?: number): number¦Returns the position of the first occurrence of a substring, or -1
+String.lastIndexOf¦lastIndexOf(searchString: string, position?: number): number¦Returns the position of the last occurrence of a substring, or -1
+String.includes¦includes(searchString: string, position?: number): boolean¦Returns true if the string contains the substring
+String.startsWith¦startsWith(searchString: string, position?: number): boolean¦Returns true if the string starts with the substring
+String.endsWith¦endsWith(searchString: string, endPosition?: number): boolean¦Returns true if the string ends with the substring
+String.slice¦slice(start?: number, end?: number): string¦Returns a section of the string
+String.substring¦substring(start: number, end?: number): string¦Returns the characters between two indexes
+String.split¦split(separator: string | RegExp, limit?: number): string[]¦Splits the string into an array at each separator
+String.trim¦trim(): string¦Removes whitespace from both ends
+String.trimStart¦trimStart(): string¦Removes whitespace from the start
+String.trimEnd¦trimEnd(): string¦Removes whitespace from the end
+String.toLowerCase¦toLowerCase(): string¦Converts the string to lower case
+String.toUpperCase¦toUpperCase(): string¦Converts the string to upper case
+String.replace¦replace(searchValue: string | RegExp, replaceValue: string | ((substring: string, ...args: any[]) => string)): string¦Replaces the first match (or every match of a global pattern)
+String.replaceAll¦replaceAll(searchValue: string | RegExp, replaceValue: string | ((substring: string, ...args: any[]) => string)): string¦Replaces every match
+String.match¦match(regexp: string | RegExp): RegExpMatchArray | null¦Matches the string against a regular expression
+String.matchAll¦matchAll(regexp: RegExp): IterableIterator<RegExpMatchArray>¦Returns an iterator of all the matches of a global pattern
+String.padStart¦padStart(maxLength: number, fillString?: string): string¦Pads the start of the string to the length
+String.padEnd¦padEnd(maxLength: number, fillString?: string): string¦Pads the end of the string to the length
+String.repeat¦repeat(count: number): string¦Returns the string repeated count times
+String.localeCompare¦localeCompare(that: string, locales?: string | string[], options?: Intl.CollatorOptions): number¦Compares two strings in the current locale
+String.at¦at(index: number): string | undefined¦Returns the character at the index; a negative index counts from the end
+# Map, Set, functions
+Map.get¦get(key: K): V | undefined¦Returns the value of a key
+Map.set¦set(key: K, value: V): this¦Sets the value of a key
+Map.has¦has(key: K): boolean¦Returns true if the key is in the map
+Map.delete¦delete(key: K): boolean¦Removes a key and returns true if it was there
+Map.clear¦clear(): void¦Removes every entry
+Set.add¦add(value: T): this¦Adds a value
+Set.has¦has(value: T): boolean¦Returns true if the value is in the set
+Set.delete¦delete(value: T): boolean¦Removes a value and returns true if it was there
+Set.clear¦clear(): void¦Removes every value
+Function.bind¦bind(this: Function, thisArg: any, ...argArray: any[]): any¦Returns a function with the this value and leading arguments fixed
+Function.call¦call(this: Function, thisArg: any, ...argArray: any[]): any¦Calls the function with the given this value and arguments
+Function.apply¦apply(this: Function, thisArg: any, argArray?: any): any¦Calls the function with the given this value and an array of arguments

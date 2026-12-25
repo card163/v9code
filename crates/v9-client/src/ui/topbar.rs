@@ -213,8 +213,8 @@ impl App {
     }
 
     /// The app's version at the right end of the bar, in both modes. A click checks for a newer release;
-    /// the answer is shown beside it for a few seconds (a found release stays as the download button of the
-    /// status bar, and the answer here opens its page).
+    /// the answer is shown beside it for a few seconds. A release that was found stays beside the version
+    /// as a download button, which opens its page.
     fn version_button(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         use crate::update::Status;
         let galley = ui.painter().layout_no_wrap(concat!("v", env!("CARGO_PKG_VERSION")).to_string(), egui::FontId::proportional(12.0), egui::Color32::PLACEHOLDER);
@@ -224,6 +224,12 @@ impl App {
             ui.painter().rect_filled(rect, 6.0, p.bubble);
         }
         ui.painter().galley(rect.center() - galley.size() / 2.0, galley, if resp.hovered() { p.text } else { p.weak });
+        // a newer release was found (by the check every minute, or by a click): its download button sits
+        // right beside the version
+        let found = self.update.available.lock().unwrap().clone();
+        if let Some(update) = found {
+            update_button(ui, &update, p);
+        }
         let status = self.update.status.lock().unwrap().clone();
         if resp.clicked() && !matches!(status, Status::Checking) {
             self.update.check();

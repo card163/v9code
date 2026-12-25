@@ -46,7 +46,7 @@ fn streamed_words_are_throttled_and_only_for_the_thread_on_screen() {
         repaint: Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
         }),
-        focus: Arc::new(Mutex::new(Some("a".to_string()))),
+        focus: tokio::sync::watch::channel(Some("a".to_string())).0,
         gate: Arc::default(),
         handle: rt.handle().clone(),
     };
@@ -76,7 +76,7 @@ fn streamed_words_are_throttled_and_only_for_the_thread_on_screen() {
 fn a_threads_shells_outlive_an_agent_switch_and_only_the_unseen_ones_close() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let (tx, _rx) = mpsc::channel();
-    let emit = Emit { tx, repaint: Arc::new(|| {}), focus: Arc::default(), gate: Arc::default(), handle: rt.handle().clone() };
+    let emit = Emit { tx, repaint: Arc::new(|| {}), focus: tokio::sync::watch::channel(None).0, gate: Arc::default(), handle: rt.handle().clone() };
     let a = local::shells_for("switch-test");
     assert!(Arc::ptr_eq(&a, &local::shells_for("switch-test")), "the same thread gets the same shells again");
     let mine = a.open("switch-test", &std::env::temp_dir(), 80, 24, emit.clone()).unwrap();
@@ -94,7 +94,7 @@ fn a_threads_shells_outlive_an_agent_switch_and_only_the_unseen_ones_close() {
 fn an_agent_works_in_terminals_of_its_own_and_shows_one_when_the_user_must_answer() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let (tx, rx) = mpsc::channel();
-    let emit = Emit { tx, repaint: Arc::new(|| {}), focus: Arc::default(), gate: Arc::default(), handle: rt.handle().clone() };
+    let emit = Emit { tx, repaint: Arc::new(|| {}), focus: tokio::sync::watch::channel(None).0, gate: Arc::default(), handle: rt.handle().clone() };
     let make = |on: bool, emit: Emit| Arc::new(crate::agentterm::AgentTerm::new(Arc::new(Shells::default()), "t".into(), Some(std::env::temp_dir()), emit).forced(on));
     let off = make(false, emit.clone());
     let term = make(true, emit.clone());
@@ -154,7 +154,7 @@ fn an_agent_works_in_terminals_of_its_own_and_shows_one_when_the_user_must_answe
         // a tab the user opened is visible to the agent as "panel 1", and what the user looks at is the default to read
         let mine = Arc::new(Shells::default());
         let (tx2, rx2) = mpsc::channel();
-        let emit2 = Emit { tx: tx2, repaint: Arc::new(|| {}), focus: Arc::default(), gate: Arc::default(), handle: rt.handle().clone() };
+        let emit2 = Emit { tx: tx2, repaint: Arc::new(|| {}), focus: tokio::sync::watch::channel(None).0, gate: Arc::default(), handle: rt.handle().clone() };
         let user_id = mine.open("u", &std::env::temp_dir(), 80, 24, emit2.clone()).unwrap();
         mine.input(&user_id, b"echo from-the-users-tab\r");
         for _ in 0..100 {
@@ -193,7 +193,7 @@ fn an_agent_works_in_terminals_of_its_own_and_shows_one_when_the_user_must_answe
 fn an_agent_operates_the_window_through_events() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let (tx, rx) = mpsc::channel();
-    let emit = Emit { tx, repaint: Arc::new(|| {}), focus: Arc::default(), gate: Arc::default(), handle: rt.handle().clone() };
+    let emit = Emit { tx, repaint: Arc::new(|| {}), focus: tokio::sync::watch::channel(None).0, gate: Arc::default(), handle: rt.handle().clone() };
     rt.block_on(async {
         let off = crate::appctl::call_if(false, &emit, "t", &json!({"op": "list"})).await;
         assert!(off.is_err(), "off unless the user allows it");
@@ -212,4 +212,13 @@ fn an_agent_operates_the_window_through_events() {
         crate::appctl::reply(id, Ok(json!({"front": "terminal"})));
         assert!(call.await.unwrap().unwrap()["text"].as_str().unwrap().contains("terminal"));
     });
+}
+
+#[test]
+fn only_an_agents_unknown_session_answer_counts_as_a_lost_session() {
+    use super::thread::session_lost;
+    let lost = v9_core::rpc::RpcError::new(-32002, "Resource not found").to_string();
+    assert!(session_lost(&lost));
+    assert!(!session_lost(&v9_core::rpc::RpcError::new(-32000, "busy").to_string()));
+    assert!(!session_lost("timed out connecting to the agent"));
 }

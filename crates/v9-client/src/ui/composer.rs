@@ -169,8 +169,9 @@ impl App {
         };
         // what went wrong, in a line above the box, level with its text
         if let Some(tex) = self.viewing.clone() {
-            if lightbox(ui.ctx(), egui::Id::NULL.with("draft_lightbox"), &tex) {
+            if lightbox(ui.ctx(), egui::Id::NULL.with("draft_lightbox"), &tex, self.viewing_pic.as_deref().map(super::file_menu::Pic::Pixels)) {
                 self.viewing = None;
+                self.viewing_pic = None;
             }
         }
         self.expire_errors(ui);
@@ -592,8 +593,20 @@ impl App {
                     }
                 }
                 ui.painter().rect_stroke(rect, 8, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-                if img.thumb.is_some() && view.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-                    enlarge = Some(n);
+                if img.thumb.is_some() {
+                    let view = view.on_hover_cursor(egui::CursorIcon::ZoomIn);
+                    // the original pixels when there are some, else the file they came from
+                    let pic = match (&img.full, &img.path) {
+                        (Some(full), _) => Some(super::file_menu::Pic::Pixels(full)),
+                        (None, Some(path)) => Some(super::file_menu::Pic::File(path)),
+                        _ => None,
+                    };
+                    if let Some(pic) = pic {
+                        super::file_menu::attach_image(&view, pic, None);
+                    }
+                    if view.clicked() {
+                        enlarge = Some(n);
+                    }
                 }
                 let cross = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-9.0, 9.0), egui::vec2(18.0, 18.0));
                 let resp = ui.interact(cross, ui.make_persistent_id(("remove-image", id, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Remove image"));
@@ -613,11 +626,16 @@ impl App {
         if let Some(n) = enlarge {
             let pasted = &self.draft.images[n];
             // the original pixels when there are some (the sent copy is scaled to 2000px)
-            let full = pasted.full.as_deref().cloned().or_else(|| pasted.path.as_deref().and_then(|p| attach::decode_file(p).ok()));
-            if let Some(img) = full.map(attach::fit_texture) {
-                self.viewing = Some(ui.ctx().load_texture("draft-full", img, egui::TextureOptions::LINEAR));
+            let full = pasted.full.clone().or_else(|| pasted.path.as_deref().and_then(|p| attach::decode_file(p).ok()).map(Arc::new));
+            if let Some(full) = full {
+                self.viewing = Some(ui.ctx().load_texture("draft-full", attach::fit_texture((*full).clone()), egui::TextureOptions::LINEAR));
+                self.viewing_pic = Some(full);
             } else if let Ok(image) = pasted.pending.wait() {
                 self.viewing = pic_texture(ui.ctx(), ui.make_persistent_id(("draft-view", n, image.data.len())), &image.data);
+                self.viewing_pic = {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD.decode(&image.data).ok().and_then(|b| attach::decode_bytes(&b).ok()).map(Arc::new)
+                };
             }
         }
         ui.add_space(8.0);

@@ -18,7 +18,7 @@ const TERM_GAP: Duration = Duration::from_millis(10);
 pub(crate) struct Emit {
     pub(super) tx: mpsc::Sender<Out>,
     pub(super) repaint: Arc<dyn Fn() + Send + Sync>,
-    pub(super) focus: Arc<Mutex<Option<String>>>,
+    pub(super) focus: tokio::sync::watch::Sender<Option<String>>,
     pub(super) gate: Arc<Gate>,
     pub(super) handle: tokio::runtime::Handle,
 }
@@ -27,7 +27,7 @@ impl Emit {
     /// An `Emit` for tests in other modules.
     #[cfg(test)]
     pub(crate) fn for_test(tx: std::sync::mpsc::Sender<Out>, handle: tokio::runtime::Handle) -> Emit {
-        Emit { tx, repaint: Arc::new(|| {}), focus: Arc::default(), gate: Arc::default(), handle }
+        Emit { tx, repaint: Arc::new(|| {}), focus: tokio::sync::watch::channel(None).0, gate: Arc::default(), handle }
     }
 
     pub(super) fn out(&self, o: Out) {
@@ -46,7 +46,7 @@ impl Emit {
     }
 
     fn on_screen(&self, thread: &str) -> bool {
-        self.focus.lock().unwrap().as_deref() == Some(thread)
+        self.focus.borrow().as_deref() == Some(thread)
     }
 
     /// Repaints now if the last repaint was `gap` ago or more, otherwise once `gap` has passed

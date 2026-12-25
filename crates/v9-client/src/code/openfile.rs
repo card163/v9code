@@ -17,6 +17,8 @@ pub struct OpenFile {
     pub(super) caret_line: usize,
     /// The named blocks (classes, functions, headings) the breadcrumbs show.
     pub(super) symbols: Symbols,
+    /// What the file declares, as the text in the editor says (see `defs`).
+    pub(super) defs: Vec<std::sync::Arc<Def>>,
     /// The blocks folded shut, and how many lines the file had when they were last put right.
     pub(super) folds: Folds,
     pub(super) fold_lines: usize,
@@ -66,6 +68,7 @@ pub(super) struct Analysis {
     pub(super) blocks: Vec<Block>,
     pub(super) scopes: Scopes,
     pub(super) symbols: Symbols,
+    pub(super) defs: Vec<Def>,
     pub(super) brackets: Brackets,
     pub(super) diags: Vec<crate::check::Diag>,
 }
@@ -88,7 +91,8 @@ pub(super) fn analyze_with(text: &str, lang: Lang, bracket_colours: bool) -> Ana
     };
     let symbols = Symbols::compute(text, lang, &scopes);
     let blocks = minimap_blocks(text, &runs);
-    Analysis { runs, blocks, scopes, symbols, brackets, diags }
+    let defs = file_defs(Path::new(""), text, lang, &symbols);
+    Analysis { runs, blocks, scopes, symbols, defs, brackets, diags }
 }
 
 /// One word of the text as the minimap draws it.
@@ -151,7 +155,7 @@ impl OpenFile {
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not a UTF-8 text file"))?;
-        Ok(OpenFile { pending: None, line_bytes: Vec::new(), max_columns: 0, editor_active: false, markdown_mode: MarkdownMode::Preview, path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), blocks: Vec::new(), scopes: Scopes::default(), caret_line: 0, symbols: Symbols::default(), brackets: Brackets::default(), folds: Folds::default(), fold_lines: 0, folds_restored: false, caret_at: 0, anchor_at: 0, restore_caret: None, base: None, base_pending: None, base_asked: f64::NEG_INFINITY, base_version: 0, changes: Vec::new(), changes_of: None, disk: super::watch::stamp(path), external: false, deleted: false, deleted_ack: false, scroll_y: 0.0, restore_scroll: None, coloured_brackets: true, folds_seen: Folds::default(), indents: Indents::default(), diags: Vec::new(), tokens_of: (usize::MAX, 0) })
+        Ok(OpenFile { pending: None, line_bytes: Vec::new(), max_columns: 0, editor_active: false, markdown_mode: MarkdownMode::Preview, path: path.to_path_buf(), lang: Lang::of(path), saved: text.clone(), text, tokens: Vec::new(), blocks: Vec::new(), scopes: Scopes::default(), caret_line: 0, symbols: Symbols::default(), defs: Vec::new(), brackets: Brackets::default(), folds: Folds::default(), fold_lines: 0, folds_restored: false, caret_at: 0, anchor_at: 0, restore_caret: None, base: None, base_pending: None, base_asked: f64::NEG_INFINITY, base_version: 0, changes: Vec::new(), changes_of: None, disk: super::watch::stamp(path), external: false, deleted: false, deleted_ack: false, scroll_y: 0.0, restore_scroll: None, coloured_brackets: true, folds_seen: Folds::default(), indents: Indents::default(), diags: Vec::new(), tokens_of: (usize::MAX, 0) })
     }
 
     pub fn dirty(&self) -> bool {
@@ -247,6 +251,7 @@ impl OpenFile {
                     self.blocks = result.blocks;
                     self.scopes = result.scopes;
                     self.symbols = result.symbols;
+                    self.take_defs(result.defs);
                     self.brackets = result.brackets;
                     self.diags = result.diags;
                     return;
@@ -281,7 +286,16 @@ impl OpenFile {
         self.blocks = analysis.blocks;
         self.scopes = analysis.scopes;
         self.symbols = analysis.symbols;
+        self.take_defs(analysis.defs);
         self.brackets = analysis.brackets;
         self.diags = analysis.diags;
+    }
+
+    /// Keeps the declarations of an analysis, which does not know the path of the file.
+    fn take_defs(&mut self, defs: Vec<Def>) {
+        self.defs = defs.into_iter().map(|mut d| {
+            d.path = self.path.clone();
+            std::sync::Arc::new(d)
+        }).collect();
     }
 }

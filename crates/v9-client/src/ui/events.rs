@@ -24,14 +24,30 @@ impl App {
         }
         self.backend.set_focus(self.state.selected.as_deref());
         while let Ok(out) = self.backend.out.try_recv() {
-            self.dirty = true;
-            // only what happens in the thread on screen moves its scroll position
-            self.scroll_down |= match &out {
-                Out::Recovering { .. } => false,
-                Out::Event(e) => self.state.selected.as_deref() == Some(e.thread()),
-                _ => true,
-            };
+            if !matches!(out, Out::AgentUsage { .. } | Out::UsageRedeemed { .. }) {
+                self.dirty = true;
+                // only what happens in the thread on screen moves its scroll position
+                self.scroll_down |= match &out {
+                    Out::Recovering { .. } => false,
+                    Out::Event(e) => self.state.selected.as_deref() == Some(e.thread()),
+                    _ => true,
+                };
+            }
             match out {
+                Out::AgentUsage { thread, link, started, snapshot } => {
+                    if let Some(connection) = self.state.thread(&thread).filter(|t| t.live)
+                        .and_then(|t| self.state.connection(&t.connection)).filter(|c| c.link() == link)
+                    {
+                        let usage = self.agent_usage.entry(connection.id.clone()).or_default();
+                        usage.use_link(&link);
+                        usage.arrived(thread, started, snapshot);
+                    }
+                }
+                Out::UsageRedeemed { key, result } => {
+                    if let Some(usage) = self.agent_usage.values_mut().find(|usage| usage.waiting_for(&key)) {
+                        usage.redeemed(result);
+                    }
+                }
                 Out::Recovering { thread, active } => {
                     if let Some(t) = self.state.thread_mut(&thread) {
                         t.recovering = active;

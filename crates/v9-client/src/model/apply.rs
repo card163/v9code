@@ -103,7 +103,8 @@ impl State {
             // only worth saying when there is history to forget
             let has_history = t.items.iter().any(|i| !matches!(i, Item::Notice(_)));
             if restored == Some(false) && has_history {
-                t.alert("The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.");
+                // kept in the conversation, not a passing alert: it explains why the agent forgets what is above
+                t.items.push(Item::Notice("The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.".into()));
             }
         }
     }
@@ -183,8 +184,13 @@ impl State {
         }
         self.add_daily(added);
         if let Some((key, windows)) = new_limits {
-            self.limits.retain(|(k, _)| *k != key);
-            self.limits.push((key, windows));
+            if let Some((_, current)) = self.limits.iter_mut().find(|(id, _)| *id == key) {
+                current.retain(|old| !windows.iter().any(|window| window.window == old.window));
+                current.extend(windows);
+                current.sort_by_key(|window| window.resets_at);
+            } else {
+                self.limits.push((key, windows));
+            }
         }
     }
 

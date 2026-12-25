@@ -134,7 +134,7 @@ pub enum Update {
 }
 
 /// One account quota window the agent reported (Claude Code: `_meta["_claude/rateLimit"]`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Limit {
     /// "five_hour", "seven_day", ...
     pub window: String,
@@ -150,6 +150,11 @@ fn parse_limits(meta: &Value) -> Vec<Limit> {
         .as_object()
         .map(|m| m.iter().filter_map(|(k, w)| Some(Limit { window: k.clone(), used: w["utilization"].as_f64()?, resets_at: w["resetsAt"].as_u64().unwrap_or(0) })).collect())
         .unwrap_or_default();
+    if out.is_empty() {
+        if let (Some(window), Some(used)) = (rl["rateLimitType"].as_str(), rl["utilization"].as_f64()) {
+            out.push(Limit { window: window.into(), used, resets_at: rl["resetsAt"].as_u64().unwrap_or(0) });
+        }
+    }
     out.sort_by_key(|a| a.resets_at);
     out
 }

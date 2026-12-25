@@ -100,6 +100,9 @@ impl App {
     /// The page chosen in the list: its title, its hint and its controls.
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &theme::Palette, probe: &mut Option<String>) {
         let page = &SETTINGS_PAGES[self.settings_page.min(SETTINGS_PAGES.len() - 1)];
+        if page.title != "Usage" {
+            self.close_usage_dialogs();
+        }
         if page.title != "Editor" {
             self.apply_pending_editor_font(ui.ctx());
         }
@@ -110,6 +113,7 @@ impl App {
         }
         ui.add_space(8.0);
         match page.title {
+            "Account" => self.settings_account(ui, p),
             "Connections" => self.settings_connections(ui, p, probe),
             "Usage" => self.settings_usage(ui, p),
             "Skills" => self.settings_skills(ui, p),
@@ -242,40 +246,44 @@ impl App {
     }
 
     fn settings_usage(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let thread = self.state.selected.as_ref().and_then(|id| self.state.thread(id));
-        let (spent, ctx) = thread.map(|t| (t.spent, t.usage)).unwrap_or((0, None));
-        let weak = |ui: &mut egui::Ui, text: &str| {
-            ui.label(RichText::new(text).color(p.weak));
-        };
-        setting_row(ui, p, tr("Tokens used in this conversation"), "", |ui| {
-            ui.label(RichText::new(if thread.is_some() { tokens(spent) } else { "—".into() }).size(14.0));
-        });
-        if let Some((used, size)) = ctx {
-            setting_row(ui, p, tr("Context window"), "", |ui| {
-                ui.label(RichText::new(format!("{} / {}  ({}%)", tokens(used), tokens(size), (used as f64 / size.max(1) as f64 * 100.0).round() as u32)).size(14.0));
+        let selected = self.state.selected.as_deref().and_then(|id| self.state.thread(id));
+        let active = selected.map(|thread| thread.connection.as_str());
+        let live = selected.filter(|thread| thread.live).map(|thread| thread.id.as_str());
+        self.agent_usage.retain(|id, _| self.state.connection(id).is_some());
+        if self.state.connections.is_empty() {
+            ui.weak(tr("Add an agent connection to see its quota."));
+            return;
+        }
+        let connections = self.state.connections.iter().filter(|c| active == Some(c.id.as_str()))
+            .chain(self.state.connections.iter().filter(|c| active != Some(c.id.as_str())));
+        for (index, connection) in connections.enumerate() {
+            ui.add_space(if index == 0 { 14.0 } else { 26.0 });
+            let is_active = active == Some(connection.id.as_str());
+            let usage = self.agent_usage.entry(connection.id.clone()).or_default();
+            usage.use_link(&connection.link());
+            let live_windows = usage.windows();
+            let windows = live_windows.unwrap_or_else(|| {
+                self.state.limits.iter().find(|(id, _)| id == &connection.id)
+                    .map_or(&[], |(_, windows)| windows.as_slice())
             });
-        }
-        let today = self.state.today_tokens();
-        setting_row(ui, p, tr("Used today"), tr("Counted by this app across all threads, on this computer."), |ui| {
-            ui.label(RichText::new(tokens(today)).size(14.0));
-        });
-        let week: u64 = self.state.daily.iter().filter(|(d, _)| *d + 7 > crate::model::local_day()).map(|(_, n)| n).sum();
-        setting_row(ui, p, tr("Last 7 days"), "", |ui| {
-            ui.label(RichText::new(tokens(week)).size(14.0));
-        });
-        let mut any = false;
-        for c in self.state.connections.clone() {
-            let Some((_, windows)) = self.state.limits.iter().find(|(k, _)| *k == c.id) else { continue };
-            any = true;
-            ui.add_space(14.0);
-            ui.label(RichText::new(&c.name).size(15.0).bold());
-            ui.add_space(8.0);
-            for w in windows {
-                quota_row(ui, p, w);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
+                ui.label(RichText::new(&connection.name).size(16.0).line_height(Some(23.0)).bold());
+                if is_active {
+                    ui.label(RichText::new(tr("Current agent")).size(12.5).color(p.weak));
+                }
+                if live_windows.is_none() && !windows.is_empty() {
+                    ui.label(RichText::new(tr("Last reported quota")).size(12.5).color(p.weak));
+                }
+            });
+            ui.add_space(10.0);
+            if windows.is_empty() {
+                ui.label(RichText::new(tr("Quota unavailable")).size(13.0).line_height(Some(19.0)).color(p.weak));
+            } else {
+                quota_card(ui, p, windows);
             }
-        }
-        if !any {
-            setting_row(ui, p, tr("Account quota left"), tr("Shown once an agent that reports it (Claude Code) has answered."), |ui| weak(ui, "—"));
+            ui.add_space(10.0);
+            usage.show_reset(ui, p, &self.backend, live.filter(|_| is_active));
         }
     }
 
@@ -487,6 +495,10 @@ impl App {
                     Some(id) => {
                         c.id = id.clone();
                         if let Some(slot) = self.state.connections.iter_mut().find(|x| x.id == *id) {
+                            if slot.link() != c.link() {
+                                self.agent_usage.remove(id);
+                                self.state.limits.retain(|(connection, _)| connection != id);
+                            }
                             *slot = c;
                         }
                         self.probes.remove(id);

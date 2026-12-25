@@ -1,0 +1,152 @@
+# Rust (std): name¦signature¦what it does. `@Owner::name` is reached through the name (String::new); `Owner::name` is a method of a value of that type; `name!` is a macro.
+# macros
+println!¦println!("{}", value)¦Prints to the standard output, with a newline
+print!¦print!("{}", value)¦Prints to the standard output
+eprintln!¦eprintln!("{}", value)¦Prints to the standard error, with a newline
+eprint!¦eprint!("{}", value)¦Prints to the standard error
+format!¦format!("{}", value) -> String¦Creates a String using interpolation of runtime expressions
+vec!¦vec![elem; n] / vec![a, b, c] -> Vec<T>¦Creates a Vec containing the arguments
+panic!¦panic!("message") -> !¦Panics the current thread
+assert!¦assert!(cond, "message")¦Panics if a boolean expression is false at run time
+assert_eq!¦assert_eq!(left, right)¦Panics if two expressions are not equal to each other
+assert_ne!¦assert_ne!(left, right)¦Panics if two expressions are equal to each other
+debug_assert!¦debug_assert!(cond)¦Like assert!, but only in debug builds
+todo!¦todo!() -> !¦Indicates unfinished code; panics when reached
+unimplemented!¦unimplemented!() -> !¦Indicates unimplemented code by panicking with a message
+unreachable!¦unreachable!() -> !¦Indicates unreachable code
+dbg!¦dbg!(expr) -> T¦Prints and returns the value of an expression, with its file and line
+matches!¦matches!(expr, pattern)¦Returns whether the given expression matches the pattern
+write!¦write!(dst, "{}", value) -> Result¦Writes formatted data into a writer
+writeln!¦writeln!(dst, "{}", value) -> Result¦Writes formatted data into a writer, with a newline
+# Vec and slices
+@Vec::new¦fn new() -> Vec<T>¦Constructs a new, empty Vec<T>
+@Vec::with_capacity¦fn with_capacity(capacity: usize) -> Vec<T>¦Constructs a new, empty Vec<T> with at least the specified capacity
+Vec::push¦fn push(&mut self, value: T)¦Appends an element to the back of the collection
+Vec::pop¦fn pop(&mut self) -> Option<T>¦Removes the last element and returns it, or None if empty
+Vec::len¦fn len(&self) -> usize¦Returns the number of elements
+Vec::is_empty¦fn is_empty(&self) -> bool¦Returns true if there are no elements
+Vec::iter¦fn iter(&self) -> Iter<'_, T>¦Returns an iterator over the elements
+Vec::iter_mut¦fn iter_mut(&mut self) -> IterMut<'_, T>¦Returns an iterator that allows modifying each element
+Vec::into_iter¦fn into_iter(self) -> IntoIter<T>¦Creates an iterator that takes ownership of the elements
+Vec::insert¦fn insert(&mut self, index: usize, element: T)¦Inserts an element at the position, shifting the elements after it to the right
+Vec::remove¦fn remove(&mut self, index: usize) -> T¦Removes and returns the element at the position, shifting the elements after it to the left
+Vec::extend¦fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I)¦Extends the collection with the contents of an iterator
+Vec::clear¦fn clear(&mut self)¦Removes all elements
+Vec::contains¦fn contains(&self, x: &T) -> bool¦Returns true if the slice contains an element with the given value
+Vec::sort¦fn sort(&mut self)¦Sorts the slice
+Vec::sort_by¦fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, compare: F)¦Sorts the slice with a comparison function
+Vec::sort_by_key¦fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F)¦Sorts the slice with a key extraction function
+Vec::dedup¦fn dedup(&mut self)¦Removes consecutive repeated elements
+Vec::retain¦fn retain<F: FnMut(&T) -> bool>(&mut self, f: F)¦Retains only the elements for which the predicate returns true
+Vec::truncate¦fn truncate(&mut self, len: usize)¦Shortens the vector, keeping the first len elements
+Vec::first¦fn first(&self) -> Option<&T>¦Returns the first element, or None if empty
+Vec::last¦fn last(&self) -> Option<&T>¦Returns the last element, or None if empty
+Vec::get¦fn get(&self, index: usize) -> Option<&T>¦Returns a reference to the element at the index, or None if out of bounds
+Vec::drain¦fn drain<R: RangeBounds<usize>>(&mut self, range: R) -> Drain<'_, T>¦Removes the specified range and yields the removed items
+Vec::swap¦fn swap(&mut self, a: usize, b: usize)¦Swaps two elements
+Vec::reverse¦fn reverse(&mut self)¦Reverses the order of the elements
+Vec::join¦fn join(&self, sep: &str) -> String¦Flattens a slice of strings into one, with the separator between them
+Vec::chunks¦fn chunks(&self, chunk_size: usize) -> Chunks<'_, T>¦Returns an iterator over chunk_size elements at a time
+Vec::windows¦fn windows(&self, size: usize) -> Windows<'_, T>¦Returns an iterator over all contiguous windows of the length size
+# String and str
+@String::new¦fn new() -> String¦Creates a new empty String
+@String::from¦fn from(s: &str) -> String¦Creates a String from a string slice
+@String::with_capacity¦fn with_capacity(capacity: usize) -> String¦Creates a new empty String with at least the capacity
+String::push_str¦fn push_str(&mut self, string: &str)¦Appends a given string slice onto the end of this String
+String::push¦fn push(&mut self, ch: char)¦Appends the given char to the end of this String
+String::as_str¦fn as_str(&self) -> &str¦Extracts a string slice containing the entire String
+str::len¦fn len(&self) -> usize¦Returns the length of the string in bytes
+str::is_empty¦fn is_empty(&self) -> bool¦Returns true if the string has a length of zero
+str::chars¦fn chars(&self) -> Chars<'_>¦Returns an iterator over the chars of the string
+str::bytes¦fn bytes(&self) -> Bytes<'_>¦Returns an iterator over the bytes of the string
+str::trim¦fn trim(&self) -> &str¦Returns a string slice with leading and trailing whitespace removed
+str::split¦fn split<P: Pattern>(&self, pat: P) -> Split<'_, P>¦Returns an iterator over the substrings separated by a pattern
+str::split_whitespace¦fn split_whitespace(&self) -> SplitWhitespace<'_>¦Splits the string by whitespace
+str::lines¦fn lines(&self) -> Lines<'_>¦Returns an iterator over the lines of the string
+str::parse¦fn parse<F: FromStr>(&self) -> Result<F, F::Err>¦Parses the string into another type
+str::to_string¦fn to_string(&self) -> String¦Converts the given value to a String
+str::to_owned¦fn to_owned(&self) -> String¦Creates owned data from borrowed data
+str::to_uppercase¦fn to_uppercase(&self) -> String¦Returns the uppercase equivalent of the string
+str::to_lowercase¦fn to_lowercase(&self) -> String¦Returns the lowercase equivalent of the string
+str::contains¦fn contains<P: Pattern>(&self, pat: P) -> bool¦Returns true if the pattern matches a substring
+str::starts_with¦fn starts_with<P: Pattern>(&self, pat: P) -> bool¦Returns true if the string starts with the pattern
+str::ends_with¦fn ends_with<P: Pattern>(&self, pat: P) -> bool¦Returns true if the string ends with the pattern
+str::replace¦fn replace<P: Pattern>(&self, from: P, to: &str) -> String¦Replaces all matches of a pattern with another string
+str::find¦fn find<P: Pattern>(&self, pat: P) -> Option<usize>¦Returns the byte index of the first match of the pattern
+# Option and Result
+Option::unwrap¦fn unwrap(self) -> T¦Returns the contained Some value; panics if the value is None
+Option::expect¦fn expect(self, msg: &str) -> T¦Returns the contained Some value; panics with the message if the value is None
+Option::unwrap_or¦fn unwrap_or(self, default: T) -> T¦Returns the contained Some value or a provided default
+Option::unwrap_or_else¦fn unwrap_or_else<F: FnOnce() -> T>(self, f: F) -> T¦Returns the contained Some value or computes it from a closure
+Option::unwrap_or_default¦fn unwrap_or_default(self) -> T¦Returns the contained Some value or the default
+Option::is_some¦fn is_some(&self) -> bool¦Returns true if the option is a Some value
+Option::is_none¦fn is_none(&self) -> bool¦Returns true if the option is a None value
+Option::map¦fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Option<U>¦Maps an Option<T> to Option<U> by applying a function to a contained value
+Option::and_then¦fn and_then<U, F: FnOnce(T) -> Option<U>>(self, f: F) -> Option<U>¦Returns None if the option is None, otherwise calls f with the wrapped value
+Option::ok_or¦fn ok_or<E>(self, err: E) -> Result<T, E>¦Transforms the Option<T> into a Result<T, E>
+Option::as_ref¦fn as_ref(&self) -> Option<&T>¦Converts from &Option<T> to Option<&T>
+Option::take¦fn take(&mut self) -> Option<T>¦Takes the value out of the option, leaving a None in its place
+Option::filter¦fn filter<P: FnOnce(&T) -> bool>(self, predicate: P) -> Option<T>¦Returns None unless the value satisfies the predicate
+Option::cloned¦fn cloned(self) -> Option<T>¦Maps an Option<&T> to an Option<T> by cloning the contents
+Option::copied¦fn copied(self) -> Option<T>¦Maps an Option<&T> to an Option<T> by copying the contents
+Result::unwrap¦fn unwrap(self) -> T¦Returns the contained Ok value; panics if the value is an Err
+Result::expect¦fn expect(self, msg: &str) -> T¦Returns the contained Ok value; panics with the message if the value is an Err
+Result::is_ok¦fn is_ok(&self) -> bool¦Returns true if the result is Ok
+Result::is_err¦fn is_err(&self) -> bool¦Returns true if the result is Err
+Result::map_err¦fn map_err<F, O: FnOnce(E) -> F>(self, op: O) -> Result<T, F>¦Maps a Result<T, E> to Result<T, F> by applying a function to a contained Err value
+Result::ok¦fn ok(self) -> Option<T>¦Converts from Result<T, E> to Option<T>, discarding the error
+Result::err¦fn err(self) -> Option<E>¦Converts from Result<T, E> to Option<E>, discarding the success value
+# iterators
+Iterator::map¦fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F>¦Takes a closure and creates an iterator which calls it on each element
+Iterator::filter¦fn filter<P: FnMut(&Self::Item) -> bool>(self, predicate: P) -> Filter<Self, P>¦Creates an iterator which uses a closure to determine if an element should be yielded
+Iterator::filter_map¦fn filter_map<B, F: FnMut(Self::Item) -> Option<B>>(self, f: F) -> FilterMap<Self, F>¦Creates an iterator that both filters and maps
+Iterator::collect¦fn collect<B: FromIterator<Self::Item>>(self) -> B¦Transforms an iterator into a collection
+Iterator::fold¦fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B¦Folds every element into an accumulator by applying an operation
+Iterator::sum¦fn sum<S: Sum<Self::Item>>(self) -> S¦Sums the elements of an iterator
+Iterator::count¦fn count(self) -> usize¦Consumes the iterator, counting the number of iterations
+Iterator::enumerate¦fn enumerate(self) -> Enumerate<Self>¦Creates an iterator which gives the current iteration count as well as the next value
+Iterator::zip¦fn zip<U: IntoIterator>(self, other: U) -> Zip<Self, U::IntoIter>¦Zips up two iterators into a single iterator of pairs
+Iterator::take¦fn take(self, n: usize) -> Take<Self>¦Creates an iterator that yields the first n elements
+Iterator::skip¦fn skip(self, n: usize) -> Skip<Self>¦Creates an iterator that skips the first n elements
+Iterator::rev¦fn rev(self) -> Rev<Self>¦Reverses an iterator's direction
+Iterator::any¦fn any<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool¦Tests if any element of the iterator matches a predicate
+Iterator::all¦fn all<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool¦Tests if every element of the iterator matches a predicate
+Iterator::find¦fn find<P: FnMut(&Self::Item) -> bool>(&mut self, predicate: P) -> Option<Self::Item>¦Searches for an element of an iterator that satisfies a predicate
+Iterator::position¦fn position<P: FnMut(Self::Item) -> bool>(&mut self, predicate: P) -> Option<usize>¦Searches for an element in an iterator, returning its index
+Iterator::min¦fn min(self) -> Option<Self::Item>¦Returns the minimum element of an iterator
+Iterator::max¦fn max(self) -> Option<Self::Item>¦Returns the maximum element of an iterator
+Iterator::flat_map¦fn flat_map<U: IntoIterator, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, U, F>¦Creates an iterator that maps each element to an iterator and flattens the result
+Iterator::chain¦fn chain<U: IntoIterator<Item = Self::Item>>(self, other: U) -> Chain<Self, U::IntoIter>¦Takes two iterators and creates a new iterator over both in sequence
+Iterator::for_each¦fn for_each<F: FnMut(Self::Item)>(self, f: F)¦Calls a closure on each element of an iterator
+Iterator::last¦fn last(self) -> Option<Self::Item>¦Consumes the iterator, returning the last element
+Iterator::nth¦fn nth(&mut self, n: usize) -> Option<Self::Item>¦Returns the nth element of the iterator
+Iterator::peekable¦fn peekable(self) -> Peekable<Self>¦Creates an iterator which can use peek to look at the next element
+# maps, pointers, std modules
+@HashMap::new¦fn new() -> HashMap<K, V>¦Creates an empty HashMap
+HashMap::insert¦fn insert(&mut self, k: K, v: V) -> Option<V>¦Inserts a key-value pair into the map
+HashMap::get¦fn get<Q>(&self, k: &Q) -> Option<&V>¦Returns a reference to the value corresponding to the key
+HashMap::get_mut¦fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>¦Returns a mutable reference to the value corresponding to the key
+HashMap::remove¦fn remove<Q>(&mut self, k: &Q) -> Option<V>¦Removes a key from the map, returning the value if the key was in the map
+HashMap::contains_key¦fn contains_key<Q>(&self, k: &Q) -> bool¦Returns true if the map contains a value for the key
+HashMap::entry¦fn entry(&mut self, key: K) -> Entry<'_, K, V>¦Gets the given key's corresponding entry in the map for in-place manipulation
+HashMap::keys¦fn keys(&self) -> Keys<'_, K, V>¦An iterator visiting all keys in arbitrary order
+HashMap::values¦fn values(&self) -> Values<'_, K, V>¦An iterator visiting all values in arbitrary order
+Entry::or_insert¦fn or_insert(self, default: V) -> &'a mut V¦Ensures a value is in the entry by inserting the default if empty
+Entry::or_insert_with¦fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V¦Ensures a value is in the entry by inserting the result of the function if empty
+Entry::or_default¦fn or_default(self) -> &'a mut V¦Ensures a value is in the entry by inserting the default value if empty
+@Box::new¦fn new(x: T) -> Box<T>¦Allocates memory on the heap and then places x into it
+@Rc::new¦fn new(value: T) -> Rc<T>¦Constructs a new Rc<T>
+@Arc::new¦fn new(data: T) -> Arc<T>¦Constructs a new Arc<T>
+@Mutex::new¦fn new(t: T) -> Mutex<T>¦Creates a new mutex in an unlocked state
+Mutex::lock¦fn lock(&self) -> LockResult<MutexGuard<'_, T>>¦Acquires a mutex, blocking the current thread until it is able to do so
+RefCell::borrow¦fn borrow(&self) -> Ref<'_, T>¦Immutably borrows the wrapped value
+RefCell::borrow_mut¦fn borrow_mut(&self) -> RefMut<'_, T>¦Mutably borrows the wrapped value
+Clone::clone¦fn clone(&self) -> Self¦Returns a copy of the value
+@mem::swap¦fn swap<T>(x: &mut T, y: &mut T)¦Swaps the values at two mutable locations
+@mem::replace¦fn replace<T>(dest: &mut T, src: T) -> T¦Moves src into the referenced dest, returning the previous dest value
+@mem::take¦fn take<T: Default>(dest: &mut T) -> T¦Replaces dest with the default value of T, returning the previous dest value
+@fs::read_to_string¦fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String>¦Reads the entire contents of a file into a string
+@fs::write¦fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()>¦Writes a slice as the entire contents of a file
+@fs::read_dir¦fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir>¦Returns an iterator over the entries within a directory
+@thread::spawn¦fn spawn<F, T>(f: F) -> JoinHandle<T>¦Spawns a new thread, returning a JoinHandle for it
+@thread::sleep¦fn sleep(dur: Duration)¦Puts the current thread to sleep for at least the specified amount of time

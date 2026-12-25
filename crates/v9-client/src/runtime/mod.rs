@@ -22,6 +22,7 @@ use crate::local::{self, AgentTerms, Shells};
 use crate::model::{CheckpointRow, DiffState, Event, FileRow, OptionRow};
 
 pub mod attachments;
+mod usage;
 mod dispatch;
 mod emit;
 mod ext;
@@ -70,6 +71,8 @@ pub enum Cmd {
     Stats { host: String, link: ProxyLink },
     /// Asks the proxy which agents it offers (the form's address and token, `key` identifies the ask).
     ListAgents { key: String, link: ProxyLink },
+    /// Redeems a reset on the same agent connection that offered it.
+    RedeemUsage { thread: String, claim: v9_core::quota::Claim },
     /// Changes the permission mode or the model of the session.
     SetChoice { thread: String, kind: acp::ChoiceKind, via: acp::Via, value: String },
     /// Asks the agent, in a side session that stays out of the conversation, for a title (the
@@ -78,6 +81,19 @@ pub enum Cmd {
     /// Asks the agent, in its own side session, what code follows the caret. A newer ask makes an
     /// older one that is still running stale. Answered with `Event::Completion`.
     Complete { thread: String, id: u64, name: String, lang: String, prefix: String, suffix: String },
+}
+
+impl Cmd {
+    /// The thread the command is for, if it is for one.
+    pub fn thread(&self) -> Option<&str> {
+        use Cmd::*;
+        match self {
+            Open { thread, .. } | Prompt { thread, .. } | Cancel { thread } | Answer { thread, .. } | Close { thread } | Forget { thread } | Checkpoints { thread }
+            | CreateCheckpoint { thread, .. } | Diff { thread, .. } | Restore { thread, .. } | TermOpen { thread, .. } | TermInput { thread, .. } | TermResize { thread, .. }
+            | TermClose { thread, .. } | Fetch { thread, .. } | RedeemUsage { thread, .. } | SetChoice { thread, .. } | Assist { thread, .. } | Complete { thread, .. } => Some(thread),
+            Probe { .. } | Stats { .. } | ListAgents { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -90,6 +106,8 @@ pub enum Out {
     Stats { host: String, result: Result<Vec<[u64; 5]>, String> },
     /// The agents a proxy offers and its default one.
     Agents { key: String, result: Result<(Vec<String>, Option<String>), String> },
+    AgentUsage { thread: String, link: ProxyLink, started: Instant, snapshot: v9_core::quota::UsageSnapshot },
+    UsageRedeemed { key: String, result: Result<v9_core::quota::ResetResponse, i64> },
 }
 
 enum ThreadCmd {
@@ -102,10 +120,14 @@ enum ThreadCmd {
     Complete { id: u64, name: String, lang: String, prefix: String, suffix: String },
 }
 
+/// Looks at every command before it goes to the backend; true means it was dealt with elsewhere.
+type Intercept = Box<dyn Fn(&Cmd) -> bool + Send>;
+
 pub struct Backend {
     cmds: tmpsc::UnboundedSender<Cmd>,
+    intercept: Mutex<Option<Intercept>>,
     pub out: mpsc::Receiver<Out>,
-    focus: Arc<Mutex<Option<String>>>,
+    focus: tokio::sync::watch::Sender<Option<String>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -114,23 +136,34 @@ impl Backend {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(worker_threads()).thread_name("v9-backend").enable_all().build().expect("tokio runtime");
         let (cmds, rx) = tmpsc::unbounded_channel();
         let (out_tx, out) = mpsc::channel();
-        let focus: Arc<Mutex<Option<String>>> = Arc::default();
+        let (focus, _) = tokio::sync::watch::channel(None);
         let emit = Emit { tx: out_tx, repaint, focus: focus.clone(), gate: Arc::default(), handle: runtime.handle().clone() };
         runtime.spawn(dispatch(rx, emit));
-        Backend { cmds, out, focus, _runtime: runtime }
+        Backend { cmds, intercept: Mutex::new(None), out, focus, _runtime: runtime }
     }
 
     pub fn send(&self, cmd: Cmd) {
+        if self.intercept.lock().ok().and_then(|slot| slot.as_ref().map(|f| f(&cmd))).unwrap_or(false) {
+            return;
+        }
         let _ = self.cmds.send(cmd);
+    }
+
+    /// Commands for threads that live on another device are taken before they reach a local agent.
+    pub fn set_intercept(&self, f: impl Fn(&Cmd) -> bool + Send + 'static) {
+        if let Ok(mut slot) = self.intercept.lock() {
+            *slot = Some(Box::new(f));
+        }
     }
 
     /// The thread on screen. What the other threads stream does not wake the window: it is
     /// stored as it arrives and shows when the thread is opened.
     pub fn set_focus(&self, thread: Option<&str>) {
-        let mut f = self.focus.lock().unwrap();
-        if f.as_deref() != thread {
-            *f = thread.map(String::from);
-        }
+        self.focus.send_if_modified(|focus| {
+            if focus.as_deref() == thread { return false }
+            *focus = thread.map(String::from);
+            true
+        });
     }
 }
 

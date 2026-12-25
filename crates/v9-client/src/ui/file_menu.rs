@@ -104,30 +104,108 @@ pub fn publish_press(ctx: &egui::Context, at: Option<egui::Pos2>) {
     });
 }
 
-/// Whether a file took the press of this frame: the message menu then stays shut.
+/// Whether a file took the press of this frame, or a viewer covers the conversation: the message menu then stays shut.
 pub fn claimed(ctx: &egui::Context) -> bool {
-    ctx.data_mut(|d| d.get_temp::<bool>(claim_id())).unwrap_or(false)
+    // a viewer drawn this frame or the last one (the messages above it are laid out before it is drawn)
+    let covered = ctx.data_mut(|d| d.get_temp::<u64>(cover_id())).is_some_and(|n| n + 1 >= ctx.cumulative_frame_nr());
+    covered || ctx.data_mut(|d| d.get_temp::<bool>(claim_id())).unwrap_or(false)
+}
+
+fn cover_id() -> egui::Id {
+    egui::Id::NULL.with("v9-file-menu-cover")
+}
+
+/// Notes that a viewer covers the window this frame; see `claimed`.
+pub fn note_cover(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(cover_id(), frame));
 }
 
 /// A file's menu on `resp`, and the file noted for the keys. A right press on a file in the conversation
 /// opens it at once, and keeps the message menu from opening over it.
 pub fn attach(resp: &egui::Response, path: &Path) {
     hover(resp, path);
+    let command = press_command(resp);
+    egui::Popup::menu(resp).open_memory(command).at_pointer_fixed().show(|ui| file_menu(ui, path));
+}
+
+/// Whether the menu on `resp` opens or closes this frame. A right press here is claimed, so the message menu stays shut.
+fn press_command(resp: &egui::Response) -> Option<egui::SetOpenCommand> {
     let ctx = &resp.ctx;
     let press: Option<egui::Pos2> = ctx.data_mut(|d| d.get_temp::<Option<egui::Pos2>>(press_id())).flatten();
     let pressed_here = press.is_some_and(|at| resp.rect.contains(at) && resp.contains_pointer());
     if pressed_here {
         ctx.data_mut(|d| d.insert_temp(claim_id(), true));
     }
-    let command = if resp.secondary_clicked() || pressed_here {
+    if resp.secondary_clicked() || pressed_here {
         Some(egui::SetOpenCommand::Bool(true))
     } else if resp.clicked() {
-        // a click on the file itself puts the menu away
+        // a click on the thing itself puts the menu away
         Some(egui::SetOpenCommand::Bool(false))
     } else {
         None
-    };
-    egui::Popup::menu(resp).open_memory(command).at_pointer_fixed().show(|ui| file_menu(ui, path));
+    }
+}
+
+/// A picture a menu can put on the clipboard. It is decoded only when copied, at its original size.
+#[derive(Clone, Copy, Debug)]
+pub enum Pic<'a> {
+    /// A sent picture: base64 of the image file.
+    Data(&'a str),
+    /// A picture file on this computer.
+    File(&'a Path),
+    /// Pixels already in hand.
+    Pixels(&'a egui::ColorImage),
+}
+
+impl Pic<'_> {
+    fn pixels(self) -> Option<egui::ColorImage> {
+        match self {
+            Pic::Data(data) => {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| crate::attach::decode_bytes(&b).ok())
+            }
+            Pic::File(path) => crate::attach::decode_file(path).ok(),
+            Pic::Pixels(img) => Some(img.clone()),
+        }
+    }
+}
+
+/// Puts the picture on the clipboard; false when it cannot be read.
+pub fn copy_image(ctx: &egui::Context, pic: Pic) -> bool {
+    match pic.pixels() {
+        Some(img) => {
+            ctx.copy_image(img);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Ctrl/Cmd+C was pressed this frame (egui turns it into a copy event).
+pub fn copy_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+}
+
+/// A picture's right-click menu on `resp`: "Copy image", and for a file of this computer the file's own entries
+/// below it. Like `attach`, a right press opens it at once and keeps the message menu shut.
+pub fn attach_image(resp: &egui::Response, pic: Pic, path: Option<&Path>) {
+    if let Some(path) = path {
+        hover(resp, path);
+    }
+    let command = press_command(resp);
+    egui::Popup::menu(resp).open_memory(command).at_pointer_fixed().show(|ui| {
+        crate::theme::menu_look(ui);
+        ui.set_min_width(260.0);
+        if ui.add(egui::Button::new(tr("Copy image"))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            copy_image(ui.ctx(), pic);
+            ui.close();
+        }
+        if let Some(path) = path {
+            ui.separator();
+            file_menu(ui, path);
+        }
+    });
 }
 
 /// 正文里的文件链接：对着链接右键，弹出和文件卡片一样的菜单。
@@ -222,6 +300,35 @@ pub fn file_menu(ui: &mut egui::Ui, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copying_a_picture_hands_its_original_pixels_to_the_clipboard() {
+        use base64::Engine;
+        let big = egui::ColorImage::filled([3000, 1500], egui::Color32::from_rgb(200, 50, 50));
+        // what the history keeps of a sent picture: the original size (the copy sent to the agent is scaled)
+        let sent = crate::attach::prepare(&big).unwrap().original;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, base64::engine::general_purpose::STANDARD.decode(&sent).unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let copied = |pic: Pic| {
+            let mut ok = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| ok = copy_image(ui.ctx(), pic));
+            out.textures_delta.clear();
+            let image = out.platform_output.commands.into_iter().find_map(|c| match c {
+                egui::OutputCommand::CopyImage(img) => Some(img),
+                _ => None,
+            });
+            (ok, image)
+        };
+        for pic in [Pic::Data(&sent), Pic::File(&file), Pic::Pixels(&big)] {
+            let (ok, image) = copied(pic);
+            assert!(ok);
+            assert_eq!(image.unwrap().size, [3000, 1500]);
+        }
+        let (ok, image) = copied(Pic::Data("not a picture"));
+        assert!(!ok && image.is_none());
+    }
 
     #[test]
     fn a_file_is_relative_to_the_deepest_project_folder_that_holds_it() {

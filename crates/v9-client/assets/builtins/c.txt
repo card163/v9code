@@ -1,0 +1,58 @@
+# C and C++: name¦signature¦what it does. `@std::name` is reached through the namespace; `Type::name` is a method of a value of that type.
+printf¦int printf(const char *format, ...)¦Writes formatted output to stdout
+fprintf¦int fprintf(FILE *stream, const char *format, ...)¦Writes formatted output to a stream
+sprintf¦int sprintf(char *str, const char *format, ...)¦Writes formatted output to a string
+snprintf¦int snprintf(char *str, size_t size, const char *format, ...)¦Writes at most size bytes of formatted output to a string
+scanf¦int scanf(const char *format, ...)¦Reads formatted input from stdin
+puts¦int puts(const char *s)¦Writes a string and a newline to stdout
+fputs¦int fputs(const char *s, FILE *stream)¦Writes a string to a stream
+getchar¦int getchar(void)¦Reads a character from stdin
+fgets¦char *fgets(char *s, int size, FILE *stream)¦Reads at most size-1 characters from a stream into the buffer
+fopen¦FILE *fopen(const char *pathname, const char *mode)¦Opens a file and returns a stream
+fclose¦int fclose(FILE *stream)¦Closes a stream
+fread¦size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)¦Reads binary data from a stream
+fwrite¦size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)¦Writes binary data to a stream
+malloc¦void *malloc(size_t size)¦Allocates size bytes of uninitialized memory
+calloc¦void *calloc(size_t nmemb, size_t size)¦Allocates zero-initialized memory for an array of nmemb elements of size bytes
+realloc¦void *realloc(void *ptr, size_t size)¦Changes the size of the memory block pointed to by ptr
+free¦void free(void *ptr)¦Frees memory allocated with malloc, calloc or realloc
+strlen¦size_t strlen(const char *s)¦Calculates the length of a string
+strcpy¦char *strcpy(char *dest, const char *src)¦Copies a string, including the terminating null byte
+strncpy¦char *strncpy(char *dest, const char *src, size_t n)¦Copies at most n bytes of a string
+strcat¦char *strcat(char *dest, const char *src)¦Appends a string to another
+strcmp¦int strcmp(const char *s1, const char *s2)¦Compares two strings
+strncmp¦int strncmp(const char *s1, const char *s2, size_t n)¦Compares at most n bytes of two strings
+strstr¦char *strstr(const char *haystack, const char *needle)¦Finds the first occurrence of a substring
+strchr¦char *strchr(const char *s, int c)¦Finds the first occurrence of a character in a string
+memcpy¦void *memcpy(void *dest, const void *src, size_t n)¦Copies n bytes between memory areas that do not overlap
+memmove¦void *memmove(void *dest, const void *src, size_t n)¦Copies n bytes between memory areas that may overlap
+memset¦void *memset(void *s, int c, size_t n)¦Fills memory with a constant byte
+memcmp¦int memcmp(const void *s1, const void *s2, size_t n)¦Compares n bytes of memory
+atoi¦int atoi(const char *nptr)¦Converts a string to an int
+atof¦double atof(const char *nptr)¦Converts a string to a double
+strtol¦long strtol(const char *nptr, char **endptr, int base)¦Converts a string to a long
+abs¦int abs(int j)¦Computes the absolute value of an integer
+sqrt¦double sqrt(double x)¦Computes the square root
+pow¦double pow(double x, double y)¦Computes x raised to the power y
+rand¦int rand(void)¦Returns a pseudo-random integer between 0 and RAND_MAX
+srand¦void srand(unsigned int seed)¦Seeds the pseudo-random number generator
+time¦time_t time(time_t *tloc)¦Returns the time as the number of seconds since the Epoch
+qsort¦void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *))¦Sorts an array
+exit¦void exit(int status)¦Terminates the process normally
+assert¦void assert(scalar expression)¦Aborts the program if the expression is false
+@std::move¦template<class T> constexpr remove_reference_t<T>&& move(T&& t) noexcept¦Casts the argument to an rvalue reference, so that it can be moved from
+@std::sort¦template<class RandomIt> void sort(RandomIt first, RandomIt last)¦Sorts the elements in the range in ascending order
+@std::make_shared¦template<class T, class... Args> shared_ptr<T> make_shared(Args&&... args)¦Creates a shared_ptr that owns a new object
+@std::make_unique¦template<class T, class... Args> unique_ptr<T> make_unique(Args&&... args)¦Creates a unique_ptr that owns a new object
+@std::to_string¦string to_string(int value)¦Converts a number to a string
+@std::cout¦extern ostream cout¦The standard output stream
+vector::push_back¦void push_back(const T& value)¦Appends the element to the end of the vector
+vector::emplace_back¦template<class... Args> reference emplace_back(Args&&... args)¦Constructs an element in place at the end of the vector
+vector::size¦size_type size() const noexcept¦Returns the number of elements
+vector::empty¦bool empty() const noexcept¦Checks whether the container has no elements
+vector::begin¦iterator begin() noexcept¦Returns an iterator to the first element
+vector::end¦iterator end() noexcept¦Returns an iterator past the last element
+vector::clear¦void clear() noexcept¦Erases all elements
+string::length¦size_type length() const noexcept¦Returns the number of characters
+string::substr¦basic_string substr(size_type pos = 0, size_type count = npos) const¦Returns a substring
+string::find¦size_type find(const basic_string& str, size_type pos = 0) const noexcept¦Finds the first occurrence of the substring

@@ -266,8 +266,8 @@ fn an_unknown_session_falls_back_to_a_new_one_with_a_notice() {
     let (mut state, thread, _) = first_run(addr);
     second_run(addr, &mut state, &thread, Some("gone-for-good".into()));
     let log = texts(&state, &thread);
-    let alerts = &state.thread(&thread).unwrap().alerts;
-    assert!(alerts.iter().any(|a| a.text.starts_with("The agent could not restore")), "{log:?} {alerts:?}");
+    // the notice stays in the conversation: it explains why the agent forgets what is above it
+    assert!(log.iter().any(|l| l.starts_with("notice:The agent could not restore")), "{log:?}");
     assert_eq!(log.last().unwrap(), "agent:again");
     assert!(state.thread(&thread).unwrap().session.as_deref().unwrap().starts_with("mock:"), "the new session id replaces the old");
 }

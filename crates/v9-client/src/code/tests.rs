@@ -3067,3 +3067,715 @@ mod to_chat_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+// ---------------------------------------------------------------- definitions: where names point to
+
+mod follow_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    struct World {
+        root: PathBuf,
+        index: Index,
+    }
+
+    fn world(name: &str, files: &[(&str, &str)]) -> World {
+        // tests run side by side: each world gets a folder of its own
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = scratch(&format!("{name}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        for (file, text) in files {
+            let p = root.join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let index = Index::build(&Index::default(), std::slice::from_ref(&root), &AtomicBool::new(false));
+        World { root, index }
+    }
+
+    /// What the word at the `‸` of `marked` (the text of `file`, with the mark taken out) points to.
+    fn at(w: &World, file: &str, marked: &str) -> Option<Found> {
+        let caret = marked.find('‸').expect("a mark");
+        let text = marked.replace('‸', "");
+        let path = w.root.join(file);
+        let lang = Lang::of(&path);
+        let a = analyze(&text, lang);
+        let defs: Vec<Arc<Def>> = file_defs(&path, &text, lang, &a.symbols).into_iter().map(Arc::new).collect();
+        let look = Lookup { index: &w.index, live: vec![(path.as_path(), defs.as_slice())] };
+        let here = Here::new(&path, &text, lang, &a.symbols);
+        resolve_name(&here, &look, caret, run_kind_at(&a.runs, caret))
+    }
+
+    fn names(f: &Found) -> Vec<String> {
+        f.defs.iter().map(|d| format!("{}@{}:{}", d.full_name(), d.path.file_name().unwrap().to_string_lossy(), d.line + 1)).collect()
+    }
+
+    const BASE: &str = r#"<?php
+namespace App\Controller;
+
+use Psr\Http\Message\ResponseInterface;
+
+class BaseController extends AbstractController
+{
+    protected $request;
+
+    /**
+     * Returns an error response.
+     *
+     * @param string $msg
+     * @param int $error
+     * @param array $data
+     * @return \Psr\Http\Message\ResponseInterface
+     */
+    public function error($msg = '', $error = 400, array $data = []): ResponseInterface { return $this->json([]); }
+
+    public function getRequest(): Request
+    {
+        return $this->request;
+    }
+}
+"#;
+
+    fn php_world() -> World {
+        world(
+            "php",
+            &[
+                ("app/BaseController.php", BASE),
+                ("app/AbstractController.php", "<?php\nabstract class AbstractController\n{\n    /** The signed in user. */\n    public function getUserId(): int\n    {\n        return 1;\n    }\n}\n"),
+                ("app/Request.php", "<?php\nclass Request\n{\n    public function all(): array\n    {\n        return [];\n    }\n}\n"),
+                ("app/Logger.php", "<?php\nclass Logger\n{\n    public function error($message)\n    {\n    }\n}\n"),
+                ("app/ToUseRedPacketService.php", "<?php\nclass ToUseRedPacketService\n{\n    public function activityPage($tpl, $uid, $language, $all)\n    {\n    }\n}\n"),
+            ],
+        )
+    }
+
+    const HIT: &str = "<?php\nclass RedController extends BaseController\n{\n    public function hit()\n    {\n        $request = $this->getRequest();\n        $uid = $this->getUserId() ?? 0;\n        if (!$uid) {\n            return $this->error('x');\n        }\n        $data = (new ToUseRedPacketService())->activityPage($uid, $request->all());\n        return $request->all();\n    }\n}\n";
+
+    #[test]
+    fn this_method_goes_to_the_parent_class_and_not_to_a_method_of_another_class() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("$this->error(", "$this->er‸ror(")).unwrap();
+        assert_eq!(names(&f), ["BaseController::error@BaseController.php:18"], "{:?}", names(&f));
+        let d = &f.defs[0];
+        assert_eq!(d.kind, DefKind::Method);
+        assert_eq!(d.signature, "public function error($msg = '', $error = 400, array $data = []): ResponseInterface");
+        assert_eq!(f.word, "error");
+    }
+
+    #[test]
+    fn the_comment_above_a_method_is_its_doc() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("$this->error(", "$this->er‸ror(")).unwrap();
+        let (text, tags) = parse_doc(&f.defs[0].doc);
+        assert_eq!(text, "Returns an error response.");
+        assert_eq!(tags[0], ("param".to_string(), "string $msg".to_string()));
+        assert_eq!(tags[3].0, "return");
+    }
+
+    #[test]
+    fn a_call_on_a_variable_follows_the_return_type_of_the_method_that_made_it() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("return $request->all();", "return $request->a‸ll();")).unwrap();
+        assert_eq!(names(&f), ["Request::all@Request.php:4"]);
+    }
+
+    #[test]
+    fn a_call_on_a_new_object_in_parentheses_goes_to_its_class() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("->activityPage(", "->activity‸Page(")).unwrap();
+        assert_eq!(names(&f), ["ToUseRedPacketService::activityPage@ToUseRedPacketService.php:4"]);
+    }
+
+    #[test]
+    fn a_class_after_new_goes_to_the_class() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("new ToUse", "new ‸ToUse")).unwrap();
+        assert_eq!(f.defs[0].kind, DefKind::Class);
+        assert_eq!(names(&f), ["ToUseRedPacketService@ToUseRedPacketService.php:2"]);
+    }
+
+    #[test]
+    fn a_variable_goes_to_where_it_is_first_written() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("return $request->all();", "return $req‸uest->all();")).unwrap();
+        assert_eq!(f.defs[0].kind, DefKind::Variable);
+        assert_eq!(f.defs[0].line, 5);
+        assert_eq!(f.defs[0].signature, "$request = $this->getRequest()");
+        assert_eq!((f.defs[0].col, f.word.as_str()), (8, "$request"));
+    }
+
+    #[test]
+    fn a_receiver_of_unknown_type_lists_every_member_of_that_name() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("$this->error('x')", "$mystery->er‸ror('x')")).unwrap();
+        let mut got = names(&f);
+        got.sort();
+        assert_eq!(got, ["BaseController::error@BaseController.php:18", "Logger::error@Logger.php:4"]);
+        assert!(f.guess, "the list says it is by name");
+        let f = at(&w, "app/RedController.php", &HIT.replace("$this->error('x')", "$this->er‸ror('x')")).unwrap();
+        assert!(!f.guess);
+    }
+
+    #[test]
+    fn a_receiver_of_a_known_outside_type_is_not_matched_by_name() {
+        let w = php_world();
+        // `Vendor` is not in the project: its `error` is none of the project's
+        let src = "<?php\nfunction f()\n{\n    $v = new Vendor();\n    $v->er‸ror();\n}\n";
+        assert!(at(&w, "app/x.php", src).is_none());
+        let rs = world("rs-vec", &[("src/lib.rs", "pub struct Repo {}\nimpl Repo {\n    pub fn push(&self) {}\n}\n")]);
+        let main = "fn f() {\n    let v: Vec<u8> = Vec::new();\n    v.pu‸sh(1);\n}\n";
+        assert!(at(&rs, "src/main.rs", main).is_none(), "a Vec is not a Repo");
+    }
+
+    #[test]
+    fn a_trait_method_is_found_for_a_type_that_implements_the_trait() {
+        let lib = "pub trait Show {\n    fn show(&self) -> String {\n        String::new()\n    }\n}\n\npub struct Point {}\n\nimpl Show for Point {}\n";
+        let w = world("rs-impl", &[("src/lib.rs", lib)]);
+        let main = "fn f(p: Point) {\n    p.sh‸ow();\n}\n";
+        let f = at(&w, "src/main.rs", main).unwrap();
+        assert_eq!(names(&f), ["Show::show@lib.rs:2"]);
+        assert!(!f.guess);
+        // the impl is not a place to go to: `Point` is the struct
+        let f = at(&w, "src/main.rs", "fn f(p: ‸Point) {}\n").unwrap();
+        assert_eq!((f.defs.len(), f.defs[0].kind), (1, DefKind::Struct));
+    }
+
+    #[test]
+    fn a_pattern_is_not_a_variable() {
+        let w = world("rs-pattern", &[("src/lib.rs", "")]);
+        let src = "fn f(x: Option<u8>) {\n    let So‸me(n) = x else { return };\n}\n";
+        assert!(at(&w, "src/main.rs", src).is_none());
+        let src = "fn f(x: Option<u8>) {\n    let Some(n) = x else { return };\n    println!(\"{}\", ‸n);\n}\n";
+        assert_eq!(at(&w, "src/main.rs", src).unwrap().defs[0].kind, DefKind::Variable);
+    }
+
+    #[test]
+    fn a_property_goes_to_its_declaration_with_the_column_after_the_dollar() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("$this->error('x')", "$this->req‸uest")).unwrap();
+        let d = &f.defs[0];
+        assert_eq!((d.kind, d.name.as_str(), d.line, d.col), (DefKind::Property, "request", 7, 15));
+    }
+
+    #[test]
+    fn the_name_in_a_declaration_is_its_own_definition() {
+        let w = php_world();
+        let f = at(&w, "app/BaseController.php", &BASE.replace("function getRequest", "function get‸Request")).unwrap();
+        assert_eq!(names(&f), ["BaseController::getRequest@BaseController.php:20"]);
+    }
+
+    #[test]
+    fn this_goes_to_the_class_and_keywords_and_strings_to_nothing() {
+        let w = php_world();
+        let f = at(&w, "app/RedController.php", &HIT.replace("$this->error('x')", "$th‸is->error('x')")).unwrap();
+        assert_eq!(names(&f), ["RedController@RedController.php:2"]);
+        assert!(at(&w, "app/RedController.php", &HIT.replace("return $this->error('x');", "ret‸urn $this->error('x');")).is_none());
+        assert!(at(&w, "app/RedController.php", &HIT.replace("error('x')", "error('‸x')")).is_none());
+        assert!(at(&w, "app/RedController.php", &HIT.replace("?? 0", "?? ‸0")).is_none());
+    }
+
+    #[test]
+    fn traits_used_in_a_class_body_are_bases_of_it() {
+        let w = world("php-trait", &[("a/Greets.php", "<?php\ntrait Greets\n{\n    public function hello() {}\n}\n"), ("a/Person.php", "<?php\nclass Person\n{\n    use Greets;\n}\n")]);
+        let f = at(&w, "a/Main.php", "<?php\nclass Main extends Person\n{\n    function run() { $this->he‸llo(); }\n}\n").unwrap();
+        assert_eq!(names(&f), ["Greets::hello@Greets.php:4"]);
+    }
+
+    const RS: &str = r#"pub struct Editor {
+    pub name: String,
+    cursor: Cursor,
+}
+
+pub struct Cursor {
+    pub at: usize,
+}
+
+const MAX: usize = 3;
+
+impl Editor {
+    /// A new editor.
+    pub fn new() -> Self {
+        Editor { name: String::new(), cursor: Cursor { at: 0 } }
+    }
+
+    /// Moves the cursor.
+    pub fn go(&mut self, to: usize) -> Cursor {
+        Cursor { at: to }
+    }
+}
+
+impl Cursor {
+    pub fn reset(&mut self) {}
+}
+"#;
+
+    const MAIN: &str = "fn main() {\n    let mut e = Editor::new();\n    e.go(MAX).reset();\n}\n";
+
+    #[test]
+    fn rust_paths_methods_fields_and_constants() {
+        let w = world("rust", &[("src/lib.rs", RS)]);
+        let f = at(&w, "src/main.rs", &MAIN.replace("Editor::new()", "Editor::ne‸w()")).unwrap();
+        assert_eq!(names(&f), ["Editor::new@lib.rs:14"]);
+        assert_eq!(f.defs[0].doc, "A new editor.");
+        let f = at(&w, "src/main.rs", &MAIN.replace("e.go(MAX)", "e.go(MA‸X)")).unwrap();
+        assert_eq!((f.defs[0].kind, f.defs[0].line), (DefKind::Constant, 9));
+        let f = at(&w, "src/main.rs", &MAIN.replace("= Editor::new()", "= Ed‸itor::new()")).unwrap();
+        assert_eq!((f.defs[0].kind, f.defs[0].line), (DefKind::Struct, 0));
+    }
+
+    #[test]
+    fn rust_chain_through_self_and_a_returned_type() {
+        let w = world("rust-chain", &[("src/lib.rs", RS)]);
+        // `Editor::new()` is a `Self`, `go` returns a `Cursor`, which has `reset`
+        let f = at(&w, "src/main.rs", &MAIN.replace(".reset()", ".re‸set()")).unwrap();
+        assert_eq!(names(&f), ["Cursor::reset@lib.rs:25"]);
+        let f = at(&w, "src/main.rs", &MAIN.replace("e.go(", "e.‸go(")).unwrap();
+        assert_eq!(names(&f), ["Editor::go@lib.rs:19"]);
+    }
+
+    #[test]
+    fn rust_struct_fields_are_properties() {
+        let w = world("rust-field", &[("src/lib.rs", RS)]);
+        let f = at(&w, "src/main.rs", &MAIN.replace("e.go(MAX).reset();", "e.cur‸sor;")).unwrap();
+        assert_eq!((f.defs[0].kind, f.defs[0].container.as_deref(), f.defs[0].line), (DefKind::Property, Some("Editor"), 2));
+    }
+
+    #[test]
+    fn python_methods_of_a_base_class_and_attributes_made_in_init() {
+        let src = "class Base:\n    limit = 3\n\n    def run(self):\n        \"\"\"Runs it.\"\"\"\n\n\nclass Job(Base):\n    def __init__(self):\n        self.name = 'x'\n\n    def start(self):\n        self.run()\n        return self.name\n";
+        let w = world("py", &[("job.py", src)]);
+        let f = at(&w, "job.py", &src.replace("self.run()", "self.ru‸n()")).unwrap();
+        assert_eq!(names(&f), ["Base.run@job.py:4"]);
+        assert_eq!(f.defs[0].doc, "Runs it.");
+        let f = at(&w, "job.py", &src.replace("return self.name", "return self.na‸me")).unwrap();
+        assert_eq!((f.defs[0].kind, f.defs[0].line), (DefKind::Property, 9));
+        let f = at(&w, "job.py", &src.replace("self.run()", "self.li‸mit")).unwrap();
+        assert_eq!((f.defs[0].kind, f.defs[0].container.as_deref()), (DefKind::Property, Some("Base")));
+    }
+
+    #[test]
+    fn typescript_property_types_lead_through_a_chain() {
+        let store = "export class Store {\n  dispatch(action: string): void {\n  }\n}\n";
+        let app = "import { Store } from './store';\n\nexport class App {\n  private store: Store;\n\n  run() {\n    this.store.dispatch('go');\n  }\n}\n";
+        let w = world("ts", &[("store.ts", store), ("app.ts", app)]);
+        let f = at(&w, "app.ts", &app.replace(".dispatch(", ".dis‸patch(")).unwrap();
+        assert_eq!(names(&f), ["Store.dispatch@store.ts:2"]);
+    }
+
+    #[test]
+    fn a_typed_parameter_gives_the_type_of_a_variable() {
+        let src = "class A {\n    function f(Request $r) {\n        $r->all();\n    }\n}\n";
+        let w = world("param", &[("Request.php", "<?php\nclass Request\n{\n    function all() {}\n}\n")]);
+        let f = at(&w, "A.php", &format!("<?php\n{}", src.replace("$r->all()", "$r->a‸ll()"))).unwrap();
+        assert_eq!(names(&f), ["Request::all@Request.php:4"]);
+    }
+
+    #[test]
+    fn open_files_win_over_the_disk() {
+        let w = world("live", &[("a.py", "def old():\n    pass\n")]);
+        // the editor has the file with another function: the one on disk is not offered
+        let f = at(&w, "a.py", "def fresh():\n    pass\n\nfre‸sh()\n").unwrap();
+        assert_eq!(names(&f), ["fresh@a.py:1"]);
+        assert!(at(&w, "a.py", "def fresh():\n    pass\n\nol‸d()\n").is_none());
+    }
+
+    #[test]
+    fn signatures_that_span_lines_are_put_on_one() {
+        let src = "<?php\nclass A\n{\n    public function make(\n        string $a,\n        int $b = 2,\n    ): static\n    {\n        return $this;\n    }\n}\n";
+        let a = analyze(src, Lang::Php);
+        let defs = file_defs(Path::new("A.php"), src, Lang::Php, &a.symbols);
+        let m = defs.iter().find(|d| d.name == "make").unwrap();
+        assert_eq!(m.signature, "public function make(string $a, int $b = 2): static");
+    }
+
+    #[test]
+    fn bases_of_types_in_each_language() {
+        let check = |lang, src: &str, want: &[&str]| {
+            let a = analyze(src, lang);
+            let defs = file_defs(Path::new("x"), src, lang, &a.symbols);
+            assert_eq!(defs[0].bases, want, "{src}");
+        };
+        check(Lang::Php, "<?php\nclass A extends \\App\\B implements C, D\n{\n}\n", &["B", "C", "D"]);
+        check(Lang::Python, "class A(B, metaclass=M):\n    pass\n", &["B"]);
+        check(Lang::Rust, "trait A: B + C {\n    fn f(&self);\n}\n", &["B", "C"]);
+        check(Lang::Java, "class A extends B<T> implements C {\n}\n", &["B", "C"]);
+        check(Lang::CLike, "class A : B, C {\n}\n", &["B", "C"]);
+    }
+
+    #[test]
+    fn index_keeps_what_has_not_changed_and_rereads_what_has() {
+        let w = world("reuse", &[("a.py", "def one():\n    pass\n"), ("b.py", "def two():\n    pass\n")]);
+        let again = Index::build(&w.index, std::slice::from_ref(&w.root), &AtomicBool::new(false));
+        assert_eq!(again.file_count(), 2);
+        assert!(Arc::ptr_eq(&w.index.named("one")[0], &again.named("one")[0]), "the unchanged file is not read again");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(w.root.join("a.py"), "def one_more():\n    pass\n\n\ndef another():\n    pass\n").unwrap();
+        let after = Index::build(&again, std::slice::from_ref(&w.root), &AtomicBool::new(false));
+        assert!(after.named("one").is_empty());
+        assert_eq!(after.named("another").len(), 1);
+        assert!(Arc::ptr_eq(&again.named("two")[0], &after.named("two")[0]));
+    }
+
+    #[test]
+    fn a_cancelled_build_stops() {
+        let w = world("cancel", &[("a.py", "def one():\n    pass\n")]);
+        let stop = AtomicBool::new(true);
+        assert_eq!(Index::build(&Index::default(), std::slice::from_ref(&w.root), &stop).file_count(), 0);
+    }
+
+    #[test]
+    fn the_word_under_a_place() {
+        let t = "a $this->name_2 + 計算(x)";
+        let at = |i: usize| word_at(t, i).map(|(s, e)| &t[s..e]);
+        assert_eq!(at(3), Some("$this"));
+        assert_eq!(at(9), Some("name_2"));
+        assert_eq!(at(15), Some("name_2"), "a place at the end of a word is in it");
+        assert_eq!(at(17), None, "between words and signs");
+        assert_eq!(at(t.find('計').unwrap()), Some("計算"));
+    }
+}
+
+// ---------------------------------------------------------------- definitions in the real editor
+
+mod follow_ui_tests {
+    use super::*;
+
+    /// The editor in an egui context of its own, run frame by frame like the window does.
+    pub(super) struct Rig {
+        pub(super) cv: CodeView,
+        ctx: egui::Context,
+        p: Palette,
+        t: f64,
+        dir: PathBuf,
+    }
+
+    pub(super) fn keys(key: Key, mods: Modifiers) -> Vec<egui::Event> {
+        [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }).to_vec()
+    }
+
+    impl Rig {
+        pub(super) fn new(name: &str, files: &[(&str, &str)], open: &str) -> Rig {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let dir = scratch(&format!("{name}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            for (file, text) in files {
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+            let mut cv = CodeView::default();
+            cv.open(&dir.join(open));
+            let mut rig = Rig { cv, ctx: egui::Context::default(), p: crate::theme::palette(true), t: 0.0, dir };
+            // the project is read in the background: frames until it is in
+            for _ in 0..800 {
+                rig.frame(0.02, vec![], Modifiers::NONE);
+                if rig.cv.defs.settled() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(rig.cv.defs.settled(), "the index never finished");
+            rig.frame(0.02, vec![], Modifiers::NONE);
+            rig
+        }
+
+        pub(super) fn frame(&mut self, dt: f64, events: Vec<egui::Event>, mods: Modifiers) {
+            self.t += dt;
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+            let mut events = events;
+            events.insert(0, egui::Event::ModifiersChanged(mods));
+            let mut input = egui::RawInput { events, time: Some(self.t), screen_rect: Some(screen), ..Default::default() };
+            input.focused = true;
+            let roots = [self.dir.clone()];
+            let (cv, p) = (&mut self.cv, &self.p);
+            let mut out = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| cv.editor(ui, &roots, p));
+            });
+            out.textures_delta.clear();
+        }
+
+        /// Moves the pointer along the row of `line` (from 0) until it is on the word that starts at `byte`. The rows are
+        /// about 20 high, but a blank line or a lone brace is a little different, so the height is tried around.
+        pub(super) fn point_at(&mut self, line: usize, byte: usize) -> egui::Pos2 {
+            let mut seen = Vec::new();
+            for dy in [0.0, 6.0, 12.0, -6.0, 18.0, -12.0] {
+                let y = 45.0 + 20.0 * line as f32 + dy;
+                for x in (40..700).step_by(3) {
+                    let pos = egui::pos2(x as f32, y);
+                    self.frame(0.02, vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+                    if self.cv.track.hovered_start() == Some(byte) {
+                        return pos;
+                    }
+                    if let Some(s) = self.cv.track.hovered_start() {
+                        if !seen.contains(&s) {
+                            seen.push(s);
+                        }
+                    }
+                }
+            }
+            panic!("the pointer was never on the word at byte {byte}; it was on the words at {seen:?}");
+        }
+
+        pub(super) fn click(&mut self, pos: egui::Pos2, mods: Modifiers) {
+            let btn = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: mods };
+            self.frame(0.02, vec![egui::Event::PointerMoved(pos)], mods);
+            self.frame(0.02, vec![btn(true)], mods);
+            self.frame(0.02, vec![btn(false)], mods);
+        }
+
+        pub(super) fn front(&self) -> String {
+            self.cv.tabs[self.cv.active].name()
+        }
+    }
+
+    const LIB: &str = "<?php\nclass Base\n{\n    /** Says hi. */\n    public function hello($who) {}\n}\n";
+    const MAIN: &str = "<?php\nclass Main extends Base\n{\n    public function run()\n    {\n        $this->hello('x');\n    }\n}\n";
+
+    fn at_hello(text: &str) -> usize {
+        text.find("hello").unwrap()
+    }
+
+    #[test]
+    fn resting_on_a_name_shows_its_card_and_cmd_click_goes_to_it() {
+        let mut r = Rig::new("ui-go", &[("lib.php", LIB), ("main.php", MAIN)], "main.php");
+        let pos = r.point_at(5, at_hello(MAIN));
+        assert_eq!(r.cv.track.card_names(), None, "the card waits for the pointer to rest");
+        for _ in 0..3 {
+            r.frame(0.2, vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+        }
+        assert_eq!(r.cv.track.card_names(), Some(vec!["Base::hello".to_string()]));
+        // a plain click stays in the file
+        r.click(pos, Modifiers::NONE);
+        assert_eq!(r.front(), "main.php");
+        r.click(pos, Modifiers::COMMAND);
+        assert_eq!(r.front(), "lib.php");
+        let want = LIB[..at_hello(LIB)].chars().count();
+        assert_eq!(r.cv.cursor_target(), Some((want, want)), "the caret goes to the name");
+        assert_eq!(r.cv.track.back.len(), 1);
+        // and back to where it came from
+        r.cv.step_history(false);
+        assert_eq!(r.front(), "main.php");
+        assert!(r.cv.track.back.is_empty() && r.cv.track.fwd.len() == 1);
+        r.cv.step_history(true);
+        assert_eq!(r.front(), "lib.php");
+    }
+
+    #[test]
+    fn f12_goes_to_the_declaration_of_the_name_at_the_caret() {
+        let mut r = Rig::new("ui-f12", &[("lib.php", LIB), ("main.php", MAIN)], "main.php");
+        let pos = r.point_at(5, at_hello(MAIN));
+        r.click(pos, Modifiers::NONE);
+        r.frame(0.02, keys(Key::F12, Modifiers::NONE), Modifiers::NONE);
+        r.frame(0.02, vec![], Modifiers::NONE);
+        assert_eq!(r.front(), "lib.php");
+    }
+
+    #[test]
+    fn a_name_with_several_declarations_opens_a_list_to_pick_from() {
+        let other = "<?php\nclass Other\n{\n    public function hello() {}\n}\n";
+        let main = "<?php\nfunction run($mystery)\n{\n    $mystery->hello();\n}\n";
+        let mut r = Rig::new("ui-list", &[("lib.php", LIB), ("other.php", other), ("main.php", main)], "main.php");
+        let pos = r.point_at(3, at_hello(main));
+        r.click(pos, Modifiers::COMMAND);
+        let (names, sel) = r.cv.track.peek_names().expect("a list");
+        assert_eq!((names.len(), sel), (2, 0), "{names:?}");
+        assert_eq!(r.front(), "main.php", "nothing opens before a pick");
+        r.frame(0.02, keys(Key::ArrowDown, Modifiers::NONE), Modifiers::NONE);
+        assert_eq!(r.cv.track.peek_names().unwrap().1, 1);
+        r.frame(0.02, keys(Key::Enter, Modifiers::NONE), Modifiers::NONE);
+        assert!(r.cv.track.peek_names().is_none());
+        // the list is in file order: Base (lib.php) first, Other second
+        assert_eq!(r.front(), if names[1].starts_with("Other") { "other.php" } else { "lib.php" });
+    }
+
+    #[test]
+    fn escape_closes_the_list_without_going() {
+        let other = "<?php\nclass Other\n{\n    public function hello() {}\n}\n";
+        let main = "<?php\nfunction run($mystery)\n{\n    $mystery->hello();\n}\n";
+        let mut r = Rig::new("ui-esc", &[("lib.php", LIB), ("other.php", other), ("main.php", main)], "main.php");
+        let pos = r.point_at(3, at_hello(main));
+        r.click(pos, Modifiers::COMMAND);
+        assert!(r.cv.track.peek_names().is_some());
+        r.frame(0.02, keys(Key::Escape, Modifiers::NONE), Modifiers::NONE);
+        assert!(r.cv.track.peek_names().is_none());
+        assert_eq!(r.front(), "main.php");
+    }
+
+    #[test]
+    fn cmd_click_on_the_declaration_itself_looks_for_its_uses() {
+        let mut r = Rig::new("ui-usages", &[("lib.php", LIB), ("main.php", MAIN)], "lib.php");
+        let pos = r.point_at(4, at_hello(LIB) - LIB[..at_hello(LIB)].rfind('\n').map_or(0, |_| 0));
+        r.click(pos, Modifiers::COMMAND);
+        assert!(r.cv.search_open());
+        assert_eq!(r.cv.search.q.text, "hello");
+        assert!(r.cv.search.q.word);
+        assert_eq!(r.front(), "lib.php");
+    }
+
+    #[test]
+    fn a_name_nothing_declares_is_said_so() {
+        let main = "<?php\nfunction run()\n{\n    nothing_declares_this();\n}\n";
+        let mut r = Rig::new("ui-missing", &[("main.php", main)], "main.php");
+        let pos = r.point_at(3, main.find("nothing").unwrap());
+        r.click(pos, Modifiers::NONE);
+        r.frame(0.02, keys(Key::F12, Modifiers::NONE), Modifiers::NONE);
+        assert!(r.cv.notice.as_deref().is_some_and(|n| n.contains("nothing_declares_this")), "{:?}", r.cv.notice);
+        assert_eq!(r.front(), "main.php");
+    }
+
+    #[test]
+    fn card_tag_lines_split_into_code_and_text() {
+        assert_eq!(tag_parts("param", "string $msg The message"), ("string $msg".to_string(), "The message".to_string()));
+        assert_eq!(tag_parts("param", "$msg The message"), ("$msg".to_string(), "The message".to_string()));
+        assert_eq!(tag_parts("return", "\\Psr\\ResponseInterface the response"), ("\\Psr\\ResponseInterface".to_string(), "the response".to_string()));
+        assert_eq!(tag_parts("deprecated", "use other"), (String::new(), "use other".to_string()));
+    }
+}
+
+// ---------------------------------------------------------------- what the language offers
+
+mod builtin_tests {
+    use super::*;
+
+    /// The entries for the word at the `‸` of `marked`, a file called `file`.
+    fn tip(file: &str, marked: &str) -> Option<Vec<&'static str>> {
+        let caret = marked.find('‸').expect("a mark");
+        let text = marked.replace('‸', "");
+        let path = PathBuf::from(file);
+        let lang = Lang::of(&path);
+        let a = analyze(&text, lang);
+        let here = Here::new(&path, &text, lang, &a.symbols);
+        builtin_at(&here, caret, run_kind_at(&a.runs, caret)).map(|v| v.into_iter().map(|b| b.display).collect())
+    }
+
+    #[test]
+    fn php_functions_with_their_signature_and_description() {
+        let path = PathBuf::from("a.php");
+        let text = "<?php\nif (is_array($value) && !empty($value)) {}\n";
+        let a = analyze(text, Lang::Php);
+        let here = Here::new(&path, text, Lang::Php, &a.symbols);
+        let at = text.find("is_array").unwrap() + 2;
+        let found = builtin_at(&here, at, run_kind_at(&a.runs, at)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].signature, "is_array( mixed $value ): bool");
+        assert_eq!(found[0].doc, "Finds whether a variable is an array");
+        // `empty` is a keyword to the colouring, and still a name with a card
+        assert_eq!(tip("a.php", "<?php\nif (!em‸pty($v)) {}\n"), Some(vec!["empty"]));
+        assert_eq!(tip("a.php", "<?php\narray_ma‸p(fn($x) => $x, $a);\n"), Some(vec!["array_map"]));
+    }
+
+    #[test]
+    fn variables_strings_comments_and_unknown_words_have_no_card() {
+        assert_eq!(tip("a.php", "<?php\n$cou‸nt = 1;\n"), None);
+        assert_eq!(tip("a.php", "<?php\n$a = 'is_ar‸ray';\n"), None);
+        assert_eq!(tip("a.php", "<?php\n// is_ar‸ray\n"), None);
+        assert_eq!(tip("a.php", "<?php\nmy_own_fun‸ction();\n"), None);
+        assert_eq!(tip("notes.md", "is_ar‸ray\n"), None, "a file of prose has no table");
+    }
+
+    #[test]
+    fn javascript_methods_by_owner_and_namespaces_by_name() {
+        assert_eq!(tip("a.js", "Math.ma‸x(1, 2);\n"), Some(vec!["Math.max"]));
+        assert_eq!(tip("a.ts", "console.lo‸g(1);\n"), Some(vec!["console.log"]));
+        assert_eq!(tip("a.js", "items.ma‸p(x => x);\n"), Some(vec!["Array.map"]));
+        // a value of unknown type: every owner that has the method
+        let mut got = tip("a.js", "items.inc‸ludes('a');\n").unwrap();
+        got.sort();
+        assert_eq!(got, ["Array.includes", "String.includes"]);
+        // a namespace is reached by its name only
+        assert_eq!(tip("a.js", "foo.ma‸x(1);\n"), None);
+        assert_eq!(tip("a.js", "parseI‸nt('1');\n"), Some(vec!["parseInt"]));
+    }
+
+    #[test]
+    fn python_builtins_modules_and_string_methods() {
+        assert_eq!(tip("a.py", "n = le‸n(x)\n"), Some(vec!["len"]));
+        assert_eq!(tip("a.py", "p = os.path.jo‸in(a, b)\n"), Some(vec!["os.path.join"]));
+        assert_eq!(tip("a.py", "s = ', '.jo‸in(x)\n"), Some(vec!["str.join"]));
+        assert_eq!(tip("a.py", "d.ite‸ms()\n"), Some(vec!["dict.items"]));
+    }
+
+    #[test]
+    fn rust_macros_and_methods() {
+        assert_eq!(tip("a.rs", "fn f() { printl‸n!(\"x\"); }\n"), Some(vec!["println!"]));
+        assert_eq!(tip("a.rs", "fn f() { v.pu‸sh(1); }\n"), Some(vec!["Vec::push", "String::push"]), "the type of v is not known: both are offered");
+        assert_eq!(tip("a.rs", "fn f() { let s = String::ne‸w(); }\n"), Some(vec!["String::new"]));
+        assert_eq!(tip("a.rs", "fn f() { x.unw‸rap(); }\n"), Some(vec!["Option::unwrap", "Result::unwrap"]));
+        // the word without its `!` is not the macro
+        assert_eq!(tip("a.rs", "fn f() { let vec‸ = 1; }\n"), None);
+    }
+
+    #[test]
+    fn java_go_and_c() {
+        assert_eq!(tip("A.java", "class A { void f() { System.out.print‸ln(1); } }\n"), Some(vec!["System.out.println"]));
+        assert_eq!(tip("A.java", "class A { int f(String s) { return s.len‸gth(); } }\n"), Some(vec!["String.length"]));
+        assert_eq!(tip("a.go", "func f() { fmt.Print‸ln(1) }\n"), Some(vec!["fmt.Println"]));
+        assert_eq!(tip("a.go", "func f() { n := le‸n(x) }\n"), Some(vec!["len"]));
+        assert_eq!(tip("a.c", "int main() { prin‸tf(\"x\"); }\n"), Some(vec!["printf"]));
+        assert_eq!(tip("a.cpp", "void f() { v.push_‸back(1); }\n"), Some(vec!["vector::push_back"]));
+    }
+
+    #[test]
+    fn every_table_line_is_complete_and_names_are_not_listed_twice() {
+        for (id, table) in tables() {
+            let all: Vec<&Builtin> = table.values().flatten().collect();
+            assert!(all.len() >= 50, "{id} has only {} entries", all.len());
+            let mut seen = HashSet::new();
+            for b in all {
+                assert!(!b.signature.trim().is_empty() && !b.doc.trim().is_empty(), "{id}: {} is incomplete", b.display);
+                assert!(b.signature.contains(b.name), "{id}: the signature of {} does not name it: {}", b.display, b.signature);
+                assert!(!b.namespace || !b.owner.is_empty(), "{id}: {} is a namespace entry with no owner", b.display);
+                assert!(seen.insert(b.display), "{id}: {} is listed twice", b.display);
+            }
+        }
+        assert_eq!(tables().len(), 7);
+    }
+}
+
+mod builtin_ui_tests {
+    use super::*;
+
+    impl follow_ui_tests::Rig {
+        pub(super) fn hover_and_rest(&mut self, line: usize, byte: usize) {
+            let pos = self.point_at(line, byte);
+            for _ in 0..3 {
+                self.frame(0.2, vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+            }
+        }
+    }
+
+    #[test]
+    fn resting_on_a_php_function_shows_its_description_and_signature() {
+        let main = "<?php\nfunction f($v)\n{\n    return is_array($v);\n}\n";
+        let mut r = follow_ui_tests::Rig::new("ui-builtin", &[("main.php", main)], "main.php");
+        r.hover_and_rest(3, main.find("is_array").unwrap());
+        assert_eq!(r.cv.track.card_names(), Some(vec!["is_array".to_string()]));
+        assert!(r.cv.track.card_is_builtin());
+    }
+
+    #[test]
+    fn what_the_project_declares_comes_before_the_language() {
+        let main = "<?php\nfunction trim($v)\n{\n    return $v;\n}\n\nfunction g()\n{\n    return trim(' x');\n}\n";
+        let mut r = follow_ui_tests::Rig::new("ui-shadow", &[("main.php", main)], "main.php");
+        r.hover_and_rest(8, main.rfind("trim").unwrap());
+        assert_eq!(r.cv.track.card_names(), Some(vec!["trim".to_string()]));
+        assert!(!r.cv.track.card_is_builtin(), "the project's own trim");
+    }
+
+    #[test]
+    fn f12_on_a_builtin_says_there_is_no_source() {
+        let main = "<?php\nfunction f($v)\n{\n    return is_array($v);\n}\n";
+        let mut r = follow_ui_tests::Rig::new("ui-builtin-f12", &[("main.php", main)], "main.php");
+        let pos = r.point_at(3, main.find("is_array").unwrap());
+        r.click(pos, Modifiers::NONE);
+        r.frame(0.02, follow_ui_tests::keys(Key::F12, Modifiers::NONE), Modifiers::NONE);
+        assert!(r.cv.notice.as_deref().is_some_and(|n| n.contains("is_array") && n.contains("built")), "{:?}", r.cv.notice);
+    }
+
+    #[test]
+    fn cmd_click_on_a_builtin_stays_where_it_is() {
+        let main = "<?php\nfunction f($v)\n{\n    return is_array($v);\n}\n";
+        let mut r = follow_ui_tests::Rig::new("ui-builtin-click", &[("main.php", main)], "main.php");
+        let pos = r.point_at(3, main.find("is_array").unwrap());
+        r.click(pos, Modifiers::COMMAND);
+        assert_eq!(r.front(), "main.php");
+        assert!(r.cv.track.back.is_empty());
+    }
+}

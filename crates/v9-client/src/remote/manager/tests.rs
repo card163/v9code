@@ -1,0 +1,264 @@
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::model::{Connection, Item, Project, RemoteRef};
+use crate::remote::tests::{relay, Relay};
+
+fn link(relay: &Relay, id: &str, name: &str, me: &Identity) -> Link {
+    Link { base: relay.base.clone(), token: format!("tok-{id}"), me: me.clone(), device: id.into(), name: name.into(), repaint: Arc::new(|| {}) }
+}
+
+fn thread(id: &str, title: &str, items: Vec<Item>) -> Thread {
+    let mut t = Thread::default();
+    (t.id, t.title, t.connection, t.items) = (id.into(), title.into(), "c".into(), items);
+    t
+}
+
+/// The controlled computer's state: two conversations, a start page, a project, a connection.
+fn host_state() -> State {
+    let mut s = State::default();
+    s.connections.push(Connection { id: "c".into(), name: "Claude".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+    s.projects.push(Project { id: "p".into(), name: "api".into(), path: "/work/api".into(), pinned: false, ..Default::default() });
+    let mut first = thread("t1", "Fix the cache", vec![Item::User("fix it".into()), Item::Agent("on it".into())]);
+    first.project = Some("p".into());
+    first.live = true;
+    let mut second = thread("t2", "Write docs", vec![Item::User("docs".into())]);
+    second.busy = true;
+    let mut start = thread("t3", "", vec![]);
+    start.start = true;
+    s.threads = vec![first, second, start];
+    s
+}
+
+struct Pair {
+    host: Manager,
+    viewer: Manager,
+    host_state: State,
+    viewer_state: State,
+}
+
+/// A controlling window (`viewer_state`) and a controlled one (`host_state`), connected through a relay.
+fn pair() -> (Relay, Pair) {
+    let relay = relay();
+    let (a, b) = (Identity::generate(), Identity::generate());
+    let (view_link, host_link) = (link(&relay, "dev-a", "MacBook", &a), link(&relay, "dev-b", "Office PC", &b));
+    let mut viewer_state = State::default();
+    viewer_state.threads.push(thread("mine", "My own thread", vec![Item::User("local".into())]));
+    viewer_state.selected = Some("mine".into());
+    let mut p = Pair { host: Manager::default(), viewer: Manager::default(), host_state: host_state(), viewer_state };
+    p.viewer.open_viewer(&view_link, Peer { id: "dev-b".into(), name: "Office PC".into(), key: b.public_bytes() }, "t1", &mut p.viewer_state).unwrap();
+    p.host.open_host(&host_link, Peer { id: "dev-a".into(), name: "MacBook".into(), key: a.public_bytes() }, "t1");
+    (relay, p)
+}
+
+impl Pair {
+    /// One frame of each window; the commands the host would carry out.
+    fn tick(&mut self) -> Vec<HostCmd> {
+        self.viewer.tick_viewers(&mut self.viewer_state);
+        let cmds = self.host.tick_hosts(&self.host_state);
+        std::thread::sleep(Duration::from_millis(4));
+        cmds
+    }
+
+    /// Ticks until `done`; every command seen on the way is returned.
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Pair) -> bool) -> Vec<HostCmd> {
+        let mut all = Vec::new();
+        let limit = Instant::now() + Duration::from_secs(8);
+        while !done(self) {
+            assert!(Instant::now() < limit, "timed out waiting for: {what}");
+            all.extend(self.tick());
+        }
+        all
+    }
+
+    fn mirror(&self, thread: &str) -> Option<&Thread> {
+        self.viewer_state.thread(&mirror_id("dev-b", thread))
+    }
+}
+
+#[test]
+fn the_viewer_lists_the_hosts_own_threads_as_copies() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some() && p.mirror("t2").is_some());
+    assert_eq!(p.viewer.viewers()[0].status, Status::Live);
+    assert_eq!(p.host.hosts()[0].status, Status::Live);
+
+    let first = p.mirror("t1").unwrap();
+    assert_eq!(first.title, "Fix the cache");
+    assert_eq!(first.remote, Some(RemoteRef { device: "dev-b".into(), thread: "t1".into() }));
+    assert!(first.live && !first.busy, "a copy counts as open: the window sends to it, the host decides");
+    assert!(p.mirror("t2").unwrap().busy, "the host's turn is shown as running");
+    assert!(p.mirror("t3").is_none(), "the host's start page is not a conversation");
+    assert!(p.viewer_state.thread("mine").is_some_and(|t| t.remote.is_none()), "this window's own thread is untouched");
+    assert_eq!(p.viewer_state.selected.as_deref(), Some("mine"));
+    // the order the window lists them in: newest last
+    let order: Vec<&str> = p.viewer_state.threads.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(order, vec!["mine", "remote:dev-b:t1", "remote:dev-b:t2"]);
+}
+
+#[test]
+fn copies_are_never_written_to_the_state_file() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    let saved = serde_json::to_string(&p.viewer_state).unwrap();
+    assert!(!saved.contains("remote:dev-b") && !saved.contains("Fix the cache"), "{saved}");
+    assert!(saved.contains("My own thread"));
+    let back: State = serde_json::from_str(&saved).unwrap();
+    assert!(back.threads.iter().all(|t| t.remote.is_none()));
+}
+
+#[test]
+fn the_conversation_on_screen_is_streamed_and_kept_up_to_date() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    assert!(p.mirror("t1").unwrap().items.is_empty(), "nothing is streamed until it is on screen");
+
+    p.viewer_state.selected = Some(mirror_id("dev-b", "t1"));
+    p.until("the conversation", |p| p.mirror("t1").is_some_and(|t| t.items.len() == 2));
+    assert_eq!(p.mirror("t1").unwrap().items, p.host_state.thread("t1").unwrap().items);
+    assert!(p.mirror("t2").unwrap().items.is_empty(), "only the one on screen");
+
+    // the agent keeps talking on the host
+    p.host_state.thread_mut("t1").unwrap().items[1] = Item::Agent("on it, and done".into());
+    p.host_state.thread_mut("t1").unwrap().items.push(Item::Notice("finished".into()));
+    p.until("the update", |p| p.mirror("t1").is_some_and(|t| t.items.len() == 3));
+    assert_eq!(p.mirror("t1").unwrap().items, p.host_state.thread("t1").unwrap().items);
+
+    // a turn ends and a title changes: the list follows
+    {
+        let t = p.host_state.thread_mut("t2").unwrap();
+        t.busy = false;
+        t.title = "Docs written".into();
+    }
+    p.until("the list", |p| p.mirror("t2").is_some_and(|t| !t.busy && t.title == "Docs written"));
+
+    // looking at another thread moves the stream
+    p.viewer_state.selected = Some(mirror_id("dev-b", "t2"));
+    p.until("the other", |p| p.mirror("t2").is_some_and(|t| !t.items.is_empty()));
+}
+
+#[test]
+fn what_the_user_does_in_a_copy_reaches_the_host_as_commands() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    let (_, ops) = p.viewer.routes();
+    let mirror = mirror_id("dev-b", "t1");
+    ops.send(Op { mirror: mirror.clone(), what: OpKind::Send("run the tests".into()) }).unwrap();
+    ops.send(Op { mirror: mirror.clone(), what: OpKind::Cancel }).unwrap();
+    ops.send(Op { mirror: mirror.clone(), what: OpKind::Answer { req: "r1".into(), option: Some("allow".into()) } }).unwrap();
+    ops.send(Op { mirror, what: OpKind::Answer { req: "r2".into(), option: None } }).unwrap();
+    // and one for a copy that does not exist: dropped
+    ops.send(Op { mirror: "remote:dev-b:nope".into(), what: OpKind::Cancel }).unwrap();
+
+    let mut cmds = Vec::new();
+    for _ in 0..80 {
+        cmds.extend(p.tick());
+    }
+    assert_eq!(
+        cmds,
+        vec![
+            HostCmd::Send { thread: "t1".into(), text: "run the tests".into() },
+            HostCmd::Cancel { thread: "t1".into() },
+            HostCmd::Answer { thread: "t1".into(), req: "r1".into(), option: Some("allow".into()) },
+            HostCmd::Answer { thread: "t1".into(), req: "r2".into(), option: None },
+        ]
+    );
+}
+
+#[test]
+fn the_host_ignores_commands_for_threads_that_are_not_its_own() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    // the host also holds a copy of a third device's thread, and a start page
+    p.host_state.threads.push(Thread::copy_of("remote:dev-c:x".into(), "dev-c", "x"));
+    let host = &mut p.host.hosts[0];
+    let mut cmds = Vec::new();
+    for (thread, ok) in [("t1", true), ("t3", false), ("remote:dev-c:x", false), ("nope", false)] {
+        host.on_message(ToHost::Send { thread: thread.into(), text: "hi".into() }, &p.host_state, &mut cmds);
+        host.on_message(ToHost::Cancel { thread: thread.into() }, &p.host_state, &mut cmds);
+        host.on_message(ToHost::Watch { thread: thread.into() }, &p.host_state, &mut cmds);
+        assert_eq!(host.watches.contains_key(thread), ok, "watch {thread}");
+    }
+    assert_eq!(cmds, vec![HostCmd::Send { thread: "t1".into(), text: "hi".into() }, HostCmd::Cancel { thread: "t1".into() }]);
+    // empty and huge messages are not passed on
+    let mut cmds = Vec::new();
+    host.on_message(ToHost::Send { thread: "t1".into(), text: "  ".into() }, &p.host_state, &mut cmds);
+    host.on_message(ToHost::Send { thread: "t1".into(), text: "x".repeat(proto::MAX_TEXT + 1) }, &p.host_state, &mut cmds);
+    assert!(cmds.is_empty());
+    // at most a few conversations stream at once
+    for n in 0..20 {
+        p.host_state.threads.push(thread(&format!("w{n}"), "w", vec![]));
+    }
+    let host = &mut p.host.hosts[0];
+    host.watches.clear();
+    for n in 0..20 {
+        host.on_message(ToHost::Watch { thread: format!("w{n}") }, &p.host_state, &mut Vec::new());
+    }
+    assert_eq!(host.watches.len(), MAX_WATCHES);
+}
+
+#[test]
+fn a_thread_deleted_on_the_host_disappears_from_the_viewer() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some() && p.mirror("t2").is_some());
+    p.viewer_state.selected = Some(mirror_id("dev-b", "t2"));
+    p.host_state.threads.retain(|t| t.id != "t2");
+    p.until("the removal", |p| p.mirror("t2").is_none());
+    assert!(p.mirror("t1").is_some());
+    assert_eq!(p.viewer_state.selected.as_deref(), Some("mine"), "the window goes back to a thread of its own");
+}
+
+#[test]
+fn ending_a_session_removes_the_copies_and_both_ends_know() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    p.viewer_state.selected = Some(mirror_id("dev-b", "t1"));
+    p.viewer.close_viewer("dev-b", &mut p.viewer_state);
+    assert!(p.viewer_state.threads.iter().all(|t| t.remote.is_none()));
+    assert_eq!(p.viewer_state.selected.as_deref(), Some("mine"));
+    assert!(p.viewer.routes().0.lock().unwrap().is_empty(), "the backend no longer treats them as copies");
+    p.until("the host noticing", |p| matches!(p.host.hosts()[0].status, Status::Closed(_)));
+
+    // the other way: the host ends it
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    p.viewer_state.selected = Some(mirror_id("dev-b", "t2"));
+    p.host.close_host("dev-a");
+    p.until("the viewer noticing", |p| matches!(p.viewer.viewers()[0].status, Status::Closed(_)));
+    assert!(p.viewer_state.threads.iter().all(|t| t.remote.is_none()), "the copies go with the session");
+    assert_eq!(p.viewer_state.selected.as_deref(), Some("mine"));
+    // the entry stays until dismissed, so the window can say why
+    assert_eq!(p.viewer.viewers().len(), 1);
+    p.viewer.dismiss("dev-b");
+    assert!(p.viewer.viewers().is_empty());
+}
+
+#[test]
+fn a_viewer_that_is_not_the_expected_device_never_sees_a_thing() {
+    let relay = relay();
+    let (a, b, stranger) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let mut host = Manager::default();
+    let mut viewer = Manager::default();
+    let (mut vs, hs) = (State::default(), host_state());
+    // the platform said the caller is `stranger`, but `a` is the one calling
+    host.open_host(&link(&relay, "dev-b", "Office PC", &b), Peer { id: "dev-a".into(), name: "x".into(), key: stranger.public_bytes() }, "t1");
+    viewer.open_viewer(&link(&relay, "dev-a", "MacBook", &a), Peer { id: "dev-b".into(), name: "Office PC".into(), key: b.public_bytes() }, "t1", &mut vs).unwrap();
+    let limit = Instant::now() + Duration::from_secs(8);
+    while !(matches!(host.hosts()[0].status, Status::Closed(_)) && matches!(viewer.viewers()[0].status, Status::Closed(_))) {
+        assert!(Instant::now() < limit);
+        viewer.tick_viewers(&mut vs);
+        host.tick_hosts(&hs);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(vs.threads.is_empty(), "no thread of the host was ever shown");
+}
+
+#[test]
+fn the_host_lists_what_a_person_would_see() {
+    let state = host_state();
+    let list = metas(&state);
+    assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["t2", "t1"], "newest first, no start page");
+    let first = list.iter().find(|m| m.id == "t1").unwrap();
+    assert_eq!((first.project.as_deref(), first.agent.as_str(), first.live), (Some("api"), "Claude", true));
+    assert!(list.iter().find(|m| m.id == "t2").unwrap().busy);
+}

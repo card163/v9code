@@ -6,7 +6,11 @@ license.workspace = true
 description = "V9 Code ACP proxy: serves local agents over WebSocket behind a token, chains to other proxies, and lets agents delegate to each other"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 getrandom = "0.3"
+tempfile = "3"
+ureq = "3.6.0"
+uuid = { version = "1", features = ["v4"] }
 v9-core.workspace = true
 v9-doc.workspace = true
 tokio.workspace = true

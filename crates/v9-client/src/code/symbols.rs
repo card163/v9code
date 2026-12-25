@@ -24,7 +24,7 @@ pub(super) enum SymKind {
 
 impl SymKind {
     /// Functions declared inside one of these are methods.
-    fn holds_methods(self) -> bool {
+    pub(super) fn holds_methods(self) -> bool {
         matches!(self, SymKind::Class | SymKind::Interface | SymKind::Enum | SymKind::Struct | SymKind::Trait)
     }
 }
@@ -159,7 +159,7 @@ impl Symbols {
         &self.list[i]
     }
 
-    fn parent(&self, i: usize) -> Option<usize> {
+    pub(super) fn parent(&self, i: usize) -> Option<usize> {
         let p = self.list[i].parent;
         (p != NONE).then_some(p as usize)
     }
@@ -342,12 +342,12 @@ fn headings(text: &str) -> Symbols {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Tok<'a> {
+pub(super) enum Tok<'a> {
     Word(&'a str),
     Punct(char),
 }
 
-fn tokens_of(line: &str) -> Vec<Tok<'_>> {
+pub(super) fn tokens_of(line: &str) -> Vec<Tok<'_>> {
     let mut out = Vec::new();
     let mut chars = line.char_indices().peekable();
     while let Some((i, c)) = chars.next() {

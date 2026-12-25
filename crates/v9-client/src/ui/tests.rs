@@ -98,6 +98,220 @@ fn selected_icon_buttons_use_white_in_dark_mode_and_accent_in_light_mode() {
 }
 
 #[test]
+fn quota_card_and_tip_follow_the_reported_windows() {
+    let ctx = egui::Context::default();
+    ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let p = theme::palette(false);
+    let now = now_secs();
+    let windows = [
+        crate::model::QuotaWindow { window: "seven_day".into(), used: 0.06, resets_at: now + 554_400 },
+        crate::model::QuotaWindow { window: "five_hour".into(), used: 0.39, resets_at: now + 8_760 },
+    ];
+
+    let text = |output: &egui::FullOutput| -> Vec<String> {
+        output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    };
+    for (windows, expected) in [
+        (&windows[..1], &[(tr("Weekly limit"), "94", 0.94)][..]),
+        (&windows[..], &[(tr("5-hour limit"), "61", 0.61), (tr("Weekly limit"), "94", 0.94)][..]),
+    ] {
+        let mut icon = egui::Rect::NOTHING;
+        let mut time = ctx.input(|input| input.time);
+        let mut frame = |pos: Option<egui::Pos2>, icon: &mut egui::Rect| {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                events: pos.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                quota_card(ui, &p, windows);
+                ui.add_space(6.0);
+                let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
+                *icon = rect;
+                quota_tip(&response, windows);
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        let card = frame(None, &mut icon);
+        assert!(icon.top() < 180.0, "quota rows should fit in a compact card: {icon:?}");
+        let card_text = text(&card);
+        let tracks = card.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == p.text && rect.rect.height() == 6.0 =>
+                Some(shape.clip_rect.width() / rect.rect.width()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(tracks.len(), expected.len());
+        for ((title, percent, fraction), track) in expected.iter().zip(tracks) {
+            assert!(card_text.contains(&title.to_string()), "{card_text:?}");
+            assert!(card_text.contains(&trf("{}% remaining", &[*percent])), "{card_text:?}");
+            assert!((track - fraction).abs() < 0.01, "wrong remaining bar width: {track}");
+        }
+
+        for _ in 0..3 {
+            frame(Some(icon.center()), &mut icon);
+        }
+        let hovered = frame(Some(icon.center()), &mut icon);
+        let label = hovered.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(label) if label.galley.text().contains(" · ") => Some(label),
+            _ => None,
+        }).expect("quota tip should be visible");
+        let expected_tip = expected.iter().map(|(title, percent, _)| {
+            format!("{title} · {}", trf("{}% remaining", &[*percent]))
+        }).collect::<Vec<_>>();
+        assert_eq!(label.galley.text().lines().collect::<Vec<_>>(), expected_tip);
+        assert_eq!(label.galley.job.halign, egui::Align::LEFT);
+        assert!(label.galley.rows.iter().all(|row| row.pos.x.abs() < 0.5));
+        assert!(label.galley.job.sections.iter().all(|section| section.format.font_id.size == 12.0));
+        let text_width = label.galley.size().x;
+        fn tip_frame(shape: &egui::Shape) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Rect(frame) if frame.fill == egui::Color32::BLACK => Some(frame.rect),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(tip_frame),
+                _ => None,
+            }
+        }
+        let frame = hovered.shapes.iter().find_map(|shape| tip_frame(&shape.shape))
+            .expect("quota tip should use the shared frame");
+        assert!((frame.width() - text_width - 18.0).abs() <= 1.0, "quota tip should fit its text: {frame:?}");
+    }
+}
+
+#[test]
+fn usage_page_spaces_agent_groups_and_aligns_quota_rows() {
+    let (mut app, ctx, thread) = chat_app(0, false);
+    app.open_settings_page("Usage");
+    app.state.connections[0].name = "ChatGPT".into();
+    let link = app.state.connections[0].link();
+    let mut current = usage_resets::AgentUsage::default();
+    current.use_link(&link);
+    current.arrived(thread, Instant::now(), v9_core::quota::UsageSnapshot {
+        windows: vec![
+            crate::model::QuotaWindow { window: "five_hour".into(), used: 0.5, resets_at: 1 },
+            crate::model::QuotaWindow { window: "seven_day".into(), used: 0.08, resets_at: 0 },
+        ],
+        resets: Some(0),
+        ..Default::default()
+    });
+    app.agent_usage.insert("c".into(), current);
+    app.state.connections.push(crate::model::Connection {
+        id: "other".into(),
+        name: "Claude".into(),
+        ..Default::default()
+    });
+    app.state.limits.push(("other".into(), vec![
+        crate::model::QuotaWindow { window: "seven_day".into(), used: 0.39, resets_at: 0 },
+    ]));
+
+    for width in [880.0, 340.0] {
+        let mut palette = theme::palette(false);
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0))),
+            ..Default::default()
+        }, |ui| {
+            palette = theme::pal(ui);
+            app.settings_content(ui);
+        });
+        output.textures_delta.clear();
+        let label = |name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name =>
+                Some(text.galley.rect.translate(text.pos.to_vec2())),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing usage label: {name}"));
+        let cards = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == palette.card && rect.stroke.color == palette.bubble =>
+                Some(rect.rect),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let [first, second] = cards.as_slice() else { panic!("expected two quota cards: {cards:?}") };
+        let status = label(tr("No free reset is available."));
+        let other_header = label("Claude").union(label(tr("Last reported quota")));
+        assert!(first.top() - label("ChatGPT").bottom() >= 8.0);
+        assert!(status.top() - first.bottom() >= 8.0);
+        assert!(other_header.top() - status.bottom() >= 20.0);
+        assert!(second.top() - other_header.bottom() >= 8.0);
+
+        let title = label(tr("5-hour limit"));
+        let remaining = label(&trf("{}% remaining", &["50"]));
+        assert!((title.center().y - remaining.center().y).abs() <= 1.0);
+        assert!(remaining.left() - title.right() >= 10.0 && remaining.right() < first.right());
+        let track = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == palette.gauge_track => Some(rect.rect),
+            _ => None,
+        }).expect("quota progress bar");
+        let reset = label(tr("Resets soon"));
+        assert!(track.top() - title.bottom() >= 6.0 && reset.top() - track.bottom() >= 6.0);
+        assert!(label(tr("Weekly limit")).top() - reset.bottom() >= 14.0);
+    }
+}
+
+#[test]
+fn usage_page_lists_each_free_reset_with_its_expiry() {
+    let (mut app, ctx, thread) = chat_app(0, false);
+    app.open_settings_page("Usage");
+    app.state.connections[0].name = "Claude".into();
+    let link = app.state.connections[0].link();
+    let at = now_secs() + 2 * 3600 + 1800;
+    let mut current = usage_resets::AgentUsage::default();
+    current.use_link(&link);
+    current.arrived(thread, Instant::now(), v9_core::quota::UsageSnapshot {
+        windows: vec![crate::model::QuotaWindow { window: "five_hour".into(), used: 0.13, resets_at: 0 }],
+        resets: Some(2),
+        grants: vec![
+            v9_core::quota::ResetGrant {
+                title: Some("One full limit reset (December 2026)".into()),
+                left: 1,
+                expires_at: Some(at),
+                covers: vec!["five_hour".into(), "seven_day".into()],
+                usable: true,
+                needs_limit: false,
+            },
+            v9_core::quota::ResetGrant {
+                title: Some("Weekend bonus".into()),
+                left: 1,
+                expires_at: None,
+                covers: Vec::new(),
+                usable: false,
+                needs_limit: true,
+            },
+        ],
+        ..Default::default()
+    });
+    app.agent_usage.insert("c".into(), current);
+
+    for width in [880.0, 340.0] {
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0))),
+            ..Default::default()
+        }, |ui| app.settings_content(ui));
+        output.textures_delta.clear();
+        let rect_of = |name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name =>
+                Some(text.galley.rect.translate(text.pos.to_vec2())),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing at {width}: {name}"));
+        let title = rect_of("One full limit reset (December 2026)");
+        let expiry = rect_of(&usage_resets::expiry_text(at, now_secs()));
+        let covers = rect_of(&trf("Restores: {}", &[&format!("{}, {}", tr("5-hour limit"), tr("Weekly limit"))]));
+        assert!(expiry.top() - title.bottom() >= 2.0 && covers.top() - expiry.bottom() >= 2.0);
+        // a reset with no date shows none, and says why it cannot be used yet
+        let second = rect_of("Weekend bonus");
+        let why = rect_of(tr("Usable once you reach a limit"));
+        assert!(second.top() > covers.bottom() && why.top() > second.bottom());
+        assert!(title.left() >= 0.0 && title.right() <= width);
+    }
+}
+
+#[test]
 fn status_bar_refreshes_memory_after_ten_seconds() {
     let (mut app, ctx, _) = chat_app(1, false);
     app.state.connections[0].address = "127.0.0.1:0".into();
@@ -2087,4 +2301,650 @@ fn closing_a_thread_tab_keeps_the_thread_and_shows_the_next_tab() {
     app.apply(Action::Select(first.clone()));
     app.state.tend_thread_tabs();
     assert_eq!(app.state.thread_tabs, vec![second, first]);
+}
+
+
+// ------------------------------------------------------------------ account
+
+/// Every shape drawn in a frame, groups opened up.
+fn flat_shapes(out: &egui::FullOutput) -> Vec<&egui::Shape> {
+    fn walk<'a>(shape: &'a egui::Shape, into: &mut Vec<&'a egui::Shape>) {
+        if let egui::Shape::Vec(inner) = shape {
+            inner.iter().for_each(|s| walk(s, into));
+        } else {
+            into.push(shape);
+        }
+    }
+    let mut all = Vec::new();
+    out.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut all));
+    all
+}
+
+fn draw_frame(app: &mut App, ctx: &egui::Context, frame: &mut eframe::Frame, events: Vec<egui::Event>) -> egui::FullOutput {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+    out.textures_delta.clear();
+    out
+}
+
+/// Like `draw_frame`, in a window tall enough for the whole of a long page.
+fn draw_tall(app: &mut App, ctx: &egui::Context, frame: &mut eframe::Frame, events: Vec<egui::Event>) -> egui::FullOutput {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 2400.0))),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+    out.textures_delta.clear();
+    out
+}
+
+fn click_at(app: &mut App, ctx: &egui::Context, frame: &mut eframe::Frame, at: egui::Pos2) {
+    for pressed in [true, false] {
+        draw_frame(app, ctx, frame, vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ]);
+    }
+}
+
+/// Where the prompt dot is (its centre) and whether a picture is painted in the rail.
+fn rail_marks(out: &egui::FullOutput, badge: egui::Color32) -> (Option<egui::Pos2>, Option<egui::Rect>) {
+    let mut dot = None;
+    let mut picture = None;
+    for shape in flat_shapes(out) {
+        match shape {
+            egui::Shape::Circle(c) if c.fill == badge && (c.radius - 3.5).abs() < 0.01 && c.center.x < ACTIVITY_WIDTH => dot = Some(c.center),
+            egui::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default() && r.rect.max.x < ACTIVITY_WIDTH => picture = Some(r.rect),
+            _ => {}
+        }
+    }
+    (dot, picture)
+}
+
+fn red_picture() -> crate::account::Avatar {
+    crate::account::Avatar { size: [8, 8], rgba: [220u8, 40, 40, 255].repeat(64) }
+}
+
+fn account_app() -> (App, egui::Context, eframe::Frame, egui::Color32) {
+    let (mut app, ctx, _) = chat_app(1, false);
+    app.settings_open = false;
+    app.sidebar_open = false;
+    let badge = theme::palette(ctx.global_style().visuals.dark_mode).badge;
+    (app, ctx, eframe::Frame::_new_kittest(), badge)
+}
+
+#[test]
+fn account_button_sits_above_the_gear_and_prompts_to_sign_in() {
+    let (mut app, ctx, mut frame, badge) = account_app();
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let (dot, picture) = rail_marks(&out, badge);
+    let dot = dot.expect("a dot on the account button while nobody is signed in");
+    assert!(picture.is_none(), "no picture without a sign-in");
+
+    // the dot is on the button's top right corner, so the centre is down and to the left of it
+    let account = dot + egui::vec2(-9.5, 9.5);
+    let gear = account + egui::vec2(0.0, 30.0 + 14.0);
+    // the gap between the two buttons is as wide as between the icons above (14 points): a click in
+    // the middle of it hits neither
+    click_at(&mut app, &ctx, &mut frame, account + egui::vec2(0.0, 22.0));
+    assert!(!app.settings_open, "nothing between the account button and the gear");
+
+    // the gear is where the spacing puts it, and it is the settings button, not the account
+    click_at(&mut app, &ctx, &mut frame, gear);
+    assert!(app.settings_open);
+    assert_ne!(SETTINGS_PAGES[app.settings_page].title, "Account");
+    click_at(&mut app, &ctx, &mut frame, gear);
+    assert!(!app.settings_open);
+
+    // the account button opens the Account page, and the page is the sign-in choice
+    click_at(&mut app, &ctx, &mut frame, account);
+    assert!(app.settings_open);
+    assert_eq!(SETTINGS_PAGES[app.settings_page].title, "Account");
+    let page = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let has = |text: String| flat_shapes(&page).iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == text));
+    assert!(has(trf("Continue with {}", &["GitHub"])) && has(trf("Continue with {}", &["Google"])));
+    assert!(!has(tr("Password").to_string()) && !has(tr("Email").to_string()), "no email and password form");
+
+    // clicking it again closes the settings
+    click_at(&mut app, &ctx, &mut frame, account);
+    assert!(!app.settings_open);
+}
+
+#[test]
+fn account_button_shows_the_users_picture_when_signed_in() {
+    let (mut app, ctx, mut frame, badge) = account_app();
+    app.account.pretend_signed_in("Jack", Some(red_picture()));
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let (dot, picture) = rail_marks(&out, badge);
+    assert!(dot.is_none(), "nothing to prompt once signed in");
+    let picture = picture.expect("the user's picture on the account button");
+    assert!((picture.width() - 24.0).abs() < 0.5 && (picture.height() - 24.0).abs() < 0.5, "{picture:?}");
+    let round = flat_shapes(&out).into_iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.rect == picture && r.corner_radius.nw >= 11));
+    assert!(round, "the picture is clipped to a circle");
+
+    // the gear is still there, 44 points below the picture's centre, and opens the settings
+    click_at(&mut app, &ctx, &mut frame, picture.center() + egui::vec2(0.0, 44.0));
+    assert!(app.settings_open);
+    assert_ne!(SETTINGS_PAGES[app.settings_page].title, "Account");
+    app.settings_open = false;
+
+    // the picture opens the Account page, which shows who is signed in
+    click_at(&mut app, &ctx, &mut frame, picture.center());
+    assert!(app.settings_open);
+    assert_eq!(SETTINGS_PAGES[app.settings_page].title, "Account");
+}
+
+#[test]
+fn account_button_stays_the_default_icon_without_a_picture() {
+    let (mut app, ctx, mut frame, badge) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let (dot, picture) = rail_marks(&out, badge);
+    assert!(dot.is_none() && picture.is_none(), "signed in without a picture: the default icon, no prompt");
+
+    // the picture arrives later and replaces the icon; signing out brings the icon and the prompt back
+    app.account.pretend_signed_in("Jack", Some(red_picture()));
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(rail_marks(&out, badge).1.is_some());
+    app.account.sign_out();
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let (dot, picture) = rail_marks(&out, badge);
+    assert!(dot.is_some() && picture.is_none());
+}
+
+#[test]
+fn account_page_shows_who_is_signed_in() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack Rong", Some(red_picture()));
+    app.open_settings_page("Account");
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let has = |text: &str| flat_shapes(&out).iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == text));
+    assert!(has("Jack Rong") && has("me@example.com"), "the name and the address");
+    assert!(has(tr("Sign out")), "a way to sign out");
+    assert!(!has(&trf("Continue with {}", &["GitHub"])), "no sign-in choice while signed in");
+}
+
+#[test]
+fn account_page_lists_the_devices_and_who_is_online() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    let device = |id: &str, name: &str, online: bool, kind: &str| crate::account::Device { id: id.into(), name: name.into(), platform: "macos".into(), app_version: "0.0.17".into(), kind: kind.into(), allow_remote: kind == "client", online, public_key: None };
+    // the platform's list is a moment old: it still says this computer is offline; the window knows better
+    app.account.pretend_devices("me", true, vec![device("me", "jack", false, "client"), device("pc", "Office PC", true, "client"), device("old", "Old Mac", false, "client")]);
+    app.open_settings_page("Account");
+    let out = draw_tall(&mut app, &ctx, &mut frame, vec![]);
+    let texts: Vec<String> = flat_shapes(&out).iter().filter_map(|s| match s { egui::Shape::Text(t) => Some(t.galley.text().to_string()), _ => None }).collect();
+    let has = |text: &str| texts.iter().any(|t| t == text);
+    assert!(has(tr("Devices")) && has(tr("Connected")), "{texts:?}");
+    assert!(has(&format!("jack ({})", tr("This computer"))), "this computer is marked");
+    assert!(has("Office PC") && has("Old Mac"));
+    let online = texts.iter().filter(|t| *t == tr("Online")).count();
+    let offline = texts.iter().filter(|t| *t == tr("Offline")).count();
+    assert_eq!((online, offline), (2, 1), "this computer and the office PC are online: {texts:?}");
+
+    // the link drops: this computer shows offline and the page says it is reconnecting
+    app.account.pretend_devices("me", false, vec![device("me", "jack", true, "client"), device("pc", "Office PC", true, "client")]);
+    let out = draw_tall(&mut app, &ctx, &mut frame, vec![]);
+    let texts: Vec<String> = flat_shapes(&out).iter().filter_map(|s| match s { egui::Shape::Text(t) => Some(t.galley.text().to_string()), _ => None }).collect();
+    assert!(texts.iter().any(|t| t == tr("Reconnecting…")));
+    assert_eq!(texts.iter().filter(|t| *t == tr("Offline")).count(), 1);
+}
+
+// ----------------------------------------------------------- remote control
+
+use crate::remote::manager::HostCmd;
+
+fn remote_device(id: &str, name: &str, online: bool, key: Option<&str>) -> crate::account::Device {
+    crate::account::Device { id: id.into(), name: name.into(), platform: "windows".into(), app_version: "0.0.17".into(), kind: "client".into(), allow_remote: true, online, public_key: key.map(String::from) }
+}
+
+fn texts(out: &egui::FullOutput) -> Vec<String> {
+    flat_shapes(out).iter().filter_map(|s| match s { egui::Shape::Text(t) => Some(t.galley.text().to_string()), _ => None }).collect()
+}
+
+/// A signed-in window that cannot reach any platform, with an office PC listed.
+fn remote_app() -> (App, egui::Context, eframe::Frame) {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    app.account.pretend_platform("http://127.0.0.1:1");
+    let key = crate::remote::secure::Identity::generate().public;
+    app.account.pretend_devices("me", true, vec![remote_device("me", "jack", true, None), remote_device("pc", "Office PC", true, Some(&key)), remote_device("off", "Sleeping", false, Some(&key)), remote_device("old", "Old app", true, None)]);
+    app.open_settings_page("Account");
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    (app, ctx, frame)
+}
+
+#[test]
+fn only_other_online_devices_can_be_controlled() {
+    let (mut app, ctx, mut frame) = remote_app();
+    let out = draw_tall(&mut app, &ctx, &mut frame, vec![]);
+    let controls = texts(&out).iter().filter(|t| *t == tr("Control")).count();
+    assert_eq!(controls, 2, "the office PC and the old app (which says why when asked); not this computer, not the sleeping one");
+}
+
+#[test]
+fn controlling_a_device_for_the_first_time_asks_to_compare_the_safety_code() {
+    let (mut app, ctx, mut frame) = remote_app();
+    let pc = app.account.devices().iter().find(|d| d.id == "pc").unwrap().clone();
+    app.start_control(&pc);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]); // a window is measured on its first frame and shown on the next
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    let key = crate::remote::secure::parse_public(pc.public_key.as_deref().unwrap()).unwrap();
+    let code = crate::remote::secure::safety_code(&app.account.identity().public_bytes(), &key);
+    let first_line = code.split(' ').take(4).collect::<Vec<_>>().join("  ");
+    assert!(seen.iter().any(|t| *t == trf("Control {}", &["Office PC"])), "{seen:?}");
+    assert!(seen.contains(&first_line), "the code is shown: {first_line} in {seen:?}");
+    assert!(seen.iter().any(|t| *t == tr("The codes match")));
+    assert!(app.remote.viewers().is_empty(), "nothing is connected before the codes were compared");
+    assert_eq!(app.account.trust("pc", pc.public_key.as_deref().unwrap()), crate::account::Trust::Unknown);
+}
+
+#[test]
+fn a_device_without_a_key_says_why_it_cannot_be_controlled() {
+    let (mut app, _, _) = remote_app();
+    let old = app.account.devices().iter().find(|d| d.id == "old").unwrap().clone();
+    app.start_control(&old);
+    assert_eq!(app.remote_ui.error.as_deref(), Some(tr("Both devices need the current version of the app to be controlled remotely")));
+    assert!(app.remote_ui.pairing.is_empty());
+}
+
+fn incoming(from_key: &str) -> crate::account::Incoming {
+    crate::account::Incoming { tunnel: "t-1".into(), from: "mac".into(), from_name: "MacBook".into(), from_public_key: from_key.into() }
+}
+
+#[test]
+fn being_asked_to_be_controlled_shows_the_code_and_the_choice() {
+    let (mut app, ctx, mut frame) = remote_app();
+    let caller = crate::remote::secure::Identity::generate();
+    app.on_incoming(incoming(&caller.public));
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    let code = crate::remote::secure::safety_code(&app.account.identity().public_bytes(), &caller.public_bytes());
+    assert!(seen.iter().any(|t| *t == trf("{} wants to control this computer", &["MacBook"])), "{seen:?}");
+    assert!(seen.iter().any(|t| *t == code.split(' ').take(4).collect::<Vec<_>>().join("  ")));
+    assert!(seen.iter().any(|t| *t == tr("The codes match, allow")) && seen.iter().any(|t| *t == tr("Decline")));
+    assert!(app.remote.hosts().is_empty(), "nobody controls anything before the user allowed it");
+}
+
+#[test]
+fn a_caller_with_a_broken_key_is_declined_without_a_question() {
+    let (mut app, _, _) = remote_app();
+    app.on_incoming(incoming("not a key"));
+    assert!(app.remote_ui.prompts.is_empty() && app.remote.hosts().is_empty());
+}
+
+#[test]
+fn a_device_that_was_compared_and_always_allowed_connects_without_asking() {
+    let (mut app, _, _) = remote_app();
+    let caller = crate::remote::secure::Identity::generate();
+    app.account.pin("mac", "MacBook", &caller.public);
+    // compared once, but not "always": still asked, and without the code
+    app.on_incoming(incoming(&caller.public));
+    assert_eq!(app.remote_ui.prompts.len(), 1);
+    assert!(app.remote_ui.prompts[0].code.is_none(), "no code for a key that was compared");
+    app.remote_ui.prompts.clear();
+    // always: no question
+    app.account.set_always_allow("mac", true);
+    app.on_incoming(incoming(&caller.public));
+    assert!(app.remote_ui.prompts.is_empty());
+    assert_eq!(app.remote.hosts().len(), 1, "the session is opened at once");
+    // a different key from the same device is never taken quietly
+    let other = crate::remote::secure::Identity::generate();
+    app.on_incoming(incoming(&other.public));
+    assert!(app.remote_ui.prompts[0].changed && app.remote_ui.prompts[0].code.is_some());
+}
+
+#[test]
+fn what_a_controlling_device_asks_is_done_like_the_user_would_without_touching_the_box() {
+    let (mut app, _, thread) = chat_app(1, false);
+    app.draft.text = "something I am typing".into();
+    app.state.thread_mut(&thread).unwrap().live = true;
+    app.state.thread_mut(&thread).unwrap().items.push(Item::Permission { req: "r1".into(), title: "Run it?".into(), options: vec![crate::model::OptionRow { id: "y".into(), name: "Yes".into(), kind: "allow".into() }], answer: None });
+
+    app.carry_out(HostCmd::Send { thread: thread.clone(), text: "run the tests".into() });
+    let items = &app.state.thread(&thread).unwrap().items;
+    assert!(items.iter().any(|i| matches!(i, Item::User(t) if t.contains("run the tests"))), "{items:?}");
+    assert_eq!(app.draft.text, "something I am typing", "the box of the person at this computer is untouched");
+
+    app.carry_out(HostCmd::Answer { thread: thread.clone(), req: "r1".into(), option: Some("y".into()) });
+    assert!(app.state.thread(&thread).unwrap().items.iter().any(|i| matches!(i, Item::Permission { answer: Some(a), .. } if a == "Yes")), "the card shows the answer");
+    app.carry_out(HostCmd::Cancel { thread });
+}
+
+#[test]
+fn commands_for_a_copy_of_a_remote_thread_go_to_the_other_device_not_to_an_agent() {
+    use crate::remote::manager::OpKind;
+    let (mut app, _, _) = remote_app();
+    let mirror = "remote:pc:t1".to_string();
+    app.state.threads.push(crate::model::Thread::copy_of(mirror.clone(), "pc", "t1"));
+    app.remote.routes().0.lock().unwrap().insert(mirror.clone());
+
+    app.backend.send(Cmd::Prompt { thread: mirror.clone(), text: "hello".into(), images: vec![] });
+    app.backend.send(Cmd::Cancel { thread: mirror.clone() });
+    app.backend.send(Cmd::Answer { thread: mirror.clone(), req: "r".into(), option: None });
+    // closing, forgetting or opening a copy is not for the other device to do (and no agent has it)
+    app.backend.send(Cmd::Close { thread: mirror.clone() });
+    app.backend.send(Cmd::Forget { thread: mirror.clone() });
+    app.backend.send(Cmd::Checkpoints { thread: mirror.clone() });
+    let ops: Vec<OpKind> = app.remote.pending_ops().into_iter().map(|o| o.what).collect();
+    assert_eq!(ops, vec![OpKind::Send("hello".into()), OpKind::Cancel, OpKind::Answer { req: "r".into(), option: None }]);
+    // a thread of this computer is not touched by any of this
+    app.backend.send(Cmd::Cancel { thread: "mine".into() });
+    assert!(app.remote.pending_ops().is_empty());
+}
+
+/// A window in the devices mode, signed in, with these computers listed.
+fn devices_app(devices: Vec<crate::account::Device>) -> (App, egui::Context, eframe::Frame) {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    app.account.pretend_platform("http://127.0.0.1:1");
+    app.account.pretend_devices("me", true, devices);
+    app.sidebar_open = true;
+    app.devices_sidebar = true;
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    (app, ctx, frame)
+}
+
+fn computer(id: &str, name: &str, platform: &str, online: bool, kind: &str) -> crate::account::Device {
+    let key = crate::remote::secure::Identity::generate().public;
+    crate::account::Device { id: id.into(), name: name.into(), platform: platform.into(), app_version: "0.0.17".into(), kind: kind.into(), allow_remote: true, online, public_key: Some(key) }
+}
+
+#[test]
+fn the_devices_button_switches_the_sidebar_like_the_source_control_button() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.sidebar_open = true;
+    app.state.code_mode = true;
+    let at = |n: f32| egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + 23.0 + n * (30.0 + 14.0));
+    draw_frame(&mut app, &ctx, &mut frame, vec![]); // widgets are hit-tested against the previous frame
+    // chat, code, source control, then the devices
+    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    assert!(app.devices_sidebar && !app.source_sidebar);
+    assert!(!app.state.code_mode, "other computers' conversations are read as a chat");
+    // the source control button takes the sidebar back, and the devices button again
+    click_at(&mut app, &ctx, &mut frame, at(2.0));
+    assert!(app.source_sidebar && !app.devices_sidebar);
+    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    assert!(app.devices_sidebar && !app.source_sidebar);
+    // chat brings the threads back
+    click_at(&mut app, &ctx, &mut frame, at(0.0));
+    assert!(!app.devices_sidebar && !app.source_sidebar);
+    // pressing the devices button while it is the one in front folds the sidebar, as the others do
+    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    assert!(app.sidebar_open);
+    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    assert!(!app.sidebar_open);
+}
+
+#[test]
+fn the_devices_sidebar_has_a_card_for_each_computer_that_can_be_controlled() {
+    let (mut app, ctx, mut frame) = devices_app(vec![
+        computer("me", "jack", "macos", true, "client"),
+        computer("mac", "Studio Mac", "macos", true, "client"),
+        computer("pc", "Office PC", "windows", true, "client"),
+        computer("lin", "Build box", "linux", false, "client"),
+        computer("web", "Chrome on Mac", "web", true, "web"),
+    ]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    for want in ["Studio Mac", "macOS · 0.0.17", "Office PC", "Windows · 0.0.17", "Build box", "Linux · 0.0.17"] {
+        assert!(seen.iter().any(|t| t == want), "{want} in {seen:?}");
+    }
+    assert!(!seen.iter().any(|t| t == "jack" || t == "Chrome on Mac"), "not this computer, and not a browser page: {seen:?}");
+    assert_eq!(seen.iter().filter(|t| *t == tr("Online")).count(), 2);
+    assert_eq!(seen.iter().filter(|t| *t == tr("Offline")).count(), 1);
+    assert!(seen.iter().any(|t| t == tr("Search threads")), "the search box stays on top");
+
+    // each system has its own mark
+    use super::remote::platform_icon;
+    assert_eq!(platform_icon("macos"), Icon::Laptop);
+    assert_eq!(platform_icon("windows"), Icon::Windows);
+    assert_eq!(platform_icon("linux"), Icon::Monitor);
+    assert_eq!(platform_icon("something else"), Icon::Monitor);
+}
+
+#[test]
+fn clicking_a_card_starts_controlling_that_computer_but_not_an_offline_one() {
+    let (mut app, ctx, mut frame) = devices_app(vec![computer("pc", "Office PC", "windows", true, "client"), computer("off", "Sleeping PC", "windows", false, "client")]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let name_at = |out: &egui::FullOutput, name: &str| flat_shapes(out).iter().find_map(|s| match s { egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() / 2.0), _ => None }).unwrap();
+    click_at(&mut app, &ctx, &mut frame, name_at(&out, "Sleeping PC"));
+    assert!(app.remote_ui.pairing.is_empty(), "an offline computer cannot be controlled");
+    click_at(&mut app, &ctx, &mut frame, name_at(&out, "Office PC"));
+    assert_eq!(app.remote_ui.pairing.len(), 1, "the first time asks to compare the safety code");
+    assert_eq!(app.remote_ui.pairing[0].device.id, "pc");
+}
+
+#[test]
+fn the_devices_sidebar_asks_to_sign_in_when_nobody_is() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.sidebar_open = true;
+    app.devices_sidebar = true;
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(texts(&out).iter().any(|t| t == tr("Sign in to see and control your other computers.")));
+}
+
+#[test]
+fn a_session_shows_on_its_card_and_goes_away_when_dismissed() {
+    let (mut app, ctx, mut frame) = devices_app(vec![computer("pc", "Office PC", "windows", true, "client")]);
+    let me = crate::remote::secure::Identity::generate();
+    let link = crate::remote::manager::Link { base: "http://127.0.0.1:1".into(), token: "t".into(), me, device: "me".into(), name: "jack".into(), repaint: Arc::new(|| {}) };
+    let key = crate::remote::secure::Identity::generate().public_bytes();
+    app.remote.open_viewer(&link, crate::remote::manager::Peer { id: "pc".into(), name: "Office PC".into(), key }, "t1", &mut app.state).unwrap();
+    // the platform is not there: the session ends, and the card says why
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+        if texts(&out).iter().any(|t| t == tr("Cannot reach the platform")) {
+            break;
+        }
+        assert!(Instant::now() < until, "the card never showed the end: {:?}", texts(&out));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.remote.dismiss("pc");
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    assert!(!seen.iter().any(|t| t == tr("Cannot reach the platform")) && seen.iter().any(|t| t == "Office PC"), "{seen:?}");
+}
+
+#[test]
+fn the_sign_in_page_offers_the_phone_first_and_the_providers_after() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.open_settings_page("Account");
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    let at = |text: &str| seen.iter().position(|t| t == text).unwrap_or_else(|| panic!("{text} in {seen:?}"));
+    let order = [at(tr("Phone number (mainland China)")), at(tr("Send code")), at(tr("Verification code")), at(tr("Sign in")), at(tr("Or continue with")), at(&trf("Continue with {}", &["GitHub"])), at(&trf("Continue with {}", &["Google"]))];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "the page reads top to bottom: {order:?}");
+}
+
+#[test]
+fn the_send_button_counts_down_for_the_number_that_was_asked_about() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.open_settings_page("Account");
+    app.login.phone = "13800138000".into();
+    app.account.pretend_code("13800138000", 42);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| t.starts_with("Resend in 4") && t.ends_with('s')) || seen.iter().any(|t| t.contains("秒后重发")), "{seen:?}");
+    assert!(!seen.iter().any(|t| t == tr("Send code")));
+    // another number may be asked about at once
+    app.login.phone = "13900139000".into();
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| t == tr("Send code")), "{seen:?}");
+}
+
+#[test]
+fn the_profile_shows_the_masked_phone_number() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("用户8000", None);
+    app.account.pretend_phone("138****8000");
+    app.open_settings_page("Account");
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| *t == trf("Phone: {}", &["138****8000"])), "{seen:?}");
+}
+
+#[test]
+fn the_profile_lets_the_user_bind_change_and_remove_the_phone_number() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    app.account.pretend_platform("http://127.0.0.1:1");
+    app.open_settings_page("Account");
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| t == tr("Phone number")) && seen.iter().any(|t| t == tr("Not bound")) && seen.iter().any(|t| t == tr("Bind")), "{seen:?}");
+    assert!(!seen.iter().any(|t| t == tr("Remove")), "nothing to remove yet");
+
+    app.login.binding = true;
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    for want in [tr("Bind phone number"), tr("Verification code"), tr("Send code"), tr("Cancel")] {
+        assert!(seen.iter().any(|t| t == want), "{want} in {seen:?}");
+    }
+
+    // with a number: shown masked, and it can be changed or removed
+    app.login.binding = false;
+    app.account.pretend_phone("138****8000");
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| t == "138****8000"));
+    assert!(seen.iter().any(|t| t == tr("Change")) && seen.iter().any(|t| t == tr("Remove")), "{seen:?}");
+}
+
+/// The place of the text `what` on screen.
+fn text_at(out: &egui::FullOutput, what: &str) -> egui::Pos2 {
+    flat_shapes(out).iter().find_map(|s| match s { egui::Shape::Text(t) if t.galley.text() == what => Some(t.pos + t.galley.size() / 2.0), _ => None }).unwrap_or_else(|| panic!("{what} not drawn"))
+}
+
+/// The marks drawn as pictures: their places.
+fn marks(out: &egui::FullOutput) -> Vec<egui::Rect> {
+    flat_shapes(out).iter().filter_map(|s| match s { egui::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default() && r.rect.width() < 30.0 => Some(r.rect), _ => None }).collect()
+}
+
+#[test]
+fn the_phone_form_has_the_code_button_after_the_number_and_the_sign_in_button_after_the_code() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.open_settings_page("Account");
+    // a number and a code of the right length, so that the buttons are enabled
+    app.login.phone = "13800138000".into();
+    app.login.code = "123456".into();
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let (send, sign_in) = (text_at(&out, tr("Send code")), text_at(&out, tr("Sign in")));
+    let (phone, code) = (text_at(&out, "13800138000"), text_at(&out, "123456"));
+    assert!((send.y - phone.y).abs() < 6.0, "'Send code' is on the number's line: {send:?} {phone:?}");
+    assert!(send.x > phone.x + 60.0, "and after it");
+    assert!((sign_in.y - code.y).abs() < 6.0, "'Sign in' is on the code's line: {sign_in:?} {code:?}");
+    assert!(sign_in.x > code.x, "and after it");
+    assert!(code.y > phone.y + 30.0, "the code is below the number");
+}
+
+#[test]
+fn a_number_is_kept_to_eleven_digits() {
+    use super::account::clean_phone;
+    for (typed, kept) in [("13800138000", "13800138000"), ("138 0013 8000", "13800138000"), ("+86 138-0013-8000", "13800138000"), ("8613800138000", "13800138000"), ("138001380009999", "13800138000"), ("abc", ""), ("1a3b", "13")] {
+        let mut s = typed.to_string();
+        clean_phone(&mut s);
+        assert_eq!(s, kept, "{typed}");
+    }
+}
+
+#[test]
+fn github_and_google_carry_their_marks_on_the_sign_in_buttons() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.open_settings_page("Account");
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let marks = marks(&out);
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    for (mark, what) in marks.iter().zip(["GitHub", "Google"]) {
+        let label = text_at(&out, &trf("Continue with {}", &[what]));
+        assert!((mark.center().y - label.y).abs() < 4.0 && mark.right() < label.x, "{what}: the mark is before its text on the same line");
+        assert!((mark.width() - 18.0).abs() < 0.5);
+    }
+}
+
+#[test]
+fn the_security_settings_list_the_three_ways_to_sign_in_with_their_marks_and_states() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None); // bound to GitHub only
+    app.account.pretend_phone("138****8000");
+    app.open_settings_page("Account");
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    for want in [tr("Security"), tr("Phone number"), "138****8000", "GitHub", "Google", tr("Bound"), tr("Not bound"), tr("Unbind"), tr("Bind"), tr("Change"), tr("Remove")] {
+        assert!(seen.iter().any(|t| t == want), "{want} in {seen:?}");
+    }
+    assert_eq!(marks(&out).len(), 2, "GitHub and Google have their marks");
+    // GitHub is bound (unbind), Google is not (bind): the buttons follow the rows
+    assert!(text_at(&out, tr("Unbind")).y < text_at(&out, tr("Bind")).y.max(text_at(&out, tr("Bound")).y + 200.0));
+    let github = text_at(&out, "GitHub");
+    assert!((text_at(&out, tr("Unbind")).y - github.y).abs() < 25.0, "the unbind button is on GitHub's row");
+}
+
+#[test]
+fn while_a_provider_is_being_added_the_page_says_so_and_can_be_cancelled() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    app.account.pretend_platform("http://127.0.0.1:1");
+    app.open_settings_page("Account");
+    app.account.pretend_binding(crate::account::Provider::Google);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| *t == trf("Finish binding {} in your browser…", &["Google"])) || seen.iter().any(|t| t.contains("Google") && t.contains("绑定")), "{seen:?}");
+    assert!(seen.iter().any(|t| t == tr("Cancel")));
+}
+
+#[test]
+fn the_code_box_of_the_binding_form_keeps_what_is_typed() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    app.open_settings_page("Account");
+    app.login.binding = true;
+    draw_tall(&mut app, &ctx, &mut frame, vec![]); // the page is open
+    // a code was asked for and the user types it: it must survive the frames that follow
+    app.account.pretend_code("13800138000", 50);
+    app.login.phone = "13800138000".into();
+    app.login.code = "123".into();
+    for _ in 0..4 {
+        draw_tall(&mut app, &ctx, &mut frame, vec![]);
+    }
+    assert_eq!(app.login.code, "123", "the box is not emptied by the frame");
+    // typing more adds to it
+    draw_tall(&mut app, &ctx, &mut frame, vec![egui::Event::Text("456".into())]);
+    assert!(app.login.code.starts_with("123"), "{}", app.login.code);
+
+    // signing in with a code spends it: the box is emptied once, at that moment
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.login.code = "654321".into();
+    draw_tall(&mut app, &ctx, &mut frame, vec![]);
+    assert_eq!(app.login.code, "654321", "signed out: it stays for the sign-in");
+    app.account.pretend_signed_in("Jack", None);
+    draw_tall(&mut app, &ctx, &mut frame, vec![]);
+    assert_eq!(app.login.code, "", "the moment it signed in");
+}
+
+#[test]
+fn the_number_and_code_boxes_are_as_wide_as_eleven_digits_need() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.open_settings_page("Account");
+    app.login.phone = "13800138000".into();
+    app.login.code = "123456".into();
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let (phone, send) = (text_at(&out, "13800138000"), text_at(&out, tr("Send code")));
+    let (code, action) = (text_at(&out, "123456"), text_at(&out, tr("Sign in")));
+    assert!(send.x - phone.x < 190.0, "the button follows close behind the number: {}", send.x - phone.x);
+    assert!(send.x - phone.x > 100.0);
+    assert!((action.x - code.x - (send.x - phone.x)).abs() < 40.0, "the two buttons stand in one column");
 }

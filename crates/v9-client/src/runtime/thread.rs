@@ -28,6 +28,8 @@ struct ThreadTask {
     asking: HashMap<String, Value>,
     /// The agent this thread talks to, as its connection names it: which skills it may be given.
     agent: Option<String>,
+    /// The usage extension the proxy answers for this agent: how a free reset is redeemed.
+    usage_method: Option<&'static str>,
 }
 
 pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, first: Option<(String, Vec<acp::Image>)>, resume: Option<String>, mut cmds: tmpsc::UnboundedReceiver<ThreadCmd>, emit: Emit) {
@@ -35,14 +37,15 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
     let agent = link.agent.clone();
     // an open that hangs (a dead route, a proxy that never answers) must fail, or reconnecting stalls on it
     let (status, mut recovery) = tmpsc::unbounded_channel();
-    let opened = tokio::time::timeout(Duration::from_secs(30), open_session(&link, &cwd, resume.as_deref(), root.is_some(), status))
+    let opened = tokio::time::timeout(Duration::from_secs(60), open_session(&link, &cwd, resume.as_deref(), root.is_some(), status))
         .await
         .unwrap_or_else(|_| Err("timed out connecting to the agent".to_string()));
-    let (client, mut incoming, session, restored, choices, images, plugins) = match opened {
+    let (client, mut incoming, session, restored, choices, images, plugins, usage_caps) = match opened {
         Ok(v) => v,
         Err(error) => return emit.event(Event::OpenFailed { thread, error }),
     };
     emit.event(Event::Opened { thread: thread.clone(), session: session.clone(), restored });
+    let heal = restored != Some(false);
     emit.event(Event::TakesImages { thread: thread.clone(), yes: images });
     emit.event(Event::Plugins { thread: thread.clone(), list: plugins });
     if !choices.is_empty() {
@@ -57,13 +60,16 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
     let agent_http = Arc::new(crate::agenthttp::AgentHttp::new(thread.clone(), emit.clone()));
     let agent_terms = Arc::new(AgentTerms::default());
     let agent_term = Arc::new(crate::agentterm::AgentTerm::new(shells.clone(), thread.clone(), root.clone(), emit.clone()));
-    let mut task = ThreadTask { thread, cwd, session, root, client, emit, done_tx, side, side_text, comp, shells, agent_http, agent_terms, agent_term, asking: HashMap::new(), agent };
+    let mut task = ThreadTask { thread, cwd, session, root, client, emit, done_tx, side, side_text, comp, shells, agent_http, agent_terms, agent_term, asking: HashMap::new(), agent, usage_method: usage_caps.method };
     if let Some((text, images)) = first {
         task.prompt(text, images);
     }
 
+    let polling = usage::poll(task.thread.clone(), link, task.client.clone(), task.emit.clone(), usage_caps);
+    tokio::pin!(polling);
     loop {
         tokio::select! {
+            _ = &mut polling => break,
             Some(active) = recovery.recv() => task.emit.out(Out::Recovering { thread: task.thread.clone(), active }),
             cmd = cmds.recv() => match cmd {
                 None => break,
@@ -85,10 +91,22 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
                         return;
                     }
                 }
+                // the agent does not know this session any more (it was restarted, or its record is gone): a thread
+                // that opened a new session just now would only loop, so only an older one is opened again, which
+                // takes the session up again or, failing that, starts a new one and runs the turn there
+                if heal && matches!(&result, Err(e) if session_lost(e)) {
+                    task.emit.event(Event::Closed { thread: task.thread.clone() });
+                    return;
+                }
                 task.finish_turn(result, before).await;
             }
         }
     }
+}
+
+/// An agent's answer to a request for a session it holds nothing of: "Resource not found" (-32002).
+pub(super) fn session_lost(error: &str) -> bool {
+    error.ends_with("(code -32002)")
 }
 
 impl ThreadTask {
@@ -132,6 +150,13 @@ impl ThreadTask {
         match cmd {
             ThreadCmd::Forget => {} // handled in the task loop, which ends after it
             ThreadCmd::Prompt(text, images) => self.prompt(text, images),
+            ThreadCmd::Ext(Cmd::RedeemUsage { claim, .. }) => {
+                let (client, emit, method) = (self.client.clone(), self.emit.clone(), self.usage_method);
+                tokio::spawn(async move {
+                    let key = claim.key.clone();
+                    emit.out(Out::UsageRedeemed { key, result: usage::redeem(&client, method, &claim).await });
+                });
+            }
             ThreadCmd::Ext(cmd) => {
                 let (client, emit, thread, session, root, shells) = (self.client.clone(), self.emit.clone(), self.thread.clone(), self.session.clone(), self.root.clone(), self.shells.clone());
                 tokio::spawn(async move { run_ext(cmd, client, session, thread, root, shells, emit).await });

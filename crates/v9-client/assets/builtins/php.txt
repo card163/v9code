@@ -1,0 +1,271 @@
+# PHP: name¦signature¦what it does. The text is that of the PHP manual, shortened.
+# strings
+strlen¦strlen( string $string ): int¦Get string length
+mb_strlen¦mb_strlen( string $string, ?string $encoding = null ): int¦Get string length in characters
+strpos¦strpos( string $haystack, string $needle, int $offset = 0 ): int|false¦Find the position of the first occurrence of a substring in a string
+stripos¦stripos( string $haystack, string $needle, int $offset = 0 ): int|false¦Find the position of the first occurrence of a case-insensitive substring
+strrpos¦strrpos( string $haystack, string $needle, int $offset = 0 ): int|false¦Find the position of the last occurrence of a substring in a string
+mb_strpos¦mb_strpos( string $haystack, string $needle, int $offset = 0, ?string $encoding = null ): int|false¦Find position of first occurrence of string in a string
+str_contains¦str_contains( string $haystack, string $needle ): bool¦Determine if a string contains a given substring
+str_starts_with¦str_starts_with( string $haystack, string $needle ): bool¦Checks if a string starts with a given substring
+str_ends_with¦str_ends_with( string $haystack, string $needle ): bool¦Checks if a string ends with a given substring
+substr¦substr( string $string, int $offset, ?int $length = null ): string¦Return part of a string
+mb_substr¦mb_substr( string $string, int $start, ?int $length = null, ?string $encoding = null ): string¦Get part of string
+substr_count¦substr_count( string $haystack, string $needle, int $offset = 0, ?int $length = null ): int¦Count the number of substring occurrences
+str_replace¦str_replace( array|string $search, array|string $replace, string|array $subject, int &$count = null ): string|array¦Replace all occurrences of the search string with the replacement string
+str_ireplace¦str_ireplace( array|string $search, array|string $replace, string|array $subject, int &$count = null ): string|array¦Case-insensitive version of str_replace
+substr_replace¦substr_replace( array|string $string, array|string $replace, array|int $offset, array|int|null $length = null ): string|array¦Replace text within a portion of a string
+str_repeat¦str_repeat( string $string, int $times ): string¦Repeat a string
+str_pad¦str_pad( string $string, int $length, string $pad_string = " ", int $pad_type = STR_PAD_RIGHT ): string¦Pad a string to a certain length with another string
+str_split¦str_split( string $string, int $length = 1 ): array¦Convert a string to an array
+mb_str_split¦mb_str_split( string $string, int $length = 1, ?string $encoding = null ): array¦Given a multibyte string, return an array of its characters
+str_word_count¦str_word_count( string $string, int $format = 0, ?string $characters = null ): array|int¦Return information about words used in a string
+strtolower¦strtolower( string $string ): string¦Make a string lowercase
+strtoupper¦strtoupper( string $string ): string¦Make a string uppercase
+mb_strtolower¦mb_strtolower( string $string, ?string $encoding = null ): string¦Make a string lowercase
+mb_strtoupper¦mb_strtoupper( string $string, ?string $encoding = null ): string¦Make a string uppercase
+ucfirst¦ucfirst( string $string ): string¦Make a string's first character uppercase
+lcfirst¦lcfirst( string $string ): string¦Make a string's first character lowercase
+ucwords¦ucwords( string $string, string $separators = " \t\r\n\f\v" ): string¦Uppercase the first character of each word in a string
+trim¦trim( string $string, string $characters = " \n\r\t\v\x00" ): string¦Strip whitespace (or other characters) from the beginning and end of a string
+ltrim¦ltrim( string $string, string $characters = " \n\r\t\v\x00" ): string¦Strip whitespace (or other characters) from the beginning of a string
+rtrim¦rtrim( string $string, string $characters = " \n\r\t\v\x00" ): string¦Strip whitespace (or other characters) from the end of a string
+explode¦explode( string $separator, string $string, int $limit = PHP_INT_MAX ): array¦Split a string by a string
+implode¦implode( string $separator, array $array ): string¦Join array elements with a string
+join¦join( string $separator, array $array ): string¦Alias of implode
+sprintf¦sprintf( string $format, mixed ...$values ): string¦Return a formatted string
+printf¦printf( string $format, mixed ...$values ): int¦Output a formatted string
+vsprintf¦vsprintf( string $format, array $values ): string¦Return a formatted string
+number_format¦number_format( float $num, int $decimals = 0, ?string $decimal_separator = ".", ?string $thousands_separator = "," ): string¦Format a number with grouped thousands
+nl2br¦nl2br( string $string, bool $use_xhtml = true ): string¦Inserts HTML line breaks before all newlines in a string
+htmlspecialchars¦htmlspecialchars( string $string, int $flags = ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401, ?string $encoding = null, bool $double_encode = true ): string¦Convert special characters to HTML entities
+htmlspecialchars_decode¦htmlspecialchars_decode( string $string, int $flags = ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401 ): string¦Convert special HTML entities back to characters
+html_entity_decode¦html_entity_decode( string $string, int $flags = ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401, ?string $encoding = null ): string¦Convert HTML entities to their corresponding characters
+strip_tags¦strip_tags( string $string, array|string|null $allowed_tags = null ): string¦Strip HTML and PHP tags from a string
+addslashes¦addslashes( string $string ): string¦Quote string with slashes
+stripslashes¦stripslashes( string $string ): string¦Un-quotes a quoted string
+strcmp¦strcmp( string $string1, string $string2 ): int¦Binary safe string comparison
+strcasecmp¦strcasecmp( string $string1, string $string2 ): int¦Binary safe case-insensitive string comparison
+strncmp¦strncmp( string $string1, string $string2, int $length ): int¦Binary safe string comparison of the first n characters
+strrev¦strrev( string $string ): string¦Reverse a string
+strstr¦strstr( string $haystack, string $needle, bool $before_needle = false ): string|false¦Find the first occurrence of a string
+strrchr¦strrchr( string $haystack, string $needle ): string|false¦Find the last occurrence of a character in a string
+strtr¦strtr( string $string, string|array $from, ?string $to = null ): string¦Translate characters or replace substrings
+wordwrap¦wordwrap( string $string, int $width = 75, string $break = "\n", bool $cut_long_words = false ): string¦Wraps a string to a given number of characters
+chunk_split¦chunk_split( string $string, int $length = 76, string $separator = "\r\n" ): string¦Split a string into smaller chunks
+similar_text¦similar_text( string $string1, string $string2, float &$percent = null ): int¦Calculate the similarity between two strings
+levenshtein¦levenshtein( string $string1, string $string2, int $insertion_cost = 1, int $replacement_cost = 1, int $deletion_cost = 1 ): int¦Calculate Levenshtein distance between two strings
+md5¦md5( string $string, bool $binary = false ): string¦Calculate the md5 hash of a string
+sha1¦sha1( string $string, bool $binary = false ): string¦Calculate the sha1 hash of a string
+crc32¦crc32( string $string ): int¦Calculates the crc32 polynomial of a string
+hash¦hash( string $algo, string $data, bool $binary = false, array $options = [] ): string¦Generate a hash value (message digest)
+hash_hmac¦hash_hmac( string $algo, string $data, string $key, bool $binary = false ): string¦Generate a keyed hash value using the HMAC method
+password_hash¦password_hash( string $password, string|int|null $algo, array $options = [] ): string¦Creates a password hash
+password_verify¦password_verify( string $password, string $hash ): bool¦Verifies that a password matches a hash
+base64_encode¦base64_encode( string $string ): string¦Encodes data with MIME base64
+base64_decode¦base64_decode( string $string, bool $strict = false ): string|false¦Decodes data encoded with MIME base64
+bin2hex¦bin2hex( string $string ): string¦Convert binary data into hexadecimal representation
+hex2bin¦hex2bin( string $string ): string|false¦Decodes a hexadecimally encoded binary string
+urlencode¦urlencode( string $string ): string¦URL-encodes string
+urldecode¦urldecode( string $string ): string¦Decodes URL-encoded string
+rawurlencode¦rawurlencode( string $string ): string¦URL-encode according to RFC 3986
+http_build_query¦http_build_query( array|object $data, string $numeric_prefix = "", ?string $arg_separator = null, int $encoding_type = PHP_QUERY_RFC1738 ): string¦Generate URL-encoded query string
+parse_str¦parse_str( string $string, array &$result ): void¦Parses the string into variables
+parse_url¦parse_url( string $url, int $component = -1 ): int|string|array|null|false¦Parse a URL and return its components
+uniqid¦uniqid( string $prefix = "", bool $more_entropy = false ): string¦Generate a unique ID
+json_encode¦json_encode( mixed $value, int $flags = 0, int $depth = 512 ): string|false¦Returns the JSON representation of a value
+json_decode¦json_decode( string $json, ?bool $associative = null, int $depth = 512, int $flags = 0 ): mixed¦Decodes a JSON string
+serialize¦serialize( mixed $value ): string¦Generates a storable representation of a value
+unserialize¦unserialize( string $data, array $options = [] ): mixed¦Creates a PHP value from a stored representation
+preg_match¦preg_match( string $pattern, string $subject, array &$matches = null, int $flags = 0, int $offset = 0 ): int|false¦Perform a regular expression match
+preg_match_all¦preg_match_all( string $pattern, string $subject, array &$matches = null, int $flags = 0, int $offset = 0 ): int|false¦Perform a global regular expression match
+preg_replace¦preg_replace( string|array $pattern, string|array $replacement, string|array $subject, int $limit = -1, int &$count = null ): string|array|null¦Perform a regular expression search and replace
+preg_replace_callback¦preg_replace_callback( string|array $pattern, callable $callback, string|array $subject, int $limit = -1, int &$count = null, int $flags = 0 ): string|array|null¦Perform a regular expression search and replace using a callback
+preg_split¦preg_split( string $pattern, string $subject, int $limit = -1, int $flags = 0 ): array|false¦Split string by a regular expression
+preg_quote¦preg_quote( string $str, ?string $delimiter = null ): string¦Quote regular expression characters
+ctype_digit¦ctype_digit( mixed $text ): bool¦Check for numeric character(s)
+ctype_alpha¦ctype_alpha( mixed $text ): bool¦Check for alphabetic character(s)
+ctype_alnum¦ctype_alnum( mixed $text ): bool¦Check for alphanumeric character(s)
+# arrays
+count¦count( Countable|array $value, int $mode = COUNT_NORMAL ): int¦Counts all elements in an array or in a Countable object
+sizeof¦sizeof( Countable|array $value, int $mode = COUNT_NORMAL ): int¦Alias of count
+is_array¦is_array( mixed $value ): bool¦Finds whether a variable is an array
+array_is_list¦array_is_list( array $array ): bool¦Checks whether a given array is a list
+array_merge¦array_merge( array ...$arrays ): array¦Merge one or more arrays
+array_merge_recursive¦array_merge_recursive( array ...$arrays ): array¦Merge one or more arrays recursively
+array_replace¦array_replace( array $array, array ...$replacements ): array¦Replaces elements from passed arrays into the first array
+array_keys¦array_keys( array $array, mixed $filter_value, bool $strict = false ): array¦Return all the keys or a subset of the keys of an array
+array_values¦array_values( array $array ): array¦Return all the values of an array
+array_map¦array_map( ?callable $callback, array $array, array ...$arrays ): array¦Applies the callback to the elements of the given arrays
+array_filter¦array_filter( array $array, ?callable $callback = null, int $mode = 0 ): array¦Filters elements of an array using a callback function
+array_reduce¦array_reduce( array $array, callable $callback, mixed $initial = null ): mixed¦Iteratively reduce the array to a single value using a callback function
+array_walk¦array_walk( array|object &$array, callable $callback, mixed $arg ): bool¦Apply a user supplied function to every member of an array
+array_key_exists¦array_key_exists( string|int $key, array $array ): bool¦Checks if the given key or index exists in the array
+array_key_first¦array_key_first( array $array ): int|string|null¦Gets the first key of an array
+array_key_last¦array_key_last( array $array ): int|string|null¦Gets the last key of an array
+in_array¦in_array( mixed $needle, array $haystack, bool $strict = false ): bool¦Checks if a value exists in an array
+array_search¦array_search( mixed $needle, array $haystack, bool $strict = false ): int|string|false¦Searches the array for a given value and returns the first corresponding key if successful
+array_push¦array_push( array &$array, mixed ...$values ): int¦Push one or more elements onto the end of array
+array_pop¦array_pop( array &$array ): mixed¦Pop the element off the end of array
+array_shift¦array_shift( array &$array ): mixed¦Shift an element off the beginning of array
+array_unshift¦array_unshift( array &$array, mixed ...$values ): int¦Prepend one or more elements to the beginning of an array
+array_slice¦array_slice( array $array, int $offset, ?int $length = null, bool $preserve_keys = false ): array¦Extract a slice of the array
+array_splice¦array_splice( array &$array, int $offset, ?int $length = null, mixed $replacement = [] ): array¦Remove a portion of the array and replace it with something else
+array_unique¦array_unique( array $array, int $flags = SORT_STRING ): array¦Removes duplicate values from an array
+array_reverse¦array_reverse( array $array, bool $preserve_keys = false ): array¦Return an array with elements in reverse order
+array_sum¦array_sum( array $array ): int|float¦Calculate the sum of values in an array
+array_product¦array_product( array $array ): int|float¦Calculate the product of values in an array
+array_combine¦array_combine( array $keys, array $values ): array¦Creates an array by using one array for keys and another for its values
+array_flip¦array_flip( array $array ): array¦Exchanges all keys with their associated values in an array
+array_fill¦array_fill( int $start_index, int $count, mixed $value ): array¦Fill an array with values
+array_fill_keys¦array_fill_keys( array $keys, mixed $value ): array¦Fill an array with values, specifying keys
+array_column¦array_column( array $array, int|string|null $column_key, int|string|null $index_key = null ): array¦Return the values from a single column in the input array
+array_chunk¦array_chunk( array $array, int $length, bool $preserve_keys = false ): array¦Split an array into chunks
+array_diff¦array_diff( array $array, array ...$arrays ): array¦Computes the difference of arrays
+array_diff_key¦array_diff_key( array $array, array ...$arrays ): array¦Computes the difference of arrays using keys for comparison
+array_intersect¦array_intersect( array $array, array ...$arrays ): array¦Computes the intersection of arrays
+array_intersect_key¦array_intersect_key( array $array, array ...$arrays ): array¦Computes the intersection of arrays using keys for comparison
+array_rand¦array_rand( array $array, int $num = 1 ): int|string|array¦Pick one or more random keys out of an array
+array_pad¦array_pad( array $array, int $length, mixed $value ): array¦Pad array to the specified length with a value
+array_count_values¦array_count_values( array $array ): array¦Counts all the values of an array
+range¦range( string|int|float $start, string|int|float $end, int|float $step = 1 ): array¦Create an array containing a range of elements
+compact¦compact( array|string $var_name, array|string ...$var_names ): array¦Create array containing variables and their values
+extract¦extract( array &$array, int $flags = EXTR_OVERWRITE, string $prefix = "" ): int¦Import variables into the current symbol table from an array
+sort¦sort( array &$array, int $flags = SORT_REGULAR ): bool¦Sort an array in ascending order
+rsort¦rsort( array &$array, int $flags = SORT_REGULAR ): bool¦Sort an array in descending order
+usort¦usort( array &$array, callable $callback ): bool¦Sort an array by values using a user-defined comparison function
+uasort¦uasort( array &$array, callable $callback ): bool¦Sort an array with a user-defined comparison function and maintain index association
+uksort¦uksort( array &$array, callable $callback ): bool¦Sort an array by keys using a user-defined comparison function
+ksort¦ksort( array &$array, int $flags = SORT_REGULAR ): bool¦Sort an array by key in ascending order
+krsort¦krsort( array &$array, int $flags = SORT_REGULAR ): bool¦Sort an array by key in descending order
+asort¦asort( array &$array, int $flags = SORT_REGULAR ): bool¦Sort an array in ascending order and maintain index association
+arsort¦arsort( array &$array, int $flags = SORT_REGULAR ): bool¦Sort an array in descending order and maintain index association
+shuffle¦shuffle( array &$array ): bool¦Shuffle an array
+min¦min( mixed $value, mixed ...$values ): mixed¦Find lowest value
+max¦max( mixed $value, mixed ...$values ): mixed¦Find highest value
+current¦current( array|object $array ): mixed¦Return the current element in an array
+key¦key( array|object $array ): int|string|null¦Fetch a key from an array
+next¦next( array|object &$array ): mixed¦Advance the internal pointer of an array
+reset¦reset( array|object &$array ): mixed¦Set the internal pointer of an array to its first element
+end¦end( array|object &$array ): mixed¦Set the internal pointer of an array to its last element
+iterator_to_array¦iterator_to_array( Traversable $iterator, bool $preserve_keys = true ): array¦Copy the iterator into an array
+# types and variables
+isset¦isset( mixed $var, mixed ...$vars ): bool¦Determine if a variable is declared and is different than null
+empty¦empty( mixed $var ): bool¦Determine whether a variable is empty
+unset¦unset( mixed $var, mixed ...$vars ): void¦Unset a given variable
+is_string¦is_string( mixed $value ): bool¦Find whether the type of a variable is string
+is_int¦is_int( mixed $value ): bool¦Find whether the type of a variable is integer
+is_float¦is_float( mixed $value ): bool¦Finds whether the type of a variable is float
+is_numeric¦is_numeric( mixed $value ): bool¦Finds whether a variable is a number or a numeric string
+is_bool¦is_bool( mixed $value ): bool¦Finds out whether a variable is a boolean
+is_null¦is_null( mixed $value ): bool¦Finds whether a variable is null
+is_object¦is_object( mixed $value ): bool¦Finds whether a variable is an object
+is_callable¦is_callable( mixed $value, bool $syntax_only = false, string &$callable_name = null ): bool¦Verify that a value can be called as a function from the current scope
+is_a¦is_a( mixed $object_or_class, string $class, bool $allow_string = false ): bool¦Checks if the object is of this class or has this class as one of its parents
+is_subclass_of¦is_subclass_of( mixed $object_or_class, string $class, bool $allow_string = true ): bool¦Checks if the object has this class as one of its parents or implements it
+intval¦intval( mixed $value, int $base = 10 ): int¦Get the integer value of a variable
+floatval¦floatval( mixed $value ): float¦Get float value of a variable
+strval¦strval( mixed $value ): string¦Get string value of a variable
+boolval¦boolval( mixed $value ): bool¦Get the boolean value of a variable
+settype¦settype( mixed &$var, string $type ): bool¦Set the type of a variable
+gettype¦gettype( mixed $value ): string¦Get the type of a variable
+get_debug_type¦get_debug_type( mixed $value ): string¦Gets the type name of a PHP variable
+get_class¦get_class( object $object ): string¦Returns the name of the class of an object
+get_parent_class¦get_parent_class( object|string $object_or_class ): string|false¦Retrieves the parent class name for object or class
+get_object_vars¦get_object_vars( object $object ): array¦Gets the properties of the given object
+method_exists¦method_exists( object|string $object_or_class, string $method ): bool¦Checks if the class method exists
+property_exists¦property_exists( object|string $object_or_class, string $property ): bool¦Checks if the object or class has a property
+class_exists¦class_exists( string $class, bool $autoload = true ): bool¦Checks if the class has been defined
+function_exists¦function_exists( string $function ): bool¦Return true if the given function has been defined
+call_user_func¦call_user_func( callable $callback, mixed ...$args ): mixed¦Call the callback given by the first parameter
+call_user_func_array¦call_user_func_array( callable $callback, array $args ): mixed¦Call a callback with an array of parameters
+func_get_args¦func_get_args(): array¦Returns an array comprising a function's argument list
+var_dump¦var_dump( mixed $value, mixed ...$values ): void¦Dumps information about a variable
+print_r¦print_r( mixed $value, bool $return = false ): string|bool¦Prints human-readable information about a variable
+var_export¦var_export( mixed $value, bool $return = false ): ?string¦Outputs or returns a parsable string representation of a variable
+define¦define( string $constant_name, mixed $value, bool $case_insensitive = false ): bool¦Defines a named constant
+defined¦defined( string $constant_name ): bool¦Checks whether a given named constant exists
+constant¦constant( string $name ): mixed¦Returns the value of a constant
+filter_var¦filter_var( mixed $value, int $filter = FILTER_DEFAULT, array|int $options = 0 ): mixed¦Filters a variable with a specified filter
+# math
+abs¦abs( int|float $num ): int|float¦Absolute value
+ceil¦ceil( int|float $num ): float¦Round fractions up
+floor¦floor( int|float $num ): float¦Round fractions down
+round¦round( int|float $num, int $precision = 0, int $mode = PHP_ROUND_HALF_UP ): float¦Rounds a float
+sqrt¦sqrt( float $num ): float¦Square root
+pow¦pow( mixed $num, mixed $exponent ): int|float|object¦Exponential expression
+intdiv¦intdiv( int $num1, int $num2 ): int¦Integer division
+fmod¦fmod( float $num1, float $num2 ): float¦Returns the floating point remainder (modulo) of the division of the arguments
+rand¦rand( int $min, int $max ): int¦Generate a random integer
+mt_rand¦mt_rand( int $min, int $max ): int¦Generate a random value via the Mersenne Twister Random Number Generator
+random_int¦random_int( int $min, int $max ): int¦Get a cryptographically secure, uniformly selected integer
+pi¦pi(): float¦Get value of pi
+log¦log( float $num, float $base = M_E ): float¦Natural logarithm
+exp¦exp( float $num ): float¦Calculates the exponent of e
+is_nan¦is_nan( float $num ): bool¦Finds whether a value is not a number
+base_convert¦base_convert( string $num, int $from_base, int $to_base ): string¦Convert a number between arbitrary bases
+dechex¦dechex( int $num ): string¦Decimal to hexadecimal
+hexdec¦hexdec( string $hex_string ): int|float¦Hexadecimal to decimal
+decbin¦decbin( int $num ): string¦Decimal to binary
+bindec¦bindec( string $binary_string ): int|float¦Binary to decimal
+# date and time
+time¦time(): int¦Return current Unix timestamp
+microtime¦microtime( bool $as_float = false ): string|float¦Return current Unix timestamp with microseconds
+date¦date( string $format, ?int $timestamp = null ): string¦Format a Unix timestamp
+gmdate¦gmdate( string $format, ?int $timestamp = null ): string¦Format a GMT/UTC date/time
+strtotime¦strtotime( string $datetime, ?int $baseTimestamp = null ): int|false¦Parse about any English textual datetime description into a Unix timestamp
+mktime¦mktime( int $hour, ?int $minute = null, ?int $second = null, ?int $month = null, ?int $day = null, ?int $year = null ): int|false¦Get Unix timestamp for a date
+checkdate¦checkdate( int $month, int $day, int $year ): bool¦Validate a Gregorian date
+date_default_timezone_set¦date_default_timezone_set( string $timezoneId ): bool¦Sets the default timezone used by all date/time functions in a script
+date_default_timezone_get¦date_default_timezone_get(): string¦Gets the default timezone used by all date/time functions in a script
+sleep¦sleep( int $seconds ): int¦Delay execution
+usleep¦usleep( int $microseconds ): void¦Delay execution in microseconds
+# files
+file_get_contents¦file_get_contents( string $filename, bool $use_include_path = false, ?resource $context = null, int $offset = 0, ?int $length = null ): string|false¦Reads entire file into a string
+file_put_contents¦file_put_contents( string $filename, mixed $data, int $flags = 0, ?resource $context = null ): int|false¦Write data to a file
+file¦file( string $filename, int $flags = 0, ?resource $context = null ): array|false¦Reads entire file into an array
+fopen¦fopen( string $filename, string $mode, bool $use_include_path = false, ?resource $context = null ): resource|false¦Opens file or URL
+fclose¦fclose( resource $stream ): bool¦Closes an open file pointer
+fgets¦fgets( resource $stream, ?int $length = null ): string|false¦Gets line from file pointer
+fread¦fread( resource $stream, int $length ): string|false¦Binary-safe file read
+fwrite¦fwrite( resource $stream, string $data, ?int $length = null ): int|false¦Binary-safe file write
+fputcsv¦fputcsv( resource $stream, array $fields, string $separator = ",", string $enclosure = "\"", string $escape = "\\", string $eol = "\n" ): int|false¦Format line as CSV and write to file pointer
+fgetcsv¦fgetcsv( resource $stream, ?int $length = null, string $separator = ",", string $enclosure = "\"", string $escape = "\\" ): array|false¦Gets line from file pointer and parse for CSV fields
+file_exists¦file_exists( string $filename ): bool¦Checks whether a file or directory exists
+is_file¦is_file( string $filename ): bool¦Tells whether the filename is a regular file
+is_dir¦is_dir( string $filename ): bool¦Tells whether the filename is a directory
+is_readable¦is_readable( string $filename ): bool¦Tells whether a file exists and is readable
+is_writable¦is_writable( string $filename ): bool¦Tells whether the filename is writable
+mkdir¦mkdir( string $directory, int $permissions = 0777, bool $recursive = false, ?resource $context = null ): bool¦Makes directory
+unlink¦unlink( string $filename, ?resource $context = null ): bool¦Deletes a file
+rename¦rename( string $from, string $to, ?resource $context = null ): bool¦Renames a file or directory
+copy¦copy( string $from, string $to, ?resource $context = null ): bool¦Copies file
+basename¦basename( string $path, string $suffix = "" ): string¦Returns trailing name component of path
+dirname¦dirname( string $path, int $levels = 1 ): string¦Returns a parent directory's path
+pathinfo¦pathinfo( string $path, int $flags = PATHINFO_ALL ): array|string¦Returns information about a file path
+realpath¦realpath( string $path ): string|false¦Returns canonicalized absolute pathname
+glob¦glob( string $pattern, int $flags = 0 ): array|false¦Find pathnames matching a pattern
+scandir¦scandir( string $directory, int $sorting_order = SCANDIR_SORT_ASCENDING, ?resource $context = null ): array|false¦List files and directories inside the specified path
+filesize¦filesize( string $filename ): int|false¦Gets file size
+filemtime¦filemtime( string $filename ): int|false¦Gets file modification time
+touch¦touch( string $filename, ?int $mtime = null, ?int $atime = null ): bool¦Sets access and modification time of file
+tempnam¦tempnam( string $directory, string $prefix ): string|false¦Create file with unique file name
+sys_get_temp_dir¦sys_get_temp_dir(): string¦Returns directory path used for temporary files
+# runtime
+header¦header( string $header, bool $replace = true, int $response_code = 0 ): void¦Send a raw HTTP header
+setcookie¦setcookie( string $name, string $value = "", array|int $expires_or_options = 0, string $path = "", string $domain = "", bool $secure = false, bool $httponly = false ): bool¦Send a cookie
+session_start¦session_start( array $options = [] ): bool¦Start new or resume existing session
+error_log¦error_log( string $message, int $message_type = 0, ?string $destination = null, ?string $additional_headers = null ): bool¦Send an error message to the defined error handling routines
+trigger_error¦trigger_error( string $message, int $error_level = E_USER_NOTICE ): bool¦Generates a user-level error/warning/notice message
+set_error_handler¦set_error_handler( ?callable $callback, int $error_levels = E_ALL ): ?callable¦Sets a user-defined error handler function
+ini_set¦ini_set( string $option, string|int|float|bool|null $value ): string|false¦Sets the value of a configuration option
+getenv¦getenv( ?string $name = null, bool $local_only = false ): string|array|false¦Gets the value of an environment variable
+ob_start¦ob_start( $callback = null, int $chunk_size = 0, int $flags = PHP_OUTPUT_HANDLER_STDFLAGS ): bool¦Turn on output buffering
+ob_get_clean¦ob_get_clean(): string|false¦Get current buffer contents and delete current output buffer
+memory_get_usage¦memory_get_usage( bool $real_usage = false ): int¦Returns the amount of memory allocated to PHP
+php_sapi_name¦php_sapi_name(): string|false¦Returns the type of interface between web server and PHP
+phpversion¦phpversion( ?string $extension = null ): string|false¦Gets the current PHP version
+version_compare¦version_compare( string $version1, string $version2, ?string $operator = null ): int|bool¦Compares two "PHP-standardized" version number strings
+spl_autoload_register¦spl_autoload_register( ?callable $callback = null, bool $throw = true, bool $prepend = false ): bool¦Register given function as __autoload() implementation
+exit¦exit( string|int $status = 0 ): never¦Output a message and terminate the current script
+die¦die( string|int $status = 0 ): never¦Equivalent to exit

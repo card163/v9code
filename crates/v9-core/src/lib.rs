@@ -9,6 +9,7 @@ pub mod git;
 pub mod link;
 pub mod net;
 pub mod rpc;
+pub mod quota;
 pub mod transport;
 
 pub mod recovery;

@@ -284,6 +284,7 @@ impl State {
 
     pub fn delete_connection(&mut self, id: &str) {
         self.connections.retain(|c| c.id != id);
+        self.limits.retain(|(connection, _)| connection != id);
         self.agent_picks.retain(|(c, _)| c != id);
         if self.last_agent.as_deref() == Some(id) {
             self.last_agent = None;

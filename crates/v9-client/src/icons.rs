@@ -89,6 +89,14 @@ pub enum Icon {
     Sparkle,
     /// A speech bubble holding a character: language.
     Translate,
+    /// A head and shoulders: the account.
+    User,
+    /// A desktop screen on a stand: another computer.
+    Monitor,
+    /// An open laptop: a Mac.
+    Laptop,
+    /// The four panes of the Windows mark.
+    Windows,
     /// Download arrow above a baseline.
     Download,
 }
@@ -131,6 +139,11 @@ const ACTIVITY_ICON_SCALE: f32 = 1.4;
 /// Draws `icon` centred in `r`, about 16 units across.
 pub fn paint(p: &Painter, icon: Icon, r: Rect, color: Color32) {
     paint_icon(p, icon, r.center(), color, 1.0);
+}
+
+/// Like [`paint`], at `scale` times the size, centred on `c` (badges).
+pub fn paint_scaled(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
+    paint_icon(p, icon, c, color, scale);
 }
 
 fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
@@ -193,6 +206,33 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
             pts.push(pts[0]);
             line(p, &pts, s);
             p.circle_filled(at(5.5, -5.5), 1.0, color);
+        }
+        Icon::Monitor => {
+            p.rect_stroke(Rect::from_center_size(at(0.0, -1.5), vec2(16.0, 10.5)), 2.0, s, StrokeKind::Middle);
+            line(p, &[at(0.0, 3.8), at(0.0, 7.0)], s);
+            line(p, &[at(-4.0, 7.2), at(4.0, 7.2)], s);
+        }
+        Icon::Laptop => {
+            p.rect_stroke(Rect::from_center_size(at(0.0, -1.8), vec2(13.0, 9.0)), 1.8, s, StrokeKind::Middle);
+            line(p, &[at(-8.0, 5.0), at(8.0, 5.0)], s);
+            line(p, &[at(-8.0, 5.0), at(-6.5, 2.9)], s);
+            line(p, &[at(8.0, 5.0), at(6.5, 2.9)], s);
+        }
+        Icon::Windows => {
+            // four panes, the left ones a little taller, as the mark is drawn
+            for (x, y, h) in [(-7.0, -6.5, 6.0), (0.5, -7.2, 6.7), (-7.0, 0.5, 6.0), (0.5, 0.5, 6.7)] {
+                p.rect_filled(Rect::from_min_size(at(x, y), vec2(6.5, h) * scale), 0.5, color);
+            }
+        }
+        Icon::User => {
+            p.circle_stroke(at(0.0, -3.2), 3.4, s);
+            // shoulders: an arc under the head
+            let mut pts = Vec::new();
+            for k in 0..=10 {
+                let a = std::f32::consts::PI * (1.0 + k as f32 / 10.0);
+                pts.push(at(a.cos() * 6.6, 8.2 + a.sin() * 5.6));
+            }
+            line(p, &pts, s);
         }
         Icon::Translate => {
             p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), 3.0, s, StrokeKind::Inside);
@@ -577,7 +617,7 @@ pub fn button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -
 /// An icon button with a larger glyph for the activity bar.
 pub fn activity_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -> Response {
     let scale = match icon {
-        Icon::Plus | Icon::Chat | Icon::ModeCode | Icon::Branch | Icon::Gear => ACTIVITY_ICON_SCALE,
+        Icon::Plus | Icon::Chat | Icon::ModeCode | Icon::Branch | Icon::Gear | Icon::User | Icon::Monitor => ACTIVITY_ICON_SCALE,
         _ => 1.0,
     };
     button_with_scale(ui, icon, tip, selected, p, scale)

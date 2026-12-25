@@ -28,6 +28,17 @@ pub struct AcpClient {
     next: Arc<AtomicI64>,
 }
 
+struct PendingRequest<'a> {
+    pending: &'a Pending,
+    key: String,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.key);
+    }
+}
+
 impl AcpClient {
     pub fn new(lines: Lines) -> (AcpClient, mpsc::UnboundedReceiver<Incoming>) {
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -72,10 +83,10 @@ impl AcpClient {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let id = Value::from(self.next.fetch_add(1, Ordering::Relaxed));
         let (done_tx, done_rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.to_string(), done_tx);
+        let pending = PendingRequest { pending: &self.pending, key: id.to_string() };
+        self.pending.lock().unwrap().insert(pending.key.clone(), done_tx);
         let line = Msg::Request { id: id.clone(), method: method.into(), params }.to_line();
         if self.tx.forward(line).await.is_err() {
-            self.pending.lock().unwrap().remove(&id.to_string());
             return Err(RpcError::internal("the connection closed"));
         }
         done_rx.await.unwrap_or_else(|_| Err(RpcError::internal("the connection closed")))

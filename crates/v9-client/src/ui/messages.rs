@@ -324,7 +324,8 @@ fn edit_box(ui: &mut egui::Ui, edit: &mut Editing, item: &Item, col: f32, p: &th
                                 let Some(tex) = pic_texture(ui.ctx(), ui.make_persistent_id(("edit-pic", data.len(), i)), data) else { continue };
                                 let [w, h] = tex.size();
                                 let sc = (72.0 / h as f32).min(1.0);
-                                let img = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * sc, h as f32 * sc)).corner_radius(8));
+                                let img = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * sc, h as f32 * sc)).corner_radius(8).sense(egui::Sense::click()));
+                                file_menu::attach_image(&img, file_menu::Pic::Data(data), None);
                                 // a small cross on the corner takes the picture out
                                 let cross = egui::Rect::from_center_size(egui::pos2(img.rect.right() - 9.0, img.rect.top() + 9.0), egui::vec2(18.0, 18.0));
                                 let resp = ui.interact(cross, ui.make_persistent_id(("edit-pic-x", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Remove image"));
@@ -393,11 +394,8 @@ fn edit_info_mark(ui: &mut egui::Ui, p: &theme::Palette) {
     ui.painter().circle_filled(c - egui::vec2(0.0, 3.6), 1.1, ink);
     ui.painter().line_segment([c - egui::vec2(0.0, 1.0), c + egui::vec2(0.0, 4.2)], egui::Stroke::new(1.6, ink));
     if info.hovered() {
-        egui::Area::new(egui::Id::NULL.with("edit-info-tip")).order(egui::Order::Tooltip).fixed_pos(egui::pos2(rect.right() - 300.0, rect.bottom() + 8.0)).interactable(false).show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(Color32::from_rgb(17, 17, 17)).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_max_width(272.0);
-                ui.add(egui::Label::new(RichText::new(tr("Saving sends this as your latest message and restarts from here.")).size(15.0).color(Color32::WHITE)));
-            });
+        theme::show_tip(egui::Tooltip::for_widget(&info).gap(8.0), egui::RectAlign::BOTTOM_END, || {
+            tr("Saving sends this as your latest message and restarts from here.").to_owned()
         });
     }
 }

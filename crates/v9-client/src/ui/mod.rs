@@ -20,10 +20,12 @@ use crate::terminal;
 use crate::theme::{self, Tip};
 
 pub(crate) mod document;
+mod account;
 mod actions;
 mod artifact;
 mod chat;
 mod question;
+mod remote;
 mod chat_layout;
 mod composer;
 mod composer_footer;
@@ -52,6 +54,7 @@ mod side_file;
 mod trend;
 pub mod file_menu;
 mod usage;
+mod usage_resets;
 mod voice_ui;
 mod widgets;
 mod window;
@@ -234,7 +237,15 @@ pub struct App {
     settings_open: bool,
     /// Which settings page is showing (index into `SETTINGS_PAGES`).
     settings_page: usize,
+    /// The platform account: signed in or not, and the user's picture.
+    account: crate::account::Account,
+    avatar_tex: account::AvatarTexture,
+    login: account::LoginPage,
+    /// Sessions with other devices: this window controlling one, or being controlled.
+    remote: crate::remote::manager::Manager,
+    remote_ui: remote::RemoteUi,
     settings_search: String,
+    agent_usage: HashMap<String, usage_resets::AgentUsage>,
     /// The Skills page of the settings.
     skills: SkillsView,
     probes: std::collections::HashMap<String, String>,
@@ -288,6 +299,8 @@ pub struct App {
     sidebar_open: bool,
     /// The left sidebar shows Git instead of chats or files.
     source_sidebar: bool,
+    /// The sidebar lists the user's other computers instead of the threads (the devices button of the rail).
+    devices_sidebar: bool,
     /// The widths and animation state used by the window layout.
     side_w: f32,
     side_gen: u32,
@@ -328,6 +341,8 @@ pub struct App {
     chat_stats: ChatStats,
     /// A picture from the message box shown large over the window.
     viewing: Option<egui::TextureHandle>,
+    /// The pixels of what `viewing` shows (at full size), for copying it.
+    viewing_pic: Option<Arc<egui::ColorImage>>,
     /// Threads whose agent the app has already tried to start by itself.
     started: std::collections::HashSet<String>,
     /// Threads whose connection dropped: the attempt about to be made and when.
@@ -416,15 +431,21 @@ impl App {
         if !state.theme.is_empty() {
             apply_theme(&ctx, &state.theme);
         }
-        App {
+        let app = App {
             update: crate::update::spawn(repaint.clone()),
             version_check: None,
             settings_open: state.connections.is_empty(),
-            settings_page: 0,
+            settings_page: SETTINGS_PAGES.iter().position(|page| page.title == "Connections").unwrap_or(0),
+            account: crate::account::Account::load(crate::account::path_for(&path), repaint.clone()),
+            avatar_tex: None,
+            login: Default::default(),
+            remote: Default::default(),
+            remote_ui: Default::default(),
             settings_search: String::new(),
+            agent_usage: HashMap::new(),
             skills: SkillsView::default(),
             state,
-            backend: Backend::start(repaint),
+            backend: Backend::start(repaint.clone()),
             path,
             draft: Draft::default(),
             probes: Default::default(),
@@ -457,6 +478,7 @@ impl App {
             chat_rect: None,
             sidebar_open: true,
             source_sidebar: false,
+            devices_sidebar: false,
             side_w: 310.0,
             side_gen: 0,
             pane_w: 480.0,
@@ -511,6 +533,7 @@ impl App {
             estimate_cold: true,
             chat_stats: ChatStats::default(),
             viewing: None,
+            viewing_pic: None,
             started: Default::default(),
             reconnect: HashMap::new(),
             restoring: HashMap::new(),
@@ -548,7 +571,9 @@ impl App {
             want_diff: false,
             confirm_restore: None,
             undone: Default::default(),
-        }
+        };
+        app.install_remote(repaint);
+        app
     }
 
 }
@@ -609,6 +634,8 @@ impl eframe::App for App {
         while let Ok(id) = self.notice_clicks.1.try_recv() {
             self.open_notice(ctx, id);
         }
+        self.tend_account(ctx);
+        self.tend_remote(ctx);
         self.drain(ctx, ui.input(|i| !i.focused || i.viewport().minimized == Some(true)));
         self.pay_assist();
         self.send_queued();
@@ -669,6 +696,7 @@ impl eframe::App for App {
         } else {
             self.apply_pending_editor_font(ui.ctx());
             self.skills.stale();
+            self.close_usage_dialogs();
             if self.state.code_mode && self.code.search_key(ui) {
                 self.source_sidebar = false;
                 self.show_sidebar();
@@ -689,6 +717,7 @@ impl eframe::App for App {
             self.restore_dialog(ui.ctx(), &mut actions);
             self.add_project_dialog(ui.ctx());
         }
+        self.remote_dialogs(ui.ctx());
         if actions.iter().any(|a| matches!(a, Action::Select(_) | Action::NewThread)) {
             // picking or starting a thread brings the conversation tab forward
             self.code.file_front = false;
@@ -707,6 +736,7 @@ impl eframe::App for App {
                 a => self.apply(a),
             }
         }
+        self.backend.set_focus(self.state.selected.as_deref());
         self.take_code_folds();
         self.save_soon(false);
         if self.dirty {

@@ -14,15 +14,19 @@ use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
 mod brackets;
+mod builtins;
+mod defs;
 mod editor;
 mod explorer;
 mod fileops;
 mod folds;
+mod follow;
 mod fonts;
 mod gitdiff;
 mod files;
 mod lang;
 mod openfile;
+mod peek;
 mod render;
 mod scopes;
 mod search;
@@ -45,6 +49,14 @@ use self::brackets::*;
 use self::folds::*;
 #[allow(unused_imports)]
 use self::symbols::*;
+#[allow(unused_imports)]
+use self::builtins::*;
+#[allow(unused_imports)]
+use self::defs::*;
+#[allow(unused_imports)]
+use self::follow::*;
+#[allow(unused_imports)]
+use self::peek::*;
 
 #[derive(Clone, Copy, PartialEq)]
 enum MarkdownMode { Preview, Inline, Source }
@@ -133,6 +145,10 @@ pub struct CodeView {
     pub opts: crate::model::EditorOpts,
     /// Lines whose blocks the screenshot demo folds as soon as the file is analysed.
     demo_folds: Vec<usize>,
+    /// What the project declares, for going to the definition of a name (see `defs` and `peek`).
+    defs: DefsState,
+    /// The pointer on names, the card and list of declarations, and the history of jumps.
+    track: Track,
 }
 
 /// A piece of a file the user sent to the chat from the editor's menu.
@@ -173,6 +189,9 @@ enum MenuAct {
     Paste,
     SelectAll,
     ToChat,
+    GoTo,
+    Peek,
+    Usages,
 }
 
 /// How long the user must stop typing before the agent is asked, in seconds.
@@ -359,6 +378,7 @@ impl CodeView {
 
     pub fn refresh(&mut self) {
         self.listings.clear();
+        self.defs.stale = true;
     }
 
     /// Opens another project's folder: tabs of the old one stay open.
@@ -383,7 +403,10 @@ impl CodeView {
     pub fn save_active(&mut self) {
         if let Some(f) = self.tabs.get_mut(self.active) {
             match f.save() {
-                Ok(()) => self.notice = None,
+                Ok(()) => {
+                    self.notice = None;
+                    self.defs.stale = true;
+                }
                 Err(e) => self.notice = Some(trf("Could not save {}: {}", &[&f.name(), &e])),
             }
         }

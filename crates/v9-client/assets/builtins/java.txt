@@ -1,0 +1,97 @@
+# Java: name¦signature¦what it does. `@Owner.name` is reached through the name (Math.max); `Owner.name` is a method of a value of that type.
+@System.out.println¦void println(Object x)¦Prints an object and then terminates the line
+@System.out.print¦void print(Object x)¦Prints an object
+@System.out.printf¦PrintStream printf(String format, Object... args)¦Writes a formatted string
+@System.err.println¦void println(Object x)¦Prints an object to the standard error stream and then terminates the line
+@System.currentTimeMillis¦static long currentTimeMillis()¦Returns the current time in milliseconds
+@System.nanoTime¦static long nanoTime()¦Returns the current value of the running JVM's high-resolution time source, in nanoseconds
+@System.exit¦static void exit(int status)¦Terminates the currently running Java Virtual Machine
+@System.getProperty¦static String getProperty(String key)¦Gets the system property indicated by the key
+@System.getenv¦static String getenv(String name)¦Gets the value of the specified environment variable
+@System.arraycopy¦static void arraycopy(Object src, int srcPos, Object dest, int destPos, int length)¦Copies an array from the source array to the destination array
+String.length¦int length()¦Returns the length of the string
+String.charAt¦char charAt(int index)¦Returns the char value at the specified index
+String.substring¦String substring(int beginIndex, int endIndex)¦Returns a substring of the string
+String.indexOf¦int indexOf(String str)¦Returns the index of the first occurrence of the substring, or -1
+String.lastIndexOf¦int lastIndexOf(String str)¦Returns the index of the last occurrence of the substring, or -1
+String.equals¦boolean equals(Object anObject)¦Compares the string to the specified object
+String.equalsIgnoreCase¦boolean equalsIgnoreCase(String anotherString)¦Compares two strings, ignoring case considerations
+String.compareTo¦int compareTo(String anotherString)¦Compares two strings lexicographically
+String.isEmpty¦boolean isEmpty()¦Returns true if the length is 0
+String.isBlank¦boolean isBlank()¦Returns true if the string is empty or contains only white space
+String.split¦String[] split(String regex)¦Splits the string around matches of the regular expression
+String.trim¦String trim()¦Returns the string with leading and trailing white space removed
+String.strip¦String strip()¦Returns the string with leading and trailing white space removed, as defined by Character.isWhitespace
+String.toLowerCase¦String toLowerCase()¦Converts all of the characters to lower case
+String.toUpperCase¦String toUpperCase()¦Converts all of the characters to upper case
+String.contains¦boolean contains(CharSequence s)¦Returns true if the string contains the sequence
+String.startsWith¦boolean startsWith(String prefix)¦Tests if the string starts with the prefix
+String.endsWith¦boolean endsWith(String suffix)¦Tests if the string ends with the suffix
+String.replace¦String replace(CharSequence target, CharSequence replacement)¦Replaces each substring that matches the literal target sequence
+String.replaceAll¦String replaceAll(String regex, String replacement)¦Replaces each substring that matches the regular expression
+String.toCharArray¦char[] toCharArray()¦Converts the string to a new character array
+@String.format¦static String format(String format, Object... args)¦Returns a formatted string using the specified format string and arguments
+@String.valueOf¦static String valueOf(Object obj)¦Returns the string representation of the argument
+@String.join¦static String join(CharSequence delimiter, CharSequence... elements)¦Returns a string composed of copies of the elements joined together with the delimiter
+@Integer.parseInt¦static int parseInt(String s)¦Parses the string argument as a signed decimal integer
+@Integer.valueOf¦static Integer valueOf(int i)¦Returns an Integer instance representing the value
+@Integer.toString¦static String toString(int i)¦Returns a String object representing the integer
+@Long.parseLong¦static long parseLong(String s)¦Parses the string argument as a signed decimal long
+@Double.parseDouble¦static double parseDouble(String s)¦Returns a double initialized to the value of the string
+@Boolean.parseBoolean¦static boolean parseBoolean(String s)¦Parses the string argument as a boolean
+@Math.max¦static int max(int a, int b)¦Returns the greater of two values
+@Math.min¦static int min(int a, int b)¦Returns the smaller of two values
+@Math.abs¦static int abs(int a)¦Returns the absolute value
+@Math.pow¦static double pow(double a, double b)¦Returns the value of the first argument raised to the power of the second
+@Math.sqrt¦static double sqrt(double a)¦Returns the correctly rounded positive square root
+@Math.floor¦static double floor(double a)¦Returns the largest value that is not greater than the argument and is equal to an integer
+@Math.ceil¦static double ceil(double a)¦Returns the smallest value that is not less than the argument and is equal to an integer
+@Math.round¦static long round(double a)¦Returns the closest long to the argument
+@Math.random¦static double random()¦Returns a double value with a positive sign, greater than or equal to 0.0 and less than 1.0
+@Objects.equals¦static boolean equals(Object a, Object b)¦Returns true if the arguments are equal to each other
+@Objects.requireNonNull¦static <T> T requireNonNull(T obj)¦Checks that the specified object reference is not null
+@Objects.hash¦static int hash(Object... values)¦Generates a hash code for a sequence of input values
+@Arrays.asList¦static <T> List<T> asList(T... a)¦Returns a fixed-size list backed by the specified array
+@Arrays.sort¦static void sort(int[] a)¦Sorts the specified array into ascending order
+@Arrays.toString¦static String toString(int[] a)¦Returns a string representation of the contents of the array
+@Arrays.fill¦static void fill(int[] a, int val)¦Assigns the value to each element of the array
+@Collections.sort¦static <T extends Comparable<? super T>> void sort(List<T> list)¦Sorts the list into ascending order
+@Collections.unmodifiableList¦static <T> List<T> unmodifiableList(List<? extends T> list)¦Returns an unmodifiable view of the list
+@List.of¦static <E> List<E> of(E... elements)¦Returns an unmodifiable list containing the elements
+@Map.of¦static <K, V> Map<K, V> of(K k1, V v1)¦Returns an unmodifiable map containing the mappings
+List.add¦boolean add(E e)¦Appends the element to the end of the list
+List.get¦E get(int index)¦Returns the element at the position in the list
+List.set¦E set(int index, E element)¦Replaces the element at the position in the list
+List.size¦int size()¦Returns the number of elements
+List.isEmpty¦boolean isEmpty()¦Returns true if the list contains no elements
+List.contains¦boolean contains(Object o)¦Returns true if the list contains the element
+List.remove¦E remove(int index)¦Removes the element at the position in the list
+List.indexOf¦int indexOf(Object o)¦Returns the index of the first occurrence of the element, or -1
+List.clear¦void clear()¦Removes all of the elements
+List.forEach¦void forEach(Consumer<? super E> action)¦Performs the action for each element
+List.stream¦Stream<E> stream()¦Returns a sequential Stream with the collection as its source
+List.sort¦void sort(Comparator<? super E> c)¦Sorts the list according to the order induced by the comparator
+Map.put¦V put(K key, V value)¦Associates the value with the key
+Map.get¦V get(Object key)¦Returns the value to which the key is mapped, or null
+Map.getOrDefault¦V getOrDefault(Object key, V defaultValue)¦Returns the value to which the key is mapped, or the default if there is no mapping
+Map.containsKey¦boolean containsKey(Object key)¦Returns true if the map contains a mapping for the key
+Map.keySet¦Set<K> keySet()¦Returns a Set view of the keys
+Map.values¦Collection<V> values()¦Returns a Collection view of the values
+Map.entrySet¦Set<Map.Entry<K, V>> entrySet()¦Returns a Set view of the mappings
+Map.remove¦V remove(Object key)¦Removes the mapping for the key
+Map.putIfAbsent¦V putIfAbsent(K key, V value)¦Associates the key with the value if it is not already associated with a value
+Map.computeIfAbsent¦V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction)¦Computes the value using the function if the key is not already associated with one
+Map.size¦int size()¦Returns the number of key-value mappings
+Optional.isPresent¦boolean isPresent()¦Returns true if a value is present
+Optional.get¦T get()¦Returns the value if present, otherwise throws NoSuchElementException
+Optional.orElse¦T orElse(T other)¦Returns the value if present, otherwise returns other
+Optional.ifPresent¦void ifPresent(Consumer<? super T> action)¦Performs the action with the value, if present
+@Optional.of¦static <T> Optional<T> of(T value)¦Returns an Optional describing the given non-null value
+@Optional.empty¦static <T> Optional<T> empty()¦Returns an empty Optional instance
+Stream.map¦<R> Stream<R> map(Function<? super T, ? extends R> mapper)¦Returns a stream of the results of applying the function to the elements
+Stream.filter¦Stream<T> filter(Predicate<? super T> predicate)¦Returns a stream of the elements that match the predicate
+Stream.collect¦<R, A> R collect(Collector<? super T, A, R> collector)¦Performs a mutable reduction operation on the elements
+Stream.forEach¦void forEach(Consumer<? super T> action)¦Performs an action for each element of the stream
+Stream.count¦long count()¦Returns the count of elements in the stream
+Stream.toList¦List<T> toList()¦Accumulates the elements into an unmodifiable List
+@Thread.sleep¦static void sleep(long millis)¦Causes the currently executing thread to sleep for the specified number of milliseconds

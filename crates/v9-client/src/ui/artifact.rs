@@ -371,16 +371,31 @@ fn gallery_texture(ctx: &egui::Context, thread: &str, a: &Artifact) -> Option<eg
     }
 }
 
-fn image_clicked(ui: &mut egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect, id: egui::Id) -> bool {
-    egui::Image::new(tex).corner_radius(12).paint_at(ui, rect);
-    ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::ZoomIn).clicked()
+/// Where the picture of a gallery entry is on this computer (a remote one once fetched).
+fn gallery_path(thread: &str, a: &Artifact) -> Option<std::path::PathBuf> {
+    if a.remote {
+        fetched(thread, &a.path)?
+    } else {
+        Some(a.path.clone())
+    }
 }
 
-fn zoomable_image(ui: &mut egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect, id: egui::Id) {
-    if image_clicked(ui, tex, rect, id) {
+/// Paints the picture, gives it the copy / file menu on a right-click; true when it was clicked.
+fn image_clicked(ui: &mut egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect, id: egui::Id, path: &std::path::Path) -> bool {
+    egui::Image::new(tex).corner_radius(12).paint_at(ui, rect);
+    let resp = ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::ZoomIn);
+    super::file_menu::attach_image(&resp, super::file_menu::Pic::File(path), Some(path));
+    resp.clicked()
+}
+
+fn zoomable_image(ui: &mut egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect, id: egui::Id, path: &std::path::Path) {
+    if image_clicked(ui, tex, rect, id, path) {
         ui.ctx().data_mut(|d| d.insert_temp(id, true));
     }
-    if ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false) && lightbox(ui.ctx(), id.with("box"), tex) {
+    if ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false) && lightbox_view(ui.ctx(), id.with("box"), Some(super::file_menu::Pic::File(path)), |ui, rect| {
+        paint_enlarged(ui, rect.shrink(48.0), tex);
+        None
+    }) {
         ui.ctx().data_mut(|d| d.insert_temp(id, false));
     }
 }
@@ -461,7 +476,8 @@ pub(super) fn gallery_ui(ui: &mut egui::Ui, thread: &str, images: &[&Artifact], 
                 selected = (selected + 1) % count;
             }
         });
-        let close = lightbox_view(ui.ctx(), open, |ui, rect| {
+        let shown = gallery_path(thread, images[selected]);
+        let close = lightbox_view(ui.ctx(), open, shown.as_deref().map(super::file_menu::Pic::File), |ui, rect| {
             let width = (rect.width() * 0.14).clamp(62.0, 96.0);
             let height = (images.len() as f32 * 62.0 - 8.0).min((rect.height() - 128.0).max(54.0));
             let strip = egui::Rect::from_center_size(
@@ -490,7 +506,8 @@ pub(super) fn gallery_ui(ui: &mut egui::Ui, thread: &str, images: &[&Artifact], 
         let size = tex.size_vec2();
         let scale = (preview.width() / size.x).min(preview.height() / size.y).min(1.0);
         let rect = egui::Rect::from_center_size(preview.center(), size * scale);
-        if image_clicked(ui, &tex, rect, id.with("preview")) {
+        let path = gallery_path(thread, image).unwrap_or_else(|| image.path.clone());
+        if image_clicked(ui, &tex, rect, id.with("preview"), &path) {
             ui.data_mut(|d| d.insert_temp(open, true));
             ui.ctx().request_repaint();
         }
@@ -526,7 +543,7 @@ pub(super) fn artifact_ui(ui: &mut egui::Ui, thread: &str, a: &Artifact, p: &the
             let size = tex.size_vec2();
             let scale = ((col * 0.8) / size.x).min(360.0 / size.y).min(1.0);
             let (rect, _) = ui.allocate_exact_size(size * scale, egui::Sense::hover());
-            zoomable_image(ui, &tex, rect, open_id);
+            zoomable_image(ui, &tex, rect, open_id, &a.path);
             ui.add_space(8.0);
         }
     }
@@ -588,18 +605,20 @@ pub(super) fn pic_ui(ui: &mut egui::Ui, data: &str, col: f32) {
     let [w, h] = tex.size();
     let scale = (col * 0.5 / w as f32).min(260.0 / h as f32).min(1.0);
     let resp = ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w as f32 * scale, h as f32 * scale)).corner_radius(10).sense(egui::Sense::click()));
-    if resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ZoomIn);
+    super::file_menu::attach_image(&resp, super::file_menu::Pic::Data(data), None);
+    if resp.clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
     }
-    if ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) && lightbox(ui.ctx(), open_id.with("box"), &tex) {
+    if ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) && lightbox(ui.ctx(), open_id.with("box"), &tex, Some(super::file_menu::Pic::Data(data))) {
         ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
     }
 }
 
 /// A picture over the whole window on a dark veil. Click anywhere, the cross or Esc closes it;
-/// returns true when it should close.
-pub(super) fn lightbox(ctx: &egui::Context, id: egui::Id, tex: &egui::TextureHandle) -> bool {
-    lightbox_view(ctx, id, |ui, rect| {
+/// returns true when it should close. A button beside the cross, Ctrl/Cmd+C and a right-click copy the picture `pic`.
+pub(super) fn lightbox(ctx: &egui::Context, id: egui::Id, tex: &egui::TextureHandle, pic: Option<super::file_menu::Pic>) -> bool {
+    lightbox_view(ctx, id, pic, |ui, rect| {
         paint_enlarged(ui, rect.shrink(48.0), tex);
         None
     })
@@ -616,14 +635,25 @@ fn paint_enlarged(ui: &egui::Ui, bounds: egui::Rect, tex: &egui::TextureHandle) 
 }
 
 // The optional returned rectangle is interactive and must not dismiss the viewer.
-fn lightbox_view(ctx: &egui::Context, id: egui::Id, draw: impl FnOnce(&mut egui::Ui, egui::Rect) -> Option<egui::Rect>) -> bool {
+fn lightbox_view(ctx: &egui::Context, id: egui::Id, pic: Option<super::file_menu::Pic>, draw: impl FnOnce(&mut egui::Ui, egui::Rect) -> Option<egui::Rect>) -> bool {
     let screen = ctx.content_rect();
     let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+    if let Some(pic) = pic {
+        if super::file_menu::copy_pressed(ctx) {
+            super::file_menu::copy_image(ctx, pic);
+        }
+    }
     egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
         ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(225));
         let controls = draw(ui, rect);
         let hover = resp.hover_pos();
+        super::file_menu::note_cover(ctx);
+        // a click that only puts the menu away leaves the viewer open
+        let menu_was_open = egui::Popup::is_any_open(ctx);
+        if let Some(pic) = pic {
+            super::file_menu::attach_image(&resp, pic, None);
+        }
         // the cross at the top right
         let cross = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-32.0, 32.0), egui::vec2(36.0, 36.0));
         let over = hover.is_some_and(|p| cross.contains(p));
@@ -635,7 +665,19 @@ fn lightbox_view(ctx: &egui::Context, id: egui::Id, draw: impl FnOnce(&mut egui:
         if over {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.clicked() && !controls.is_some_and(|r| resp.interact_pointer_pos().is_some_and(|pos| r.contains(pos))) {
+        // the copy button left of the cross
+        let mut on_copy = false;
+        if let Some(pic) = pic {
+            let copy = egui::Rect::from_center_size(cross.center() - egui::vec2(48.0, 0.0), egui::vec2(36.0, 36.0));
+            let button = ui.interact(copy, id.with("copy-image"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Copy image"));
+            ui.painter().circle_filled(copy.center(), 18.0, Color32::from_white_alpha(if button.hovered() { 70 } else { 36 }));
+            icons::paint(ui.painter(), icons::Icon::Copy, copy.shrink(9.0), Color32::WHITE);
+            on_copy = hover.is_some_and(|p| copy.contains(p));
+            if button.clicked() {
+                super::file_menu::copy_image(ctx, pic);
+            }
+        }
+        if resp.clicked() && !on_copy && !menu_was_open && !controls.is_some_and(|r| resp.interact_pointer_pos().is_some_and(|pos| r.contains(pos))) {
             close = true;
         }
     });

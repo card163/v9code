@@ -1,0 +1,67 @@
+# Go: name¦signature¦what it does. `@pkg.Name` is reached through the package; `Type.Name` is a method of a value of that type.
+len¦func len(v Type) int¦Returns the length of a string, array, slice, map or channel
+cap¦func cap(v Type) int¦Returns the capacity of an array, slice or channel
+append¦func append(slice []Type, elems ...Type) []Type¦Appends elements to the end of a slice and returns the updated slice
+make¦func make(t Type, size ...IntegerType) Type¦Allocates and initializes a slice, map or channel
+new¦func new(Type) *Type¦Allocates memory for a value of the type and returns a pointer to it
+delete¦func delete(m map[Type]Type1, key Type)¦Deletes the element with the key from a map
+copy¦func copy(dst, src []Type) int¦Copies elements from a source slice into a destination slice
+panic¦func panic(v any)¦Stops the normal execution of the goroutine
+recover¦func recover() any¦Regains control of a panicking goroutine
+close¦func close(c chan<- Type)¦Closes a channel
+min¦func min[T cmp.Ordered](x T, y ...T) T¦Returns the smallest value
+max¦func max[T cmp.Ordered](x T, y ...T) T¦Returns the largest value
+@fmt.Println¦func Println(a ...any) (n int, err error)¦Formats using the default formats and writes to standard output, with a newline
+@fmt.Printf¦func Printf(format string, a ...any) (n int, err error)¦Formats according to a format specifier and writes to standard output
+@fmt.Print¦func Print(a ...any) (n int, err error)¦Formats using the default formats and writes to standard output
+@fmt.Sprintf¦func Sprintf(format string, a ...any) string¦Formats according to a format specifier and returns the resulting string
+@fmt.Sprint¦func Sprint(a ...any) string¦Formats using the default formats and returns the resulting string
+@fmt.Errorf¦func Errorf(format string, a ...any) error¦Formats according to a format specifier and returns the string as an error
+@fmt.Fprintf¦func Fprintf(w io.Writer, format string, a ...any) (n int, err error)¦Formats according to a format specifier and writes to w
+@fmt.Sscanf¦func Sscanf(str string, format string, a ...any) (n int, err error)¦Scans the string, storing successive space-separated values into the arguments
+@strings.Contains¦func Contains(s, substr string) bool¦Reports whether substr is within s
+@strings.Split¦func Split(s, sep string) []string¦Slices s into all substrings separated by sep
+@strings.Join¦func Join(elems []string, sep string) string¦Concatenates the elements into a single string, with sep between them
+@strings.TrimSpace¦func TrimSpace(s string) string¦Returns s with all leading and trailing white space removed
+@strings.Trim¦func Trim(s, cutset string) string¦Returns s with all leading and trailing characters in cutset removed
+@strings.ToLower¦func ToLower(s string) string¦Returns s with all Unicode letters mapped to their lower case
+@strings.ToUpper¦func ToUpper(s string) string¦Returns s with all Unicode letters mapped to their upper case
+@strings.HasPrefix¦func HasPrefix(s, prefix string) bool¦Reports whether the string s begins with prefix
+@strings.HasSuffix¦func HasSuffix(s, suffix string) bool¦Reports whether the string s ends with suffix
+@strings.Replace¦func Replace(s, old, new string, n int) string¦Returns a copy of s with the first n instances of old replaced by new
+@strings.ReplaceAll¦func ReplaceAll(s, old, new string) string¦Returns a copy of s with all instances of old replaced by new
+@strings.Index¦func Index(s, substr string) int¦Returns the index of the first instance of substr in s, or -1
+@strings.Fields¦func Fields(s string) []string¦Splits s around each run of white space
+@strings.Repeat¦func Repeat(s string, count int) string¦Returns a new string consisting of count copies of s
+Builder.WriteString¦func (b *Builder) WriteString(s string) (int, error)¦Appends the contents of s to b's buffer
+@strconv.Itoa¦func Itoa(i int) string¦Is equivalent to FormatInt(int64(i), 10)
+@strconv.Atoi¦func Atoi(s string) (int, error)¦Is equivalent to ParseInt(s, 10, 0), converted to type int
+@strconv.ParseInt¦func ParseInt(s string, base int, bitSize int) (i int64, err error)¦Interprets a string in the given base and bit size and returns the value
+@strconv.ParseFloat¦func ParseFloat(s string, bitSize int) (float64, error)¦Converts the string to a floating-point number
+@strconv.FormatInt¦func FormatInt(i int64, base int) string¦Returns the string representation of i in the given base
+@strconv.Quote¦func Quote(s string) string¦Returns a double-quoted Go string literal representing s
+@os.Exit¦func Exit(code int)¦Causes the current program to exit with the given status code
+@os.Getenv¦func Getenv(key string) string¦Retrieves the value of the environment variable named by the key
+@os.ReadFile¦func ReadFile(name string) ([]byte, error)¦Reads the named file and returns the contents
+@os.WriteFile¦func WriteFile(name string, data []byte, perm FileMode) error¦Writes data to the named file, creating it if necessary
+@os.Open¦func Open(name string) (*File, error)¦Opens the named file for reading
+@os.Create¦func Create(name string) (*File, error)¦Creates or truncates the named file
+@errors.New¦func New(text string) error¦Returns an error that formats as the given text
+@errors.Is¦func Is(err, target error) bool¦Reports whether any error in err's tree matches target
+@errors.As¦func As(err error, target any) bool¦Finds the first error in err's tree that matches target, and if so, sets target to that error value
+@time.Now¦func Now() Time¦Returns the current local time
+@time.Sleep¦func Sleep(d Duration)¦Pauses the current goroutine for at least the duration d
+@time.Since¦func Since(t Time) Duration¦Returns the time elapsed since t
+@sort.Slice¦func Slice(x any, less func(i, j int) bool)¦Sorts the slice x given the provided less function
+@sort.Ints¦func Ints(x []int)¦Sorts a slice of ints in increasing order
+@sort.Strings¦func Strings(x []string)¦Sorts a slice of strings in increasing order
+@json.Marshal¦func Marshal(v any) ([]byte, error)¦Returns the JSON encoding of v
+@json.Unmarshal¦func Unmarshal(data []byte, v any) error¦Parses the JSON-encoded data and stores the result in the value pointed to by v
+@http.ListenAndServe¦func ListenAndServe(addr string, handler Handler) error¦Listens on the TCP network address and then calls Serve with handler to handle requests
+@http.HandleFunc¦func HandleFunc(pattern string, handler func(ResponseWriter, *Request))¦Registers the handler function for the given pattern in the DefaultServeMux
+@http.Get¦func Get(url string) (resp *Response, err error)¦Issues a GET to the specified URL
+WaitGroup.Add¦func (wg *WaitGroup) Add(delta int)¦Adds delta, which may be negative, to the WaitGroup counter
+WaitGroup.Done¦func (wg *WaitGroup) Done()¦Decrements the WaitGroup counter by one
+WaitGroup.Wait¦func (wg *WaitGroup) Wait()¦Blocks until the WaitGroup counter is zero
+Mutex.Lock¦func (m *Mutex) Lock()¦Locks the mutex; if it is already in use, the calling goroutine blocks until it is available
+Mutex.Unlock¦func (m *Mutex) Unlock()¦Unlocks the mutex

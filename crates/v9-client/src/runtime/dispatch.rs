@@ -75,6 +75,12 @@ pub(super) async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) 
                     emit.out(Out::Stats { host, result });
                 });
             }
+            Cmd::RedeemUsage { ref thread, ref claim } => {
+                let key = claim.key.clone();
+                if threads.get(thread).is_none_or(|tx| tx.send(ThreadCmd::Ext(cmd)).is_err()) {
+                    emit.out(Out::UsageRedeemed { key, result: Err(v9_core::quota::UNCONFIRMED) });
+                }
+            }
             Cmd::Probe { connection, link } => {
                 let emit = emit.clone();
                 tokio::spawn(async move {

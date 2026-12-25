@@ -75,7 +75,7 @@ impl App {
                 // roomy, so that each icon is easy to hit
                 ui.spacing_mut().item_spacing.y = ACTIVITY_GAP;
                 for (code, icon, label) in [(false, Icon::Chat, "Chat"), (true, Icon::ModeCode, "Code")] {
-                    let active = !self.settings_open && !self.source_sidebar && self.state.code_mode == code;
+                    let active = !self.settings_open && !self.source_sidebar && !self.devices_sidebar && self.state.code_mode == code;
                     let response = icons::activity_button(ui, icon, tr(label), active, &p);
                     if response.clicked() {
                         self.settings_open = false;
@@ -83,6 +83,7 @@ impl App {
                             self.toggle_sidebar();
                         } else {
                             self.source_sidebar = false;
+                            self.devices_sidebar = false;
                             self.state.code_mode = code;
                             if !code {
                                 self.pane_max = false;
@@ -112,6 +113,7 @@ impl App {
                         self.toggle_sidebar();
                     } else {
                         self.source_sidebar = true;
+                        self.devices_sidebar = false;
                         self.show_sidebar();
                         if self.source_open {
                             self.close_tab(Pane::Source);
@@ -123,10 +125,36 @@ impl App {
                     }
                     ui.ctx().request_repaint();
                 }
+                // the user's other computers
+                let devices_active = !self.settings_open && self.devices_sidebar;
+                if icons::activity_button(ui, Icon::Monitor, tr("Remote devices"), devices_active, &p).clicked() {
+                    self.settings_open = false;
+                    if devices_active {
+                        self.toggle_sidebar();
+                    } else {
+                        self.devices_sidebar = true;
+                        self.source_sidebar = false;
+                        // the conversations of another computer are read as a chat
+                        self.state.code_mode = false;
+                        self.show_sidebar();
+                        self.dirty = true;
+                    }
+                    ui.ctx().request_repaint();
+                }
             });
+            // from the bottom up: the gear, then the account above it, spaced like the icons above
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                if icons::activity_button(ui, Icon::Gear, tr("Settings (Cmd+,)"), self.settings_open, &p).clicked() {
+                ui.spacing_mut().item_spacing.y = ACTIVITY_GAP;
+                let on_account = self.account_page_open();
+                if icons::activity_button(ui, Icon::Gear, tr("Settings (Cmd+,)"), self.settings_open && !on_account, &p).clicked() {
                     self.settings_open = !self.settings_open;
+                }
+                if self.account_button(ui, &p).clicked() {
+                    if on_account {
+                        self.settings_open = false;
+                    } else {
+                        self.open_settings_page("Account");
+                    }
                 }
             });
         });
@@ -155,6 +183,8 @@ impl App {
         let max_w = (ui.available_width() - CENTER_MIN - pane_w).clamp(min_w + 10.0, 520.0);
         let panel_id = if self.source_sidebar {
             "source_sidebar"
+        } else if self.devices_sidebar {
+            "devices_sidebar"
         } else if code {
             "code_sidebar"
         } else {
@@ -170,6 +200,10 @@ impl App {
                     ui.label(RichText::new(tr("Source control")).size(14.0).bold().color(p.weak));
                     ui.add_space(4.0);
                     self.source_body(ui);
+                    return;
+                }
+                if self.devices_sidebar && !code {
+                    self.devices_body(ui, actions, &p);
                     return;
                 }
                 if code {
@@ -196,7 +230,7 @@ impl App {
     }
 
     /// The thread search box, with a cross that clears it.
-    fn search_box(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+    pub(super) fn search_box(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let search = crate::theme::input_with(ui, egui::TextEdit::singleline(&mut self.draft.search).hint_text(tr("Search threads")).desired_width(f32::INFINITY), Margin { left: 32, right: 28, top: 8, bottom: 8 });
         icons::paint(ui.painter(), Icon::Search, egui::Rect::from_center_size(egui::pos2(search.rect.left() + 17.0, search.rect.center().y), egui::vec2(16.0, 16.0)), p.weak);
         if !self.draft.search.is_empty() {
@@ -493,7 +527,7 @@ impl App {
 /// are listed under their thread, which is found by a sub-thread that matches too.
 pub(super) fn thread_matches(all: &[crate::model::Thread], t: &crate::model::Thread, project: &Option<String>, needle: &str) -> bool {
     let named = |t: &crate::model::Thread| t.title.to_lowercase().contains(needle);
-    !t.start && t.parent.is_none() && t.project == *project && (needle.is_empty() || named(t) || all.iter().any(|c| c.parent.as_deref() == Some(t.id.as_str()) && named(c)))
+    !t.start && t.remote.is_none() && t.parent.is_none() && t.project == *project && (needle.is_empty() || named(t) || all.iter().any(|c| c.parent.as_deref() == Some(t.id.as_str()) && named(c)))
 }
 
 /// How far the threads of a project are indented: past the guide line under its folder mark (18 in)
@@ -565,7 +599,7 @@ fn paint_branch(painter: &egui::Painter, x: f32, top: f32, rows: &[egui::Rect], 
 fn thread_row(ui: &mut egui::Ui, t: &crate::model::Thread, fold: Option<bool>, state: &crate::model::State, actions: &mut Vec<Action>, selected_id: Option<&str>, p: &theme::Palette) -> (bool, egui::Rect, bool) {
     let selected = selected_id == Some(t.id.as_str());
     let brand = state.connection(&t.connection).map(|c| icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()]));
-    let (resp, hit) = list_row(ui, selected, &t.title, brand, RowOpts { busy: t.busy || t.connecting, deletable: true, fold }, p);
+    let (resp, hit) = list_row(ui, selected, &t.title, brand, RowOpts { busy: t.busy || t.connecting, deletable: t.remote.is_none(), fold }, p);
     // egui keeps the last interaction position for the frame the pointer leaves
     let (hovered, rect) = (resp.hovered() && ui.input(|i| i.pointer.has_pointer()), resp.rect);
     match hit {
@@ -579,7 +613,7 @@ fn thread_row(ui: &mut egui::Ui, t: &crate::model::Thread, fold: Option<bool>, s
             ui.ctx().copy_text(thread_markdown(t));
             ui.close();
         }
-        if ui.button(tr("Delete thread")).clicked() {
+        if t.remote.is_none() && ui.button(tr("Delete thread")).clicked() {
             actions.push(Action::DeleteThread(t.id.clone()));
             ui.close();
         }

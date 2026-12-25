@@ -12,11 +12,8 @@ impl App {
         egui::Panel::bottom("window_status").exact_size(STATUS_HEIGHT).frame(frame).show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                self.status_remote(ui, &p);
                 self.status_usage(ui, &p);
-                let update = self.update.available.lock().unwrap().clone();
-                if let Some(update) = update {
-                    update_button(ui, &update, &p);
-                }
                 if !self.settings_open && code && self.code.file_front {
                     self.code.status_items(ui, &p);
                 } else {
@@ -57,14 +54,21 @@ impl App {
 
     fn status_usage(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let thread = self.state.selected.as_ref().and_then(|id| self.state.thread(id));
-        // Use the nearest quota window when the agent reports one, or the context window.
-        let quota = thread.and_then(|t| self.state.limits.iter().find(|(id, _)| *id == t.connection))
-            .and_then(|(_, windows)| windows.first())
-            .map(|window| window.used as f32);
-        let fraction = quota.or_else(|| thread.and_then(|t| t.usage).map(|(used, size)| used as f32 / size.max(1) as f32))
-            .unwrap_or(0.0).clamp(0.0, 1.0);
+        let windows = thread.map_or(&[][..], |t| self.quota_windows(&t.connection));
+        let context_usage = thread.and_then(|t| t.usage)
+            .map(|(used, size)| (used as f32 / size.max(1) as f32).clamp(0.0, 1.0));
+        let fraction = windows.first().map(|window| window.used as f32)
+            .or(context_usage).unwrap_or(0.0).clamp(0.0, 1.0);
         let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
-        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Usage"));
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Usage")));
+        if !windows.is_empty() {
+            quota_tip(&response, windows);
+        } else if let Some(used) = context_usage {
+            response.clone().tip(trf("Context window: {}% used", &[&format!("{:.0}", used * 100.0)]));
+        } else {
+            response.clone().tip(tr("Usage"));
+        }
         if response.hovered() {
             ui.painter().rect_filled(rect, 8.0, p.bubble);
         }

@@ -48,6 +48,16 @@ impl Chosen {
     }
 }
 
+/// A thread that lives on another of the user's devices, which this window controls: a copy of it, kept up
+/// to date by the other device. Never written to the state file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteRef {
+    /// The other device's id on the platform.
+    pub device: String,
+    /// The thread's id on that device.
+    pub thread: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Thread {
     pub id: String,
@@ -70,6 +80,9 @@ pub struct Thread {
     pub parent: Option<String>,
     pub connection: String,
     pub items: Vec<Item>,
+    /// Set for a copy of a thread of another device (see [`RemoteRef`]); such a thread is not saved.
+    #[serde(skip)]
+    pub remote: Option<RemoteRef>,
     /// The ACP session this thread talks to; used to pick the conversation up again after a restart.
     #[serde(default)]
     pub session: Option<String>,
@@ -151,6 +164,11 @@ pub struct Thread {
 pub(super) struct Saved(std::sync::Mutex<Option<std::sync::Arc<Box<serde_json::value::RawValue>>>>);
 
 impl Thread {
+    /// The copy of a thread of another device.
+    pub fn copy_of(id: String, device: &str, thread: &str) -> Thread {
+        Thread { id, remote: Some(RemoteRef { device: device.into(), thread: thread.into() }), ..Default::default() }
+    }
+
     /// Everything of the conversation after the last message of the user (what the agent said in
     /// the turn that is running or has just ended).
     fn since_last_user(&self) -> &[Item] {
@@ -219,8 +237,10 @@ impl std::fmt::Debug for Saved {
 /// Writes the threads from their cached JSON; the result is the same as serialising them directly.
 pub(super) fn serialize_threads<S: serde::Serializer>(threads: &[Thread], s: S) -> Result<S::Ok, S::Error> {
     use serde::ser::{Error, SerializeSeq};
-    let mut seq = s.serialize_seq(Some(threads.len()))?;
-    for t in threads {
+    // copies of the threads of other devices are not this computer's conversations
+    let own: Vec<&Thread> = threads.iter().filter(|t| t.remote.is_none()).collect();
+    let mut seq = s.serialize_seq(Some(own.len()))?;
+    for t in own {
         let json = t.saved.get(t).map_err(S::Error::custom)?;
         seq.serialize_element(&**json)?;
     }

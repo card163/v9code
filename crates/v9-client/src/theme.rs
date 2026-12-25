@@ -191,39 +191,49 @@ pub fn input_with(ui: &mut egui::Ui, edit: egui::TextEdit<'_>, margin: egui::Mar
 /// The text of hover tips: the smallest size that stays readable, with a looser line than the body text.
 const TIP_SIZE: f32 = 12.0;
 const TIP_LINE: f32 = 17.0;
+const TIP_MAX_WIDTH: f32 = 300.0;
 
-/// The look of a hover tip: black, white small text, a thin edge, a tight frame. Applied for the moment a
-/// tip is drawn only (see [`Tip::tip`]), so menus and other popups keep the look of the theme.
-fn tip_style(s: &mut egui::Style) {
-    s.visuals.window_fill = Color32::BLACK;
-    s.visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(64, 64, 68));
-    s.visuals.menu_corner_radius = CornerRadius::same(6);
-    s.visuals.override_text_color = Some(Color32::WHITE);
-    s.spacing.menu_margin = egui::Margin::symmetric(8, 5);
-    s.spacing.tooltip_width = 300.0;
-}
-
-/// Hover tips in one look everywhere (egui has no style of its own for them): use `tip` where egui's
-/// `on_hover_text` would be.
+/// Hover tips in one look everywhere: use `tip` where egui's `on_hover_text` would be.
 pub trait Tip {
     fn tip(self, text: impl Into<String>) -> Self;
+
+    /// Prefer a given position relative to the hovered widget and build the text when shown.
+    fn tip_aligned(self, align: egui::RectAlign, text: impl FnOnce() -> String) -> Self;
 }
 
 impl Tip for egui::Response {
     fn tip(self, text: impl Into<String>) -> Self {
+        self.tip_aligned(egui::RectAlign::BOTTOM_START, || text.into())
+    }
+
+    fn tip_aligned(self, align: egui::RectAlign, text: impl FnOnce() -> String) -> Self {
         if !(self.hovered() || self.is_tooltip_open()) {
             return self;
         }
-        let ctx = self.ctx.clone();
-        let saved = ctx.global_style();
-        ctx.global_style_mut(tip_style);
-        let text = text.into();
-        let response = self.on_hover_ui(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(text).size(TIP_SIZE).line_height(Some(TIP_LINE)).color(Color32::WHITE)));
-        });
-        ctx.set_global_style(saved);
-        response
+        show_tip(egui::Tooltip::for_enabled(&self), align, text);
+        self
     }
+}
+
+/// Apply the shared tip style to a tooltip whose caller controls when it opens.
+pub(crate) fn show_tip(mut tip: egui::Tooltip<'_>, align: egui::RectAlign, text: impl FnOnce() -> String) {
+    let ctx = tip.popup.ctx();
+    let frame = egui::Frame::popup(&ctx.global_style())
+        .fill(Color32::BLACK)
+        .stroke(Stroke::new(1.0, Color32::from_rgb(64, 64, 68)))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5));
+    let width = TIP_MAX_WIDTH.min(ctx.content_rect().width());
+    tip.popup = tip.popup.align(align).width(width).frame(frame);
+    tip.layout(egui::Layout::top_down(egui::Align::LEFT)).show(|ui| {
+        // Use the width as a wrapping limit even if the previous frame's tip was shorter.
+        ui.set_max_width((width - frame.total_margin().sum().x).max(0.0));
+        let text = egui::RichText::new(text())
+            .size(TIP_SIZE)
+            .line_height(Some(TIP_LINE))
+            .color(Color32::WHITE);
+        ui.add(egui::Label::new(text).wrap());
+    });
 }
 
 pub fn install(ctx: &egui::Context) {

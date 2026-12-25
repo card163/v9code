@@ -1,5 +1,6 @@
 //! V9 Code desktop client: state and logic live here so they can be tested without a window.
 
+pub mod account;
 pub mod agenthttp;
 pub mod agentterm;
 pub mod appctl;
@@ -26,6 +27,7 @@ pub(crate) fn mac_helper() -> std::io::Result<std::path::PathBuf> {
     Ok(exe.with_file_name("v9-helper"))
 }
 pub mod model;
+pub mod remote;
 pub mod runtime;
 pub mod skills;
 pub mod scm;

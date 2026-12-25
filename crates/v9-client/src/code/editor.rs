@@ -49,6 +49,7 @@ impl CodeView {
             empty_editor(ui, p);
             return;
         }
+        self.refresh_defs(ui.ctx(), roots);
         self.path_bar(ui, roots, p);
         self.disk_banner(ui, p);
 
@@ -126,10 +127,14 @@ impl CodeView {
             self.minimap(ui, p, &fr, &mt);
         }
         self.text_area(ui, p, &fr, &mt, &diags);
+        if let Some(nav) = self.track.show_peek(&fr.ctx, &self.defs.roots, p) {
+            self.apply_nav(nav, &fr.ctx);
+        }
     }
 
     /// Cmd+S saves, Cmd+F opens find, Cmd+W closes the tab (asking first when it has changes).
     fn editor_shortcuts(&mut self, ui: &mut egui::Ui) {
+        self.track_keys(ui);
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_active();
         }
@@ -1016,6 +1021,11 @@ impl CodeView {
         let mut new_cursor = None;
         let opts = self.opts;
         let menu_sel_ref = &mut self.menu_sel;
+        let track = &mut self.track;
+        let index = self.defs.index.clone();
+        let def_roots = &self.defs.roots;
+        let mut nav_out: Option<Nav> = None;
+        let nav_ref = &mut nav_out;
         let last_sel_ref = &mut self.last_sel;
         let mut restore: Option<(usize, usize)> = None;
         let sel_restore = &mut restore;
@@ -1129,6 +1139,14 @@ impl CodeView {
                 if let Some(pair) = out.cursor_range.filter(|r| r.is_empty()).and_then(|r| file.brackets.pair_at(r.primary.index.0)) {
                     paint_bracket_pair(ui, &out, pair, mt.char_w, p);
                 }
+                // names: Cmd+click goes to the declaration, resting on one shows it, F12 asks for it
+                {
+                    let me: &OpenFile = &*file;
+                    let look = || Lookup { index: &index, live: head.iter().chain(rest.iter()).chain(std::iter::once(me)).map(|t| (t.path.as_path(), t.defs.as_slice())).collect() };
+                    if let Some(n) = track.pointer(ui, &out, me, &look, def_roots, p) {
+                        *nav_ref = Some(n);
+                    }
+                }
                 let pin = paint_structure(ui, file, fr, mt, &geo, viewport, (first, end), new_cursor.map(|(l, _)| l - 1), opts, p);
                 pin_click = pin.click;
                 fold_click = pin.fold.or(fold_click);
@@ -1176,6 +1194,9 @@ impl CodeView {
                 ctx.request_repaint();
             }
         }
+        if let Some(nav) = nav_out {
+            self.apply_nav(nav, ctx);
+        }
     }
 
     /// Does what was picked in the right-click menu, on the selection the menu was opened with.
@@ -1201,6 +1222,16 @@ impl CodeView {
                 }
             }
             MenuAct::SelectAll => self.select = Some((0, file.text.chars().count())),
+            MenuAct::GoTo | MenuAct::Peek | MenuAct::Usages => {
+                let task = match act {
+                    MenuAct::Peek => Task::Peek,
+                    MenuAct::Usages => Task::Usages,
+                    _ => Task::Go,
+                };
+                let at = self.track.menu_byte.take().map(|b| file.text[..b.min(file.text.len())].chars().count());
+                self.track.want = Some(Want { task, at });
+                ctx.request_repaint();
+            }
             MenuAct::ToChat if !chosen.is_empty() => {
                 // the lines the selection touches (one that ends at the start of a line stops above it)
                 let first = line_of_char(&file.text, lo) + 1;
@@ -1337,6 +1368,13 @@ fn context_menu(resp: &egui::Response, sel: (usize, usize)) -> Option<MenuAct> {
     resp.context_menu(|ui| {
         crate::theme::menu_look(ui);
         let has = sel.1 > sel.0;
+        for (label, key, what) in [("Go to definition", "F12", MenuAct::GoTo), ("Peek definitions", "Alt+F12", MenuAct::Peek), ("Find usages", "Shift+F12", MenuAct::Usages)] {
+            if ui.add(egui::Button::new(tr(label)).shortcut_text(key)).clicked() {
+                act = Some(what);
+                ui.close();
+            }
+        }
+        ui.separator();
         if ui.add_enabled(has, egui::Button::new(tr("Cut"))).clicked() {
             act = Some(MenuAct::Cut);
             ui.close();

@@ -20,8 +20,8 @@ impl App {
                 if picking {
                     self.agent_mark(ui, id, &conn_id, p);
                 }
-                if let Some((used, size)) = self.state.thread(id).and_then(|t| t.usage) {
-                    usage_ring(ui, used, size, p);
+                if let Some((used, size)) = self.state.thread(id).and_then(|thread| thread.usage) {
+                    context_usage_ring(ui, used, size, p);
                 }
                 self.choice_menus(ui, id, actions, p);
             });

@@ -109,9 +109,10 @@ pub(super) struct SettingsPage {
     pub(super) group: u8,
 }
 
-pub(super) const SETTINGS_PAGES: [SettingsPage; 9] = [
+pub(super) const SETTINGS_PAGES: [SettingsPage; 10] = [
+    SettingsPage { title: "Account", hint: "", icon: Icon::User, group: 0 },
     SettingsPage { title: "Connections", hint: "", icon: Icon::Link, group: 1 },
-    SettingsPage { title: "Usage", hint: "Tokens spent and the account quota left.", icon: Icon::Diff, group: 1 },
+    SettingsPage { title: "Usage", hint: "Quota and free resets by agent.", icon: Icon::Diff, group: 1 },
     SettingsPage { title: "Appearance", hint: "", icon: Icon::Palette, group: 2 },
     SettingsPage { title: "Editor", hint: "", icon: Icon::Code, group: 2 },
     SettingsPage { title: "Terminal", hint: "", icon: Icon::Terminal, group: 2 },

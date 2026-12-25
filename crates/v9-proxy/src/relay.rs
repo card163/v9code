@@ -170,6 +170,10 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
     use futures_util::{stream::FuturesUnordered, StreamExt};
     // Dropping the session cancels its queued and in-progress downloads.
     let mut downloads = FuturesUnordered::new();
+    // the account's usage and free resets, read where the agent's login is (here, for a local agent)
+    let mut usage = crate::usage::Usage::for_agent(&target.kind);
+    let usage_method = usage.as_ref().map(|u| u.method());
+    let mut usage_jobs = FuturesUnordered::new();
     // lines the proxy itself sends to the client (requests of the workspace bridge)
     let (own_tx, mut own_rx) = v9_core::line_queue::channel();
     let (bridge, _bridge_guard) = match local && cfg.workspace {
@@ -199,6 +203,23 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                     if let Some(reply) = crate::files::upload(&text).await {
                         if client.tx.forward(reply).await.is_err() { return stalled.into(); }
                         continue;
+                    }
+                }
+                if let Some(wanted) = usage_method.filter(|m| text.contains(m)) {
+                    use v9_core::rpc::{Msg, RpcError};
+                    if let Ok(Msg::Request { id, method, params }) = Msg::parse(&text) {
+                        if method == wanted {
+                            if let Some(mut session) = usage.take() {
+                                usage_jobs.push(async move {
+                                    let result = session.request(params).await;
+                                    (session, Msg::Response { id, result }.to_line())
+                                });
+                            } else {
+                                let reply = Msg::Response { id, result: Err(RpcError::internal("Usage check already running")) };
+                                if client.tx.forward(reply.to_line()).await.is_err() { return stalled.into(); }
+                            }
+                            continue;
+                        }
                     }
                 }
                 // the client deleted the thread: stop the agent, then remove what it kept of the session
@@ -296,6 +317,11 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                 if client.tx.forward(l).await.is_err() { return stalled.into(); }
                 continue;
             }
+            Some((session, reply)) = usage_jobs.next(), if !usage_jobs.is_empty() => {
+                usage = Some(session);
+                if client.tx.forward(reply).await.is_err() { return stalled.into(); }
+                continue;
+            }
             Some(reply) = downloads.next(), if !downloads.is_empty() => {
                 // Local file replies contain no agent metadata or paths to authorize.
                 if client.tx.forward(reply).await.is_err() { return stalled.into(); }
@@ -310,7 +336,7 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                 turn = None;
             }
         }
-        if client.tx.forward(note_agent_line(line, &state, cfg, idle.as_mut())).await.is_err() { return stalled.into(); }
+        if client.tx.forward(note_agent_line(line, &state, cfg, idle.as_mut(), local.then_some(usage_method))).await.is_err() { return stalled.into(); }
     }
 }
 
@@ -367,7 +393,7 @@ async fn agent_exit(running: Option<&mut idle::Running>) -> String {
 
 /// Reads the agent's `initialize` answer, and adds to a session answer what the proxy attached
 /// to that session (`result._meta.v9.plugins`), so the client can list it.
-fn note_agent_line(line: String, state: &Mutex<Negotiated>, cfg: &Config, idle: Option<&mut idle::Idle>) -> String {
+fn note_agent_line(line: String, state: &Mutex<Negotiated>, cfg: &Config, idle: Option<&mut idle::Idle>, usage_method: Option<Option<&str>>) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return line };
     if let Some(tracker) = idle { tracker.agent(&v); }
     // the client is only offered the commands it may run
@@ -378,6 +404,11 @@ fn note_agent_line(line: String, state: &Mutex<Negotiated>, cfg: &Config, idle: 
         st.agent_takes_http_mcp = v["result"]["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true);
         // the agents this proxy offers, so a client can let its user pick one (`_meta.v9.agents`)
         if v.get("result").is_some_and(Value::is_object) {
+            // which usage extension this proxy answers for the agent (a local agent only)
+            if let Some(method) = usage_method {
+                v["result"]["_meta"]["v9"]["codexUsage"] = json!(method == Some(v9_core::quota::CODEX_USAGE));
+                v["result"]["_meta"]["v9"]["claudeUsage"] = json!(method == Some(v9_core::quota::CLAUDE_USAGE));
+            }
             let names: Vec<&str> = cfg.agents.iter().map(|a| a.name.as_str()).collect();
             v["result"]["_meta"]["v9"]["agents"] = json!(names);
             if let Some(d) = cfg.find_agent(None) {
@@ -492,6 +523,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_client_is_told_which_usage_extension_the_agent_takes() {
+        let state = Mutex::new(Negotiated { initialize_id: Some("1".into()), ..Default::default() });
+        let init = r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}"#;
+        let meta = |usage: Option<Option<&str>>| -> Value {
+            let line = note_agent_line(init.into(), &state, &cfg(), None, usage);
+            serde_json::from_str::<Value>(&line).unwrap()["result"]["_meta"]["v9"].clone()
+        };
+        let claude = meta(Some(Some(v9_core::quota::CLAUDE_USAGE)));
+        assert_eq!((&claude["claudeUsage"], &claude["codexUsage"]), (&json!(true), &json!(false)));
+        let codex = meta(Some(Some(v9_core::quota::CODEX_USAGE)));
+        assert_eq!((&codex["claudeUsage"], &codex["codexUsage"]), (&json!(false), &json!(true)));
+        let other = meta(Some(None));
+        assert_eq!((&other["claudeUsage"], &other["codexUsage"]), (&json!(false), &json!(false)));
+        // an upstream proxy answers for itself: nothing is added
+        assert!(meta(None).get("claudeUsage").is_none());
+    }
 
     #[test]
     fn a_turn_counts_its_images_and_ends_with_the_answer_to_its_prompt() {

@@ -13,15 +13,7 @@ pub struct Connection {
     pub agent: String,
 }
 
-/// One quota window of an account, as an agent last reported it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct QuotaWindow {
-    pub window: String,
-    /// 0.0..=1.0 used.
-    pub used: f64,
-    /// Unix seconds.
-    pub resets_at: u64,
-}
+pub use v9_core::acp::Limit as QuotaWindow;
 
 /// Seconds the local clock is ahead of UTC.
 pub fn local_offset() -> i64 {
