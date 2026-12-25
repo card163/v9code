@@ -263,7 +263,7 @@ pub fn scan_roots(roots: &[(PathBuf, Scope, Audience)]) -> Vec<Skill> {
             }
         }
     }
-    found.sort_by(|a, b| (a.scope, a.name.to_lowercase()).cmp(&(b.scope, b.name.to_lowercase())));
+    found.sort_by_key(|s| (s.scope, s.name.to_lowercase()));
     found
 }
 
@@ -388,7 +388,7 @@ fn answer(usable: &[Skill], wanted: &str, file: Option<&str>) -> Result<Value, S
             if !files.is_empty() {
                 out.push_str(&format!("Files that go with it (read one with this tool's `file`; run a script with run_command, by its full path):\n{}\n", files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")));
             }
-            out.push_str("\n");
+            out.push('\n');
             out.push_str(body.trim_start());
             out
         }

@@ -223,6 +223,6 @@ pub(super) fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, lead: Opti
         icons::paint(ui.painter(), arrow, egui::Rect::from_center_size(fold.center(), egui::vec2(14.0, 14.0)), if over_fold { p.text } else { p.weak });
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hit = resp.clicked().then(|| if over_trash { RowHit::Delete } else if over_fold { RowHit::Fold } else { RowHit::Row });
+    let hit = resp.clicked().then_some(if over_trash { RowHit::Delete } else if over_fold { RowHit::Fold } else { RowHit::Row });
     (resp, hit)
 }

@@ -341,7 +341,8 @@ mod tip_tests {
                 let r = ui.button("Hover me").tip("Server memory\n1.91 GiB");
                 button = r.rect;
             });
-            (fills.clear(), colors.clear());
+            fills.clear();
+            colors.clear();
             for s in &out.shapes {
                 rect_fills(&s.shape, &mut fills);
                 text_colors(&s.shape, &mut colors);
