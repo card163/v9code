@@ -1,0 +1,48 @@
+# v9code.v8.hk -> v9-platform (127.0.0.1:8780). Certificate: certbot (webroot), renewed by certbot.timer.
+map $http_upgrade $v9p_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name v9code.v8.hk;
+    location /.well-known/acme-challenge/ { root /var/www/v9-acme; }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name v9code.v8.hk;
+
+    ssl_certificate     /etc/letsencrypt/live/v9code.v8.hk/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/v9code.v8.hk/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:v9p_ssl:2m;
+    ssl_session_timeout 1h;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    client_max_body_size 1m;
+
+    # WebSockets: the token may be in the query string, so these are not logged
+    location /ws/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:8780;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $v9p_connection_upgrade;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8780;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 60s;
+    }
+}

@@ -1,0 +1,39 @@
+# /opt/v9-egress/config.yaml (root:v9egress, 640) -- mihomo (Clash.Meta core), used only by v9-platform.
+# Loopback, authenticated, no TUN, no system proxy. v9-platform reaches it through V9P_GOOGLE_PROXY.
+mixed-port: 7891
+bind-address: 127.0.0.1
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: false
+authentication:
+  - "v9:CHANGE_ME"          # same value as in V9P_GOOGLE_PROXY=http://v9:CHANGE_ME@127.0.0.1:7891
+# mihomo skips authentication for loopback by default; point the exception at an address nobody uses
+skip-auth-prefixes:
+  - 192.0.2.0/24
+profile:
+  store-selected: false
+
+proxy-providers:
+  sub:
+    type: http
+    url: "https://YOUR-SUBSCRIPTION-URL"   # a Clash.Meta subscription; only its nodes are used
+    interval: 3600
+    path: ./sub.yaml
+    header:
+      User-Agent: ["clash.meta"]
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+
+proxy-groups:
+  - name: auto
+    type: url-test
+    use: [sub]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 80
+
+rules:
+  - MATCH,auto

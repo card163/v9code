@@ -1,0 +1,27 @@
+[Unit]
+Description=V9 egress proxy (mihomo, loopback only, used by v9-platform)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=v9egress
+Group=v9egress
+StateDirectory=v9-egress
+ExecStart=/opt/v9-egress/mihomo -d /var/lib/v9-egress -f /opt/v9-egress/config.yaml
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

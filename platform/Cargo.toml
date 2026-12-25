@@ -1,0 +1,48 @@
+[package]
+name = "v9-platform"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "V9 Code platform: accounts (password, GitHub, Google), device binding, and a device-to-device relay"
+
+# The platform is its own workspace so the desktop client's CI and lockfile stay untouched.
+[workspace]
+
+[lib]
+name = "v9_platform"
+path = "src/lib.rs"
+
+[[bin]]
+name = "v9-platform"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+tokio-util = "0.7"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "mysql", "migrate", "macros", "chrono"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+argon2 = "0.5"
+getrandom = "0.3"
+sha2 = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+url = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
+
+[dev-dependencies]
+tokio-tungstenite = "0.28"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>V9 Platform</title>
+<style>
+  :root { --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --bg:#f6f8fa; --blue:#0969da; --green:#1a7f37; --red:#cf222e; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC",sans-serif; color:var(--fg); background:var(--bg); }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:12px 24px; display:flex; align-items:center; gap:12px; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  main { max-width:760px; margin:32px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:24px; margin-bottom:20px; }
+  .card h2 { margin:0 0 16px; font-size:17px; }
+  .tabs { display:flex; gap:4px; margin-bottom:16px; }
+  .tabs button { flex:1; padding:8px; border:1px solid var(--line); background:#fff; cursor:pointer; border-radius:6px; font:inherit; }
+  .tabs button.on { background:var(--blue); color:#fff; border-color:var(--blue); }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 4px; }
+  input[type=text], input[type=email], input[type=password] { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  button.primary { width:100%; margin-top:16px; padding:9px; background:var(--green); color:#fff; border:0; border-radius:6px; font:inherit; cursor:pointer; }
+  button.oauth { width:100%; margin-top:8px; padding:9px; background:#fff; border:1px solid var(--line); border-radius:6px; font:inherit; cursor:pointer; }
+  button.small { padding:4px 10px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; font:inherit; font-size:13px; }
+  button.danger { color:var(--red); }
+  hr { border:0; border-top:1px solid var(--line); margin:20px 0; }
+  .msg { margin-top:12px; font-size:14px; color:var(--red); min-height:20px; }
+  .dev { display:flex; align-items:center; gap:12px; padding:12px 0; border-top:1px solid var(--line); }
+  .dev:first-of-type { border-top:0; }
+  .dev .info { flex:1; min-width:0; }
+  .dev .name { font-weight:600; }
+  .dev .sub { color:var(--muted); font-size:13px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:#8c959f; flex:none; }
+  .dot.on { background:var(--green); }
+  .tag { font-size:12px; padding:1px 8px; border-radius:10px; background:var(--bg); border:1px solid var(--line); color:var(--muted); margin-left:6px; }
+  .hidden { display:none; }
+  /* the sign-in page: one narrow column, pill shaped controls */
+  body.guest { background:#fdfdfd; }
+  body.guest header { background:transparent; border-bottom:0; }
+  .login { max-width:320px; margin:64px auto 0; text-align:center; }
+  .login h1 { font-size:28px; font-weight:500; margin:0 0 22px; }
+  .pill { display:flex; align-items:center; justify-content:center; gap:8px; width:100%; height:42px; border:1px solid #d9d9d9; background:#fff; border-radius:999px; font:inherit; font-size:14px; color:var(--fg); cursor:pointer; margin-bottom:10px; }
+  .pill:hover { background:#f4f4f4; }
+  .pill.hidden { display:none; }
+  .pill img.brand { margin:0; }
+  .login input.pillin { display:block; width:100%; height:46px; border:1px solid #cfcfcf; border-radius:999px; padding:0 18px; font:inherit; font-size:14px; background:#fff; margin:0 0 10px; }
+  .login input.pillin:focus { outline:none; border-color:#2d6fd3; box-shadow:0 0 0 1px #2d6fd3; }
+  .solid { width:100%; height:42px; margin-top:6px; border:0; border-radius:999px; background:#0d0d0d; color:#fff; font:inherit; font-size:14px; cursor:pointer; }
+  .solid:disabled { opacity:.5; cursor:default; }
+  .or { display:flex; align-items:center; gap:12px; color:#8a8a8a; font-size:12px; margin:16px 0; }
+  .or::before, .or::after { content:""; flex:1; border-top:1px solid #e3e3e3; }
+  .or.hidden { display:none; }
+  .lead { color:#6b6b6b; margin:-8px 0 24px; font-size:15px; }
+  .link { display:block; width:100%; background:none; border:0; font:inherit; font-size:14px; color:var(--fg); cursor:pointer; margin-top:18px; text-align:center; }
+  .link:disabled { color:#9a9a9a; cursor:default; }
+  .login .tabs { margin-bottom:14px; }
+  .login .tabs button { border-radius:999px; height:38px; padding:0; }
+  .login .tabs button.on { background:#0d0d0d; border-color:#0d0d0d; }
+  .login .msg { text-align:center; }
+  form.plain { text-align:left; }
+  img.brand { width:18px; height:18px; vertical-align:-4px; margin-right:8px; }
+  .method { display:flex; align-items:center; gap:12px; padding:12px 0; border-top:1px solid var(--line); }
+  .method:first-of-type { border-top:0; }
+  .method .info { flex:1; min-width:0; }
+  .method .ico { width:22px; height:22px; flex:none; display:grid; place-items:center; color:var(--muted); }
+  .method .ico img { width:22px; height:22px; }
+  .bindform { display:grid; grid-template-columns:1fr 112px; gap:10px; padding:4px 0 18px 34px; max-width:460px; }
+  .bindform input { box-sizing:border-box; width:100%; height:40px; padding:0 14px; border:1px solid var(--line); border-radius:8px; font:inherit; font-size:14px; background:#fff; margin:0; }
+  .bindform input:focus { outline:none; border-color:#2d6fd3; box-shadow:0 0 0 1px #2d6fd3; }
+  .bindform button { height:40px; width:100%; padding:0; border-radius:8px; white-space:nowrap; }
+  .ok { color:var(--green); }
+  .user { display:flex; align-items:center; gap:12px; }
+  .user img { width:36px; height:36px; border-radius:50%; }
+</style>
+</head>
+<body>
+<header>
+  <h1>V9 Platform</h1>
+  <span id="who"></span>
+  <button class="small hidden" id="logout">退出登录</button>
+</header>
+<main>
+  <section id="auth" class="login hidden">
+    <!-- step one: choose how to continue -->
+    <div id="view-login">
+      <h1>登录或注册</h1>
+      <button class="pill hidden" id="btn-google" type="button"><img class="brand" src="/brand/google.svg" alt="">使用 Google 账户继续</button>
+      <button class="pill hidden" id="btn-github" type="button"><img class="brand" src="/brand/github.svg" alt="">使用 GitHub 账户继续</button>
+      <button class="pill hidden" id="btn-email" type="button"><img class="brand" src="/brand/mail.svg" alt="">使用电子邮箱继续</button>
+      <div class="or hidden" id="or"><span>或</span></div>
+      <form id="phone-form" class="hidden" autocomplete="on">
+        <input class="pillin" id="phone" type="tel" inputmode="numeric" autocomplete="tel" placeholder="手机号(11 位)" maxlength="11">
+        <button class="solid" id="phone-continue" type="submit">继续</button>
+      </form>
+    </div>
+
+    <!-- step two: the code that was sent -->
+    <div id="view-code" class="hidden">
+      <h1>查看你的手机</h1>
+      <p class="lead" id="code-lead"></p>
+      <form id="code-form">
+        <input class="pillin" id="code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码" maxlength="6">
+        <button class="solid" id="code-continue" type="submit">继续</button>
+      </form>
+      <button class="link" id="resend" type="button">重新发送验证码</button>
+      <button class="link" id="change-phone" type="button">使用其他手机号</button>
+    </div>
+
+    <!-- email and password: only where the platform has it on -->
+    <div id="view-email" class="hidden">
+      <h1>使用电子邮箱</h1>
+      <div class="tabs" id="tabs">
+        <button id="tab-login" class="on" type="button">登录</button>
+        <button id="tab-register" type="button">注册</button>
+      </div>
+      <form id="form" class="plain">
+        <div id="name-row" class="hidden"><input class="pillin" id="name" type="text" autocomplete="nickname" placeholder="昵称(可选)"></div>
+        <input class="pillin" id="email" type="email" autocomplete="email" required placeholder="电子邮箱">
+        <input class="pillin" id="password" type="password" autocomplete="current-password" required minlength="8" placeholder="密码(至少 8 位)">
+        <button class="solid" id="submit" type="submit">登录</button>
+      </form>
+      <button class="link" id="email-back" type="button">返回</button>
+    </div>
+
+    <div class="msg" id="msg"></div>
+  </section>
+
+  <section id="app" class="hidden">
+    <div class="card"><div class="user" id="user"></div></div>
+    <div class="card" id="security">
+      <h2>安全设置</h2>
+      <div id="methods"></div>
+      <div class="msg" id="smsg"></div>
+    </div>
+    <div class="card">
+      <h2>我的设备</h2>
+      <div id="devices"></div>
+      <div class="msg" id="dmsg"></div>
+    </div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

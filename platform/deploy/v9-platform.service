@@ -1,0 +1,27 @@
+[Unit]
+Description=V9 Platform (accounts, devices, relay)
+# MySQL runs in Docker on this machine
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=v9platform
+Group=v9platform
+EnvironmentFile=/opt/v9-platform/.env
+ExecStart=/opt/v9-platform/v9-platform
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
