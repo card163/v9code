@@ -10,12 +10,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::channel::{Bound, Channel, Event, Upgrade};
 use super::direct;
 use super::pipe;
-use super::proto::{self, ThreadMeta, ToHost, ToViewer};
+use v9_core::acp;
+use crate::model::RemoteView;
+use super::proto::{self, ChoiceMeta, ChoicesMeta, OptionMeta, ProjectMeta, ThreadMeta, ToHost, ToViewer};
 use super::secure::Identity;
 use super::sync::{self, Sent};
 use crate::model::{State, Thread};
@@ -56,6 +58,7 @@ pub enum OpKind {
     Send(String),
     Cancel,
     Answer { req: String, option: Option<String> },
+    Choose { kind: String, value: String },
 }
 
 /// What the host has to do for a controlling device. The thread is one of the host's own.
@@ -64,6 +67,10 @@ pub enum HostCmd {
     Send { thread: String, text: String },
     Cancel { thread: String },
     Answer { thread: String, req: String, option: Option<String> },
+    /// What the controlling device has typed in its box for the thread (empty: nothing).
+    Draft { thread: String, text: String },
+    /// Picks a mode, model or effort (`kind`: `mode`, `model`, `effort`).
+    Choose { thread: String, kind: String, value: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +99,13 @@ struct Viewer {
     /// The id of the copy in the state, by the thread's id on the host.
     mirrors: HashMap<String, String>,
     watching: Option<String>,
+    /// The host's protocol version (0 until it has said).
+    host_version: u32,
+    /// The host's projects, as its sidebar lists them.
+    projects: Vec<ProjectMeta>,
+    /// The thread and text the host is showing as typed here, and when it was last sent.
+    draft_sent: Option<(String, String)>,
+    draft_at: Option<Instant>,
 }
 
 struct Host {
@@ -100,6 +114,7 @@ struct Host {
     status: Status,
     greeted: bool,
     metas: Vec<ThreadMeta>,
+    projects: Vec<ProjectMeta>,
     watches: HashMap<String, Sent>,
     name_as: String,
 }
@@ -121,6 +136,9 @@ impl Default for Manager {
 }
 
 /// Direct connections can be turned off with `V9_DIRECT=off` (everything then goes through the platform).
+/// Typing is sent at most this often (the last state always follows).
+const TYPING_EVERY: Duration = Duration::from_millis(60);
+
 fn with_direct(channel: Channel, link: &Link) -> Channel {
     if matches!(std::env::var("V9_DIRECT").as_deref(), Ok("off") | Ok("0")) {
         return channel;
@@ -167,7 +185,7 @@ impl Manager {
         let bound = Bound { tunnel: tunnel.to_string(), controller: link.device.clone(), controlled: peer.id.clone() };
         let pipe = pipe::open(&link.base, &link.token, tunnel, link.repaint.clone());
         let channel = with_direct(Channel::controller(pipe, link.me.clone(), peer.key, bound).map_err(|e| e.to_string())?, link);
-        self.viewers.push(Viewer { peer, channel, hello_as: link.name.clone(), status: Status::Connecting, mirrors: HashMap::new(), watching: None });
+        self.viewers.push(Viewer { peer, channel, hello_as: link.name.clone(), status: Status::Connecting, mirrors: HashMap::new(), watching: None, host_version: 0, projects: Vec::new(), draft_sent: None, draft_at: None });
         Ok(())
     }
 
@@ -214,10 +232,14 @@ impl Manager {
             // what the user did in a copy goes to its host
             for op in ops.iter().filter(|op| viewer.mirrors.values().any(|m| *m == op.mirror)) {
                 let Some(thread) = viewer.mirrors.iter().find(|(_, m)| **m == op.mirror).map(|(t, _)| t.clone()) else { continue };
+                if viewer.host_version < 2 && matches!(op.what, OpKind::Choose { .. }) {
+                    continue;
+                }
                 let message = match &op.what {
                     OpKind::Send(text) => ToHost::Send { thread, text: text.clone() },
                     OpKind::Cancel => ToHost::Cancel { thread },
                     OpKind::Answer { req, option } => ToHost::Answer { thread, req: req.clone(), option: option.clone() },
+                    OpKind::Choose { kind, value } => ToHost::Choose { thread, kind: kind.clone(), value: value.clone() },
                 };
                 send(&mut viewer.channel, &message);
             }
@@ -235,6 +257,39 @@ impl Manager {
         }
         // a session that ended is kept so the window can say why, until the user dismisses it
         self.publish_mirrors();
+    }
+
+    /// What the user has typed in the box while looking at `mirror` (a copy of a host's thread, or None):
+    /// the host shows it as it is typed. Called every frame; true when a change is waiting for its turn.
+    pub fn viewer_typing(&mut self, mirror: Option<&str>, text: &str) -> bool {
+        let mut waiting = false;
+        for viewer in &mut self.viewers {
+            if viewer.status != Status::Live || viewer.host_version < 2 {
+                continue;
+            }
+            let wanted = mirror
+                .filter(|_| !text.is_empty())
+                .and_then(|m| viewer.mirrors.iter().find(|(_, x)| x.as_str() == m).map(|(t, _)| (t.clone(), text.to_string())))
+                .filter(|(_, t)| t.len() <= proto::MAX_TEXT);
+            if viewer.draft_sent == wanted {
+                continue;
+            }
+            if viewer.draft_at.is_some_and(|at| at.elapsed() < TYPING_EVERY) {
+                waiting = true;
+                continue;
+            }
+            if let Some((old, _)) = &viewer.draft_sent {
+                if wanted.as_ref().map(|w| &w.0) != Some(old) {
+                    send(&mut viewer.channel, &ToHost::Draft { thread: old.clone(), text: String::new() });
+                }
+            }
+            if let Some((thread, text)) = &wanted {
+                send(&mut viewer.channel, &ToHost::Draft { thread: thread.clone(), text: text.clone() });
+            }
+            viewer.draft_sent = wanted;
+            viewer.draft_at = Some(Instant::now());
+        }
+        waiting
     }
 
     /// Forgets a session that ended.
@@ -258,7 +313,7 @@ impl Manager {
         let pipe = pipe::open(&link.base, &link.token, tunnel, link.repaint.clone());
         let bound = Bound { tunnel: tunnel.to_string(), controller: peer.id.clone(), controlled: link.device.clone() };
         let channel = with_direct(Channel::controlled(pipe, link.me.clone(), peer.key, bound), link);
-        self.hosts.push(Host { peer, channel, status: Status::Connecting, greeted: false, metas: Vec::new(), watches: HashMap::new(), name_as: link.name.clone() });
+        self.hosts.push(Host { peer, channel, status: Status::Connecting, greeted: false, metas: Vec::new(), projects: Vec::new(), watches: HashMap::new(), name_as: link.name.clone() });
     }
 
     /// Ends the session; the other device is told.
@@ -276,14 +331,14 @@ impl Manager {
 
     /// Every frame: takes in the commands of the controlling devices, and sends what changed. The commands
     /// are returned for the window to carry out.
-    pub fn tick_hosts(&mut self, state: &State) -> Vec<HostCmd> {
+    pub fn tick_hosts(&mut self, state: &State, branch: Option<&str>) -> Vec<HostCmd> {
         let mut commands = Vec::new();
         for host in &mut self.hosts {
             for event in host.channel.poll() {
                 match event {
                     Event::Ready(_) => host.status = Status::Live,
                     Event::Message(text) => match serde_json::from_str::<ToHost>(&text) {
-                        Ok(message) => host.on_message(message, state, &mut commands),
+                        Ok(message) => host.on_message(message, state, branch, &mut commands),
                         Err(_) => {
                             send(&mut host.channel, &ToViewer::Bye { reason: "unknown message".into() });
                             host.channel.close();
@@ -297,10 +352,11 @@ impl Manager {
             if host.status != Status::Live || !host.greeted {
                 continue;
             }
-            let metas = metas(state);
-            if metas != host.metas {
-                send(&mut host.channel, &ToViewer::Threads { threads: metas.clone() });
+            let (metas, projects) = (metas(state, branch), project_metas(state));
+            if metas != host.metas || projects != host.projects {
+                send(&mut host.channel, &ToViewer::Threads { threads: metas.clone(), projects: projects.clone() });
                 host.metas = metas;
+                host.projects = projects;
             }
             let mut gone = Vec::new();
             for (id, sent) in &mut host.watches {
@@ -326,13 +382,18 @@ impl Manager {
 impl Viewer {
     fn on_message(&mut self, message: ToViewer, state: &mut State) {
         match message {
-            ToViewer::Welcome { name, threads, .. } => {
+            ToViewer::Welcome { version, name, threads, projects } => {
+                self.host_version = version;
                 if !name.is_empty() {
                     self.peer.name = name;
                 }
+                self.projects = projects;
                 self.upsert(threads, state);
             }
-            ToViewer::Threads { threads } => self.upsert(threads, state),
+            ToViewer::Threads { threads, projects } => {
+                self.projects = projects;
+                self.upsert(threads, state);
+            }
             ToViewer::Items { thread, from, len, items } => {
                 let Some(mirror) = self.mirrors.get(&thread).cloned() else { return };
                 let Some(copy) = state.thread_mut(&mirror) else { return };
@@ -378,6 +439,12 @@ impl Viewer {
             let Some(copy) = state.thread_mut(&mirror) else { continue };
             copy.title = meta.title;
             copy.project = None;
+            copy.parent = meta.parent.as_deref().map(|p| mirror_id(&device, p));
+            copy.usage = meta.usage;
+            copy.choices = choices_of(&meta.choices);
+            if let Some(remote) = copy.remote.as_mut() {
+                remote.view = RemoteView { project_id: meta.project_id, project: meta.project, branch: meta.branch, agent: meta.agent, agent_kind: meta.agent_kind };
+            }
             copy.live = true;
             copy.connecting = false;
             if busy && !copy.busy {
@@ -392,7 +459,7 @@ impl Viewer {
 }
 
 impl Host {
-    fn on_message(&mut self, message: ToHost, state: &State, commands: &mut Vec<HostCmd>) {
+    fn on_message(&mut self, message: ToHost, state: &State, branch: Option<&str>, commands: &mut Vec<HostCmd>) {
         // only this device's own conversations can be named: never a copy of another device's
         let own = |thread: &str| state.thread(thread).is_some_and(|t| t.remote.is_none() && !t.start);
         match message {
@@ -402,8 +469,9 @@ impl Host {
                 }
                 if !self.greeted {
                     self.greeted = true;
-                    self.metas = metas(state);
-                    send(&mut self.channel, &ToViewer::Welcome { version: proto::VERSION, name: self.name_as.clone(), threads: self.metas.clone() });
+                    self.metas = metas(state, branch);
+                    self.projects = project_metas(state);
+                    send(&mut self.channel, &ToViewer::Welcome { version: proto::VERSION, name: self.name_as.clone(), threads: self.metas.clone(), projects: self.projects.clone() });
                 }
             }
             ToHost::Watch { thread } if own(&thread) => {
@@ -417,30 +485,80 @@ impl Host {
             }
             ToHost::Send { thread, text } if own(&thread) && !text.trim().is_empty() && text.len() <= proto::MAX_TEXT => commands.push(HostCmd::Send { thread, text }),
             ToHost::Cancel { thread } if own(&thread) => commands.push(HostCmd::Cancel { thread }),
+            ToHost::Choose { thread, kind, value } if own(&thread) && matches!(kind.as_str(), "mode" | "model" | "effort") && value.len() <= 256 => commands.push(HostCmd::Choose { thread, kind, value }),
+            ToHost::Draft { thread, text } if own(&thread) && text.len() <= proto::MAX_TEXT => commands.push(HostCmd::Draft { thread, text }),
             ToHost::Answer { thread, req, option } if own(&thread) => commands.push(HostCmd::Answer { thread, req, option }),
             _ => {} // about a thread that is not this device's, or too big: ignored
         }
     }
 }
 
-/// What the host lists: its own conversations, newest first.
-pub fn metas(state: &State) -> Vec<ThreadMeta> {
+/// What the host lists: its own conversations, newest first. `branch` is the git branch the host shows
+/// for the thread in front.
+pub fn metas(state: &State, branch: Option<&str>) -> Vec<ThreadMeta> {
     state
         .threads
         .iter()
         .rev()
         .filter(|t| t.remote.is_none() && !t.start)
         .take(MAX_THREADS)
-        .map(|t| ThreadMeta {
-            id: t.id.clone(),
-            title: t.title.clone(),
-            project: t.project.as_deref().and_then(|p| state.project(p)).map(|p| p.name.clone()),
-            agent: state.connection(&t.connection).map(|c| c.name.clone()).unwrap_or_default(),
-            live: t.live,
-            busy: t.busy,
-            connecting: t.connecting,
+        .map(|t| {
+            let connection = state.connection(&t.connection);
+            ThreadMeta {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                project: t.project.as_deref().and_then(|p| state.project(p)).map(|p| p.name.clone()),
+                agent: connection.map(|c| c.name.clone()).unwrap_or_default(),
+                live: t.live,
+                busy: t.busy,
+                connecting: t.connecting,
+                project_id: t.project.clone(),
+                parent: t.parent.clone(),
+                branch: branch.filter(|_| state.selected.as_deref() == Some(t.id.as_str())).map(str::to_string),
+                agent_kind: connection.map(|c| c.agent.clone()).unwrap_or_default(),
+                usage: t.usage,
+                choices: choices_meta(&t.choices),
+            }
         })
         .collect()
+}
+
+pub fn project_metas(state: &State) -> Vec<ProjectMeta> {
+    state.projects.iter().map(|p| ProjectMeta { id: p.id.clone(), name: p.name.clone(), pinned: p.pinned }).collect()
+}
+
+fn choice_meta(c: &acp::Choice) -> ChoiceMeta {
+    ChoiceMeta {
+        current: c.current.clone(),
+        config: match &c.via {
+            acp::Via::Config(id) => Some(id.clone()),
+            acp::Via::Method => None,
+        },
+        options: c.options.iter().map(|o| OptionMeta { value: o.value.clone(), name: o.name.clone(), description: o.description.clone(), credits: o.credits }).collect(),
+    }
+}
+
+fn choices_meta(c: &acp::Choices) -> ChoicesMeta {
+    ChoicesMeta { mode: c.mode.as_ref().map(choice_meta), model: c.model.as_ref().map(choice_meta), effort: c.effort.as_ref().map(choice_meta) }
+}
+
+fn choice_of(c: &ChoiceMeta) -> acp::Choice {
+    acp::Choice {
+        via: c.config.clone().map_or(acp::Via::Method, acp::Via::Config),
+        current: c.current.clone(),
+        options: c.options.iter().map(|o| acp::ChoiceOption { credits: o.credits, value: o.value.clone(), name: o.name.clone(), description: o.description.clone() }).collect(),
+    }
+}
+
+fn choices_of(c: &ChoicesMeta) -> acp::Choices {
+    acp::Choices { mode: c.mode.as_ref().map(choice_of), model: c.model.as_ref().map(choice_of), effort: c.effort.as_ref().map(choice_of) }
+}
+
+/// What a viewer knows of the host's projects, by device (for the sidebar).
+impl Manager {
+    pub fn remote_projects(&self, device: &str) -> Vec<ProjectMeta> {
+        self.viewers.iter().find(|v| v.peer.id == device).map(|v| v.projects.clone()).unwrap_or_default()
+    }
 }
 
 fn send<T: serde::Serialize>(channel: &mut Channel, message: &T) {

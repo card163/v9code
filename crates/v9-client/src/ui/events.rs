@@ -55,6 +55,9 @@ impl App {
                 }
                 Out::Question { thread, question, options, reply } => {
                     if self.state.thread(&thread).is_some_and(|t| t.busy) {
+                        if self.unwatched(&thread, background) {
+                            self.push_notice(Some(&thread), None, tr("A question needs your reply.").to_string());
+                        }
                         self.questions.remove(&thread);
                         self.live_questions.entry(thread).or_default().push_back(LiveQuestion { selected: None, draft: String::new(), notified: false, title: question, options, reply });
                     }
@@ -81,6 +84,9 @@ impl App {
                         self.permission_notices.remove(thread);
                     }
                     if let Event::Permission { thread, req, .. } = &e {
+                        if self.unwatched(thread, background) {
+                            self.push_notice(Some(thread), None, tr("A permission request needs your approval.").to_string());
+                        }
                         self.permission_notices.entry(thread.clone()).or_default().push(req.clone());
                     }
                     let refresh = match &e {
@@ -206,6 +212,9 @@ impl App {
                         }
                     }
                     if let Some(id) = finished {
+                        if self.unwatched(&id, background) {
+                            self.push_notice(Some(&id), None, tr("Response ready").to_string());
+                        }
                         let needs_notice = !self.questions.contains_key(&id);
                         if needs_notice && !background {
                             self.completed_threads.insert(id.clone());

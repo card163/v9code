@@ -21,21 +21,8 @@ impl App {
         self.nav_last = cur;
     }
 
-    /// Moves `step` threads back (-1) or forward (+1) in the history, skipping deleted ones.
-    fn nav_target(&self, step: i32) -> Option<(usize, String)> {
-        let mut at = self.nav_pos as i32 + step;
-        while at >= 0 && (at as usize) < self.nav.len() {
-            let id = &self.nav[at as usize];
-            if self.state.thread(id).is_some() {
-                return Some((at as usize, id.clone()));
-            }
-            at += step;
-        }
-        None
-    }
-
-    /// Sidebar toggle, back and forward: the first thing in the top strip, after the macOS window buttons.
-    fn nav_controls(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, margin: f32) {
+    /// Sidebar toggle: the first thing in the top strip, after the macOS window buttons.
+    fn nav_controls(&mut self, ui: &mut egui::Ui, p: &theme::Palette, margin: f32) {
         ui.spacing_mut().item_spacing.x = 4.0;
         if cfg!(windows) {
             window_caption(ui, margin);
@@ -75,24 +62,9 @@ impl App {
         if icons::button(ui, Icon::Sidebar, tr("Toggle sidebar (Cmd+B)"), self.sidebar_open, p).clicked() {
             self.toggle_sidebar();
         }
-        for (step, icon, tip) in [(-1, Icon::ChevronLeft, tr("Back")), (1, Icon::ChevronRight, tr("Forward"))] {
-            match self.nav_target(step) {
-                Some((at, id)) => {
-                    if icons::button(ui, icon, tip, false, p).clicked() {
-                        self.nav_pos = at;
-                        self.nav_moving = true;
-                        actions.push(Action::Select(id));
-                    }
-                }
-                None => {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                    icons::paint(ui.painter(), icon, rect, p.weak.gamma_multiply(0.4));
-                }
-            }
-        }
     }
 
-    /// The window controls, history, title or editor tabs, and right panel controls.
+    /// The window controls, title or editor tabs, and right panel controls.
     pub(super) fn topbar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let p = theme::pal(ui);
         if self.state.tend_thread_tabs() {
@@ -104,7 +76,7 @@ impl App {
             let selected = self.state.selected.clone().filter(|s| self.state.thread(s).is_some());
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                self.nav_controls(ui, actions, &p, 8.0);
+                self.nav_controls(ui, &p, 8.0);
                 ui.add_space(10.0);
                 if self.settings_open {
                     ui.label(RichText::new(tr("Settings")).size(15.0).bold());
@@ -147,13 +119,52 @@ impl App {
     /// thread, the cross (or a middle click) takes the tab away and leaves the thread. The thread of the
     /// start page, which has no tab yet, is shown as one that cannot be closed.
     fn thread_tab_strip(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>) {
-        let font = egui::TextStyle::Body.resolve(ui.style());
         let selected = self.state.selected.as_deref();
         let mut shown: Vec<(&crate::model::Thread, bool)> = self.state.thread_tabs.iter().filter_map(|id| self.state.thread(id)).map(|t| (t, true)).collect();
         if let Some(t) = selected.and_then(|id| self.state.thread(id)).filter(|t| t.start) {
             shown.push((t, false));
         }
-        egui::ScrollArea::horizontal().id_salt("thread_tabs").max_width(ui.available_width()).auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        // the scroll state of the last frame: (offset, furthest offset), and a scroll the buttons asked for
+        let state_id = egui::Id::NULL.with("thread_tabs_scroll_state");
+        let pending_id = egui::Id::NULL.with("thread_tabs_scroll_to");
+        let seen_id = egui::Id::NULL.with("thread_tabs_seen_selected");
+        let (offset, max_offset) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(state_id)).unwrap_or((0.0, 0.0));
+        let can_left = offset > 1.0;
+        let can_right = offset < max_offset - 1.0;
+        let seen: Option<String> = ui.ctx().data(|d| d.get_temp(seen_id));
+        let reveal = seen.as_deref() != selected;
+        ui.ctx().data_mut(|d| d.insert_temp(seen_id, selected.map(str::to_string)));
+        let step = 240.0;
+        let mut jump: Option<f32> = None;
+        let strip = |ui: &mut egui::Ui, jump: &mut Option<f32>| {
+            // right button at the right edge, left button at the left edge of the strip: lit when there is more to scroll to
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if scroll_button(ui, Icon::ChevronRight, tr("Scroll tabs right"), can_right, p) {
+                    *jump = Some((offset + step).min(max_offset));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if scroll_button(ui, Icon::ChevronLeft, tr("Scroll tabs left"), can_left, p) {
+                        *jump = Some((offset - step).max(0.0));
+                    }
+                    self.thread_tab_scroll(ui, p, actions, shown, selected, reveal, state_id, pending_id);
+                });
+            });
+        };
+        strip(ui, &mut jump);
+        if let Some(to) = jump {
+            ui.ctx().data_mut(|d| d.insert_temp(pending_id, to));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn thread_tab_scroll(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>, shown: Vec<(&crate::model::Thread, bool)>, selected: Option<&str>, reveal: bool, state_id: egui::Id, pending_id: egui::Id) {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let mut area = egui::ScrollArea::horizontal().id_salt("thread_tabs").max_width(ui.available_width()).auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(to) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(pending_id)) {
+            area = area.horizontal_scroll_offset(to);
+        }
+        let out = area.show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (t, closable) in shown {
@@ -207,9 +218,15 @@ impl App {
                     } else if resp.clicked() && !on {
                         actions.push(Action::Select(t.id.clone()));
                     }
+                    // a tab that just became the selected one is brought into view
+                    if on && reveal {
+                        ui.scroll_to_rect(rect, None);
+                    }
                 }
             });
         });
+        let max = (out.content_size.x - out.inner_rect.width()).max(0.0);
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, (out.state.clamped_offset().x, max)));
     }
 
     /// The app's version at the right end of the bar, in both modes. A click checks for a newer release;
@@ -321,5 +338,16 @@ impl App {
         if widening && self.side_auto_folded && !pane_max && available - sidebar_width - right >= CENTER_MIN + 20.0 {
             self.show_sidebar();
         }
+    }
+}
+
+/// A scroll arrow of the tab strip: lit and clickable when the tabs can go that way, else dimmed.
+fn scroll_button(ui: &mut egui::Ui, icon: Icon, tip: &str, lit: bool, p: &theme::Palette) -> bool {
+    if lit {
+        icons::button(ui, icon, tip, false, p).clicked()
+    } else {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+        icons::paint(ui.painter(), icon, rect, p.weak.gamma_multiply(0.4));
+        false
     }
 }

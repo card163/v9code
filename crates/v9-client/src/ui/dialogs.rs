@@ -286,7 +286,7 @@ const DIALOG_ROW_H: f32 = 38.0;
 const DIALOG_BUTTON_H: f32 = 32.0;
 
 /// The title of the dialog and its close cross.
-fn project_dialog_title(ui: &mut egui::Ui, p: &theme::Palette, heading: &str, close: &mut bool) {
+pub(super) fn project_dialog_title(ui: &mut egui::Ui, p: &theme::Palette, heading: &str, close: &mut bool) {
         // title and close
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.label(RichText::new(heading).size(17.0).bold());

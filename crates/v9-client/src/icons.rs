@@ -99,6 +99,8 @@ pub enum Icon {
     Windows,
     /// Download arrow above a baseline.
     Download,
+    /// A bell: notifications.
+    Bell,
 }
 
 /// Fills the convex `pts` with a linear gradient running from `a` (colour `c0`) to `b` (colour `c1`).
@@ -223,6 +225,19 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
             for (x, y, h) in [(-7.0, -6.5, 6.0), (0.5, -7.2, 6.7), (-7.0, 0.5, 6.0), (0.5, 0.5, 6.7)] {
                 p.rect_filled(Rect::from_min_size(at(x, y), vec2(6.5, h) * scale), 0.5, color);
             }
+        }
+        Icon::Bell => {
+            // the dome (an arc over the middle), the flared skirt, and the clapper under it
+            let mut pts = Vec::new();
+            for k in 0..=12 {
+                let a = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+                pts.push(at(a.cos() * 4.6, -1.2 + a.sin() * 4.6));
+            }
+            pts.extend([at(4.6, 3.2), at(6.4, 5.0), at(-6.4, 5.0), at(-4.6, 3.2)]);
+            pts.push(pts[0]);
+            line(p, &pts, s);
+            line(p, &[at(0.0, -5.8), at(0.0, -7.0)], s);
+            line(p, &[at(-1.8, 7.4), at(-0.9, 8.4), at(0.9, 8.4), at(1.8, 7.4)], s);
         }
         Icon::User => {
             p.circle_stroke(at(0.0, -3.2), 3.4, s);

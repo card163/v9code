@@ -56,6 +56,18 @@ pub struct RemoteRef {
     pub device: String,
     /// The thread's id on that device.
     pub thread: String,
+    /// What the other device shows around the thread (where it works, which agent).
+    pub view: RemoteView,
+}
+
+/// What the footer of the box shows for a copy: the other device's agent, project and branch.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RemoteView {
+    pub project_id: Option<String>,
+    pub project: Option<String>,
+    pub branch: Option<String>,
+    pub agent: String,
+    pub agent_kind: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -166,7 +178,7 @@ pub(super) struct Saved(std::sync::Mutex<Option<std::sync::Arc<Box<serde_json::v
 impl Thread {
     /// The copy of a thread of another device.
     pub fn copy_of(id: String, device: &str, thread: &str) -> Thread {
-        Thread { id, remote: Some(RemoteRef { device: device.into(), thread: thread.into() }), ..Default::default() }
+        Thread { id, remote: Some(RemoteRef { device: device.into(), thread: thread.into(), view: RemoteView::default() }), ..Default::default() }
     }
 
     /// Everything of the conversation after the last message of the user (what the agent said in

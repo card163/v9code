@@ -8,10 +8,13 @@ impl App {
     pub(super) fn composer_footer(&mut self, ui: &mut egui::Ui, id: &str, start: bool, actions: &mut Vec<Action>, p: &theme::Palette) {
         let conn_id = if start { self.connection_for_new() } else { self.state.thread(id).map(|t| t.connection.clone()) };
         ui.add_space(4.0);
-        let picking = start || self.state.thread(id).is_some_and(|t| t.items.is_empty() && !t.busy);
+        let copy = self.state.thread(id).is_some_and(|t| t.remote.is_some());
+        let picking = !copy && (start || self.state.thread(id).is_some_and(|t| t.items.is_empty() && !t.busy));
         ui.horizontal(|ui| {
             if picking {
                 self.workspace_picker(ui, id, p);
+            } else if copy {
+                self.remote_location(ui, id, p);
             } else {
                 self.thread_location(ui, id, actions, p);
             }
@@ -26,6 +29,34 @@ impl App {
                 self.choice_menus(ui, id, actions, p);
             });
         });
+    }
+
+    /// For a copy of another device's thread: what that device shows under its box, the agent with its
+    /// state, the project and the git branch.
+    fn remote_location(&self, ui: &mut egui::Ui, id: &str, p: &theme::Palette) {
+        let Some(t) = self.state.thread(id) else { return };
+        let Some(view) = t.remote.as_ref().map(|r| r.view.clone()) else { return };
+        ui.spacing_mut().item_spacing.x = 18.0;
+        ui.add_space(8.0);
+        if !view.agent.is_empty() {
+            let (color, status) = if t.busy { (p.ok, tr("working…")) } else if t.live { (p.ok, tr("connected")) } else { (p.weak, tr("not connected")) };
+            let galley = ui.painter().layout_no_wrap(view.agent.clone(), egui::FontId::proportional(15.0), p.weak);
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 30.0, 24.0), egui::Sense::hover());
+            resp.tip(format!("{}: {}", tr("Agent for this thread"), status));
+            icons::paint_brand(ui.painter(), icons::Brand::detect(&[view.agent_kind.as_str(), view.agent.as_str()]), r.left_center() + egui::vec2(8.0, 0.0), 15.0, p.weak);
+            let dot = r.left_center() + egui::vec2(13.0, 6.0);
+            ui.painter().circle_filled(dot, 4.5, p.bg);
+            ui.painter().circle_filled(dot, 3.0, color);
+            ui.painter().galley(r.left_center() + egui::vec2(24.0, -galley.size().y / 2.0), galley, p.weak);
+        }
+        for (icon, label) in [(Icon::Folder, view.project), (Icon::Branch, view.branch)] {
+            if let Some(label) = label {
+                let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(15.0), p.weak);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + 24.0, 24.0), egui::Sense::hover());
+                icons::paint(ui.painter(), icon, egui::Rect::from_center_size(r.left_center() + egui::vec2(8.0, 0.0), egui::vec2(16.0, 16.0)), p.weak);
+                ui.painter().galley(r.left_center() + egui::vec2(24.0, -galley.size().y / 2.0), galley, p.weak);
+            }
+        }
     }
 
     /// Where a started thread works: the agent (a click lists the others), the project folder and

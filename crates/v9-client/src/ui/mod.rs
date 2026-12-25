@@ -21,6 +21,7 @@ use crate::theme::{self, Tip};
 
 pub(crate) mod document;
 mod account;
+mod notices;
 mod actions;
 mod artifact;
 mod chat;
@@ -371,6 +372,8 @@ pub struct App {
     completed_threads: std::collections::HashSet<String>,
     pending_notices: HashMap<String, (String, Instant)>,
     notice_clicks: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+    /// The notification center (the bell in the status bar).
+    notices: notices::Notices,
     questions: HashMap<String, StreamedQuestion>,
     permission_notices: HashMap<String, Vec<String>>,
     live_questions: HashMap<String, std::collections::VecDeque<LiveQuestion>>,
@@ -548,6 +551,7 @@ impl App {
             completed_threads: Default::default(),
             pending_notices: HashMap::new(),
             notice_clicks: std::sync::mpsc::channel(),
+            notices: Default::default(),
             questions: HashMap::new(),
             permission_notices: HashMap::new(),
             live_questions: HashMap::new(),

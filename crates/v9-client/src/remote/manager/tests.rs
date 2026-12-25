@@ -55,7 +55,7 @@ impl Pair {
     /// One frame of each window; the commands the host would carry out.
     fn tick(&mut self) -> Vec<HostCmd> {
         self.viewer.tick_viewers(&mut self.viewer_state);
-        let cmds = self.host.tick_hosts(&self.host_state);
+        let cmds = self.host.tick_hosts(&self.host_state, None);
         std::thread::sleep(Duration::from_millis(4));
         cmds
     }
@@ -85,7 +85,7 @@ fn the_viewer_lists_the_hosts_own_threads_as_copies() {
 
     let first = p.mirror("t1").unwrap();
     assert_eq!(first.title, "Fix the cache");
-    assert_eq!(first.remote, Some(RemoteRef { device: "dev-b".into(), thread: "t1".into() }));
+    assert_eq!(first.remote, Some(RemoteRef { device: "dev-b".into(), thread: "t1".into(), view: first.remote.clone().unwrap().view }));
     assert!(first.live && !first.busy, "a copy counts as open: the window sends to it, the host decides");
     assert!(p.mirror("t2").unwrap().busy, "the host's turn is shown as running");
     assert!(p.mirror("t3").is_none(), "the host's start page is not a conversation");
@@ -174,16 +174,16 @@ fn the_host_ignores_commands_for_threads_that_are_not_its_own() {
     let host = &mut p.host.hosts[0];
     let mut cmds = Vec::new();
     for (thread, ok) in [("t1", true), ("t3", false), ("remote:dev-c:x", false), ("nope", false)] {
-        host.on_message(ToHost::Send { thread: thread.into(), text: "hi".into() }, &p.host_state, &mut cmds);
-        host.on_message(ToHost::Cancel { thread: thread.into() }, &p.host_state, &mut cmds);
-        host.on_message(ToHost::Watch { thread: thread.into() }, &p.host_state, &mut cmds);
+        host.on_message(ToHost::Send { thread: thread.into(), text: "hi".into() }, &p.host_state, None, &mut cmds);
+        host.on_message(ToHost::Cancel { thread: thread.into() }, &p.host_state, None, &mut cmds);
+        host.on_message(ToHost::Watch { thread: thread.into() }, &p.host_state, None, &mut cmds);
         assert_eq!(host.watches.contains_key(thread), ok, "watch {thread}");
     }
     assert_eq!(cmds, vec![HostCmd::Send { thread: "t1".into(), text: "hi".into() }, HostCmd::Cancel { thread: "t1".into() }]);
     // empty and huge messages are not passed on
     let mut cmds = Vec::new();
-    host.on_message(ToHost::Send { thread: "t1".into(), text: "  ".into() }, &p.host_state, &mut cmds);
-    host.on_message(ToHost::Send { thread: "t1".into(), text: "x".repeat(proto::MAX_TEXT + 1) }, &p.host_state, &mut cmds);
+    host.on_message(ToHost::Send { thread: "t1".into(), text: "  ".into() }, &p.host_state, None, &mut cmds);
+    host.on_message(ToHost::Send { thread: "t1".into(), text: "x".repeat(proto::MAX_TEXT + 1) }, &p.host_state, None, &mut cmds);
     assert!(cmds.is_empty());
     // at most a few conversations stream at once
     for n in 0..20 {
@@ -192,7 +192,7 @@ fn the_host_ignores_commands_for_threads_that_are_not_its_own() {
     let host = &mut p.host.hosts[0];
     host.watches.clear();
     for n in 0..20 {
-        host.on_message(ToHost::Watch { thread: format!("w{n}") }, &p.host_state, &mut Vec::new());
+        host.on_message(ToHost::Watch { thread: format!("w{n}") }, &p.host_state, None, &mut Vec::new());
     }
     assert_eq!(host.watches.len(), MAX_WATCHES);
 }
@@ -247,7 +247,7 @@ fn a_viewer_that_is_not_the_expected_device_never_sees_a_thing() {
     while !(matches!(host.hosts()[0].status, Status::Closed(_)) && matches!(viewer.viewers()[0].status, Status::Closed(_))) {
         assert!(Instant::now() < limit);
         viewer.tick_viewers(&mut vs);
-        host.tick_hosts(&hs);
+        host.tick_hosts(&hs, None);
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(vs.threads.is_empty(), "no thread of the host was ever shown");
@@ -256,9 +256,55 @@ fn a_viewer_that_is_not_the_expected_device_never_sees_a_thing() {
 #[test]
 fn the_host_lists_what_a_person_would_see() {
     let state = host_state();
-    let list = metas(&state);
+    let list = metas(&state, None);
     assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["t2", "t1"], "newest first, no start page");
     let first = list.iter().find(|m| m.id == "t1").unwrap();
     assert_eq!((first.project.as_deref(), first.agent.as_str(), first.live), (Some("api"), "Claude", true));
     assert!(list.iter().find(|m| m.id == "t2").unwrap().busy);
+}
+
+#[test]
+fn the_viewer_gets_what_the_host_shows_around_its_threads_and_can_pick_a_model() {
+    use v9_core::acp::{Choice, ChoiceOption, Choices, Via};
+    let (_relay, mut p) = pair();
+    {
+        let option = |v: &str, n: &str| ChoiceOption { credits: false, value: v.into(), name: n.into(), description: String::new() };
+        let first = p.host_state.thread_mut("t1").unwrap();
+        first.usage = Some((40, 200));
+        first.choices = Choices { model: Some(Choice { via: Via::Config("model".into()), current: "sonnet".into(), options: vec![option("sonnet", "Sonnet 5.5"), option("opus", "Opus")] }), ..Default::default() };
+        p.host_state.thread_mut("t2").unwrap().parent = Some("t1".into());
+        p.host_state.projects.push(Project { id: "q".into(), name: "web".into(), path: "/work/web".into(), pinned: true, ..Default::default() });
+        p.host_state.selected = Some("t1".into());
+    }
+    let tick = |p: &mut Pair, branch: Option<&str>| {
+        p.viewer.tick_viewers(&mut p.viewer_state);
+        let cmds = p.host.tick_hosts(&p.host_state, branch);
+        std::thread::sleep(Duration::from_millis(4));
+        cmds
+    };
+    let limit = Instant::now() + Duration::from_secs(8);
+    while !p.mirror("t1").is_some_and(|t| t.remote.as_ref().is_some_and(|r| r.view.branch.is_some())) {
+        assert!(Instant::now() < limit, "the details never came");
+        tick(&mut p, Some("main"));
+    }
+    let first = p.mirror("t1").unwrap();
+    let view = &first.remote.as_ref().unwrap().view;
+    assert_eq!((view.project.as_deref(), view.project_id.as_deref(), view.branch.as_deref(), view.agent.as_str()), (Some("api"), Some("p"), Some("main"), "Claude"));
+    assert_eq!(first.usage, Some((40, 200)));
+    assert_eq!(first.choices.model.as_ref().map(|c| c.current_name()), Some("Sonnet 5.5"));
+    assert_eq!(p.mirror("t2").unwrap().parent.as_deref(), Some("remote:dev-b:t1"), "a sub-thread stays under its thread");
+    assert!(p.mirror("t2").unwrap().remote.as_ref().unwrap().view.branch.is_none(), "the branch is shown for the thread in front only");
+    let projects = p.viewer.remote_projects("dev-b");
+    assert_eq!(projects.iter().map(|x| (x.name.as_str(), x.pinned)).collect::<Vec<_>>(), vec![("api", false), ("web", true)]);
+
+    // picking a model in the copy reaches the host as a request for that value
+    let (_, ops) = p.viewer.routes();
+    ops.send(Op { mirror: mirror_id("dev-b", "t1"), what: OpKind::Choose { kind: "model".into(), value: "opus".into() } }).unwrap();
+    let limit = Instant::now() + Duration::from_secs(8);
+    let mut got = Vec::new();
+    while got.is_empty() {
+        assert!(Instant::now() < limit, "the choice never arrived");
+        got.extend(tick(&mut p, Some("main")));
+    }
+    assert_eq!(got, vec![HostCmd::Choose { thread: "t1".into(), kind: "model".into(), value: "opus".into() }]);
 }

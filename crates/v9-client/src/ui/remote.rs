@@ -42,11 +42,16 @@ pub(super) struct RemoteUi {
     started: (Sender<Started>, Receiver<Started>),
     /// Why the last attempt to control a device failed.
     pub(super) error: Option<String>,
+    /// A controlling device is typing in this computer's box: the thread, and what the user had typed here
+    /// (given back when it stops).
+    pub(super) typing: Option<(String, String)>,
+    /// The last state seen of each session (`host:<device>`, `view:<device>`), to tell what changed.
+    seen: std::collections::HashMap<String, &'static str>,
 }
 
 impl Default for RemoteUi {
     fn default() -> Self {
-        RemoteUi { prompts: Vec::new(), pairing: Vec::new(), started: channel(), error: None }
+        RemoteUi { prompts: Vec::new(), pairing: Vec::new(), started: channel(), error: None, typing: None, seen: Default::default() }
     }
 }
 
@@ -64,6 +69,15 @@ impl App {
                 Cmd::Prompt { text, .. } => Some(OpKind::Send(text.clone())),
                 Cmd::Cancel { .. } => Some(OpKind::Cancel),
                 Cmd::Answer { req, option, .. } => Some(OpKind::Answer { req: req.clone(), option: option.clone() }),
+                Cmd::SetChoice { kind, value, .. } => Some(OpKind::Choose {
+                    kind: match kind {
+                        v9_core::acp::ChoiceKind::Mode => "mode",
+                        v9_core::acp::ChoiceKind::Model => "model",
+                        v9_core::acp::ChoiceKind::Effort => "effort",
+                    }
+                    .to_string(),
+                    value: value.clone(),
+                }),
                 _ => None,
             };
             if let Some(what) = what {
@@ -102,14 +116,57 @@ impl App {
             self.on_started(started);
         }
         self.remote.tick_viewers(&mut self.state);
-        let commands = self.remote.tick_hosts(&self.state);
+        let selected = self.state.selected.clone();
+        if self.remote.viewer_typing(selected.as_deref(), &self.draft.text) {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        if self.remote_ui.typing.is_some() && !self.remote.hosts().iter().any(|h| h.status == Status::Live) {
+            self.end_remote_typing();
+        }
+        let branch = self.scm.branch();
+        let commands = self.remote.tick_hosts(&self.state, branch.as_deref());
         for command in commands {
             self.carry_out(command);
         }
+        self.note_sessions();
         if !self.remote.viewers().is_empty() || !self.remote.hosts().is_empty() {
             // the conversations are compared a few times a second, also when nothing else wakes the window
             ctx.request_repaint_after(Duration::from_millis(150));
         }
+    }
+
+    /// Puts what happened to the sessions in the notification list: another computer took over this one,
+    /// or let go, or a session this computer had ended.
+    pub(super) fn note_sessions(&mut self) {
+        let word = |s: &Status| match s {
+            Status::Connecting => "connecting",
+            Status::Live => "live",
+            Status::Closed(_) => "closed",
+        };
+        let mut now: Vec<(String, &'static str, String, Option<String>)> = Vec::new();
+        for info in self.remote.hosts() {
+            let reason = if let Status::Closed(r) = &info.status { Some(r.clone()) } else { None };
+            now.push((format!("host:{}", info.device), word(&info.status), info.name, reason));
+        }
+        for info in self.remote.viewers() {
+            let reason = if let Status::Closed(r) = &info.status { Some(r.clone()) } else { None };
+            now.push((format!("view:{}", info.device), word(&info.status), info.name, reason));
+        }
+        for (key, state, name, reason) in &now {
+            let before = self.remote_ui.seen.insert(key.clone(), state);
+            if before == Some(*state) {
+                continue;
+            }
+            let hosted = key.starts_with("host:");
+            match (hosted, *state, before) {
+                (true, "live", _) => self.push_notice(None, None, trf("{} started controlling this computer", &[name])),
+                (true, "closed", Some("live")) => self.push_notice(None, None, trf("{} stopped controlling this computer", &[name])),
+                (false, "closed", Some("live" | "connecting")) => self.push_notice(None, None, trf("Control of {} ended: {}", &[name, reason.as_deref().unwrap_or_default()])),
+                _ => {}
+            }
+        }
+        // a session that is gone (dismissed, or ended by the user here) is forgotten
+        self.remote_ui.seen.retain(|key, _| now.iter().any(|(k, ..)| k == key));
     }
 
     // ------------------------------------------------------- controlling
@@ -117,6 +174,10 @@ impl App {
     /// The user asks to control `device`: after the safety code the first time, at once when its key was compared.
     pub(super) fn start_control(&mut self, device: &Device) {
         self.remote_ui.error = None;
+        if self.remote.hosts().iter().any(|h| h.device == device.id && !matches!(h.status, Status::Closed(_))) {
+            self.remote_ui.error = Some(tr("That computer is controlling this one. Wait until it stops.").to_string());
+            return;
+        }
         let Some(key_text) = device.public_key.clone() else {
             self.remote_ui.error = Some(tr("Both devices need the current version of the app to be controlled remotely").to_string());
             return;
@@ -208,10 +269,56 @@ impl App {
         });
     }
 
+    /// The controlling device types: its text shows in this computer's box, live, on that thread. What the user
+    /// had typed here waits until it stops.
+    fn on_remote_typing(&mut self, thread: &str, text: String) {
+        if text.is_empty() {
+            self.end_remote_typing();
+            return;
+        }
+        if self.state.thread(thread).is_none_or(|t| t.remote.is_some()) {
+            return;
+        }
+        let first = match &mut self.remote_ui.typing {
+            Some((on, _)) => std::mem::replace(on, thread.to_string()) != thread,
+            None => {
+                let stash = std::mem::take(&mut self.draft.text);
+                self.remote_ui.typing = Some((thread.to_string(), stash));
+                true
+            }
+        };
+        if first {
+            self.apply(Action::Select(thread.to_string()));
+        }
+        self.draft.text = text;
+    }
+
+    /// The controlling device stopped typing (sent, cleared or left): the box has what it had before.
+    pub(super) fn end_remote_typing(&mut self) {
+        if let Some((_, stash)) = self.remote_ui.typing.take() {
+            self.draft.text = stash;
+        }
+    }
+
     /// Does what a controlling device asked for, the way the user would have done it here.
     pub(super) fn carry_out(&mut self, command: HostCmd) {
         match command {
+            HostCmd::Draft { thread, text } => self.on_remote_typing(&thread, text),
+            HostCmd::Choose { thread, kind, value } => {
+                use v9_core::acp::ChoiceKind;
+                let kind = match kind.as_str() {
+                    "mode" => ChoiceKind::Mode,
+                    "model" => ChoiceKind::Model,
+                    _ => ChoiceKind::Effort,
+                };
+                // the way to set it is the host's own: the viewer only names the value, and only one that is offered
+                let via = self.state.thread(&thread).and_then(|t| t.choices.get(kind)).filter(|c| c.options.iter().any(|o| o.value == value)).map(|c| c.via.clone());
+                if let Some(via) = via {
+                    self.apply(Action::SetChoice { thread, kind, via, value });
+                }
+            }
             HostCmd::Send { thread, text } => {
+                self.end_remote_typing();
                 // the box is borrowed for the message and given back, like for a queued one
                 let files = std::mem::take(&mut self.draft.files);
                 let images = std::mem::take(&mut self.draft.images);
@@ -249,24 +356,18 @@ impl App {
         if let Some(pairing) = self.remote_ui.pairing.first() {
             let (name, code, changed) = (pairing.device.name.clone(), pairing.code.clone(), pairing.changed);
             let mut answer = None;
-            remote_window(ctx, "remote_pairing", |ui| {
-                ui.label(RichText::new(trf("Control {}", &[&name])).size(17.0).bold());
-                ui.add_space(10.0);
+            let closed = remote_window(ctx, "remote_pairing", &p, &trf("Control {}", &[&name]), |ui| {
                 if changed {
-                    ui.label(RichText::new(tr("The encryption key of this device is not the one you compared before. Someone may be interfering, or the app was reinstalled there.")).color(ERROR_RED));
-                    ui.add_space(8.0);
+                    warning_box(ui, tr("The encryption key of this device is not the one you compared before. Someone may be interfering, or the app was reinstalled there."));
+                    ui.add_space(12.0);
                 }
                 safety_block(ui, &p, &code, tr("Open V9 Code on that device: it asks whether to allow this. Check that it shows the same code, and only then continue."));
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if widgets::primary_button(ui, tr("The codes match"), true, &p) {
-                        answer = Some(true);
-                    }
-                    if widgets::dialog_button(ui, tr("Cancel"), true).clicked() {
-                        answer = Some(false);
-                    }
-                });
+                ui.add_space(18.0);
+                dialog_buttons(ui, &p, tr("The codes match"), true, tr("Cancel"), &mut answer);
             });
+            if closed && answer.is_none() {
+                answer = Some(false);
+            }
             match answer {
                 Some(true) => {
                     let pairing = self.remote_ui.pairing.remove(0);
@@ -284,31 +385,25 @@ impl App {
         let (name, code, changed) = (prompt.incoming.from_name.clone(), prompt.code.clone(), prompt.changed);
         let mut always = prompt.always;
         let mut answer = None;
-        remote_window(ctx, "remote_prompt", |ui| {
-            ui.label(RichText::new(trf("{} wants to control this computer", &[&name])).size(17.0).bold());
-            ui.add_space(8.0);
-            ui.label(RichText::new(tr("It will be able to read and send your conversations, and to answer what your agents ask permission for. Allow only if this is you.")).color(p.weak));
-            ui.add_space(10.0);
+        let closed = remote_window(ctx, "remote_prompt", &p, &trf("{} wants to control this computer", &[&name]), |ui| {
+            ui.label(RichText::new(tr("It will be able to read and send your conversations, and to answer what your agents ask permission for. Allow only if this is you.")).size(13.0).color(p.weak));
+            ui.add_space(14.0);
             if changed {
-                ui.label(RichText::new(tr("The encryption key of this device is not the one you compared before. Someone may be interfering, or the app was reinstalled there.")).color(ERROR_RED));
-                ui.add_space(8.0);
+                warning_box(ui, tr("The encryption key of this device is not the one you compared before. Someone may be interfering, or the app was reinstalled there."));
+                ui.add_space(12.0);
             }
             if let Some(code) = &code {
                 safety_block(ui, &p, code, tr("Check that the other device shows the same code before you allow."));
-                ui.add_space(6.0);
+                ui.add_space(14.0);
             }
             ui.checkbox(&mut always, tr("Always allow this device without asking"));
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                let label = if code.is_some() { tr("The codes match, allow") } else { tr("Allow") };
-                if widgets::primary_button(ui, label, true, &p) {
-                    answer = Some(true);
-                }
-                if widgets::dialog_button(ui, tr("Decline"), true).clicked() {
-                    answer = Some(false);
-                }
-            });
+            ui.add_space(18.0);
+            let label = if code.is_some() { tr("The codes match, allow") } else { tr("Allow") };
+            dialog_buttons(ui, &p, label, true, tr("Decline"), &mut answer);
         });
+        if closed && answer.is_none() {
+            answer = Some(false);
+        }
         if let Some(first) = self.remote_ui.prompts.first_mut() {
             first.always = always;
         }
@@ -356,6 +451,7 @@ impl App {
                 return;
             }
             let sessions = self.remote.viewers();
+            let controllers: Vec<String> = self.remote.hosts().into_iter().filter(|h| !matches!(h.status, Status::Closed(_))).map(|h| h.device).collect();
             ui.spacing_mut().item_spacing.y = 8.0;
             for device in &devices {
                 let session = sessions.iter().find(|s| s.device == device.id);
@@ -363,6 +459,7 @@ impl App {
                     Some(Status::Live) => CardState::Live,
                     Some(Status::Connecting) => CardState::Connecting,
                     Some(Status::Closed(reason)) => CardState::Closed(reason.clone()),
+                    None if controllers.contains(&device.id) => CardState::ControlsMe,
                     None if !device.online => CardState::Offline,
                     None if !device.allow_remote => CardState::Locked,
                     None => CardState::Ready,
@@ -373,11 +470,27 @@ impl App {
                     CardHit::None => {}
                 }
                 if state == CardState::Live {
-                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.remote.as_ref().is_some_and(|r| r.device == device.id) && (needle.is_empty() || t.title.to_lowercase().contains(&needle))).rev().collect();
+                    // top-level threads only: the sub-threads are listed under their parent, as on the device
+                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.parent.is_none() && t.remote.as_ref().is_some_and(|r| r.device == device.id) && (needle.is_empty() || t.title.to_lowercase().contains(&needle))).rev().collect();
                     if threads.is_empty() {
                         ui.label(RichText::new(tr("No threads on that device")).small().color(p.weak));
                     } else {
-                        super::sidebar::thread_rows(ui, &threads, &self.state, &needle, actions, selected_id.as_deref(), p);
+                        // the device's projects as its own sidebar has them (pinned first), a folder row each; the rest below
+                        let mut projects = self.remote.remote_projects(&device.id);
+                        projects.sort_by_key(|p| !p.pinned);
+                        let mut groups: Vec<(Option<String>, Vec<&crate::model::Thread>)> = projects.iter().map(|pr| (Some(pr.name.clone()), threads.iter().copied().filter(|t| t.remote.as_ref().and_then(|r| r.view.project_id.as_deref()) == Some(pr.id.as_str())).collect())).collect();
+                        groups.push((None, threads.iter().copied().filter(|t| t.remote.as_ref().is_none_or(|r| r.view.project_id.as_deref().is_none_or(|id| !projects.iter().any(|pr| pr.id == id)))).collect()));
+                        for (name, group) in groups.into_iter().filter(|(_, g)| !g.is_empty()) {
+                            ui.add_space(4.0);
+                            let label = name.unwrap_or_else(|| tr("No project").to_string());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                                icons::paint(ui.painter(), Icon::Folder, r, p.weak);
+                                ui.label(RichText::new(label).small().color(p.weak));
+                            });
+                            super::sidebar::thread_rows(ui, &group, &self.state, &needle, actions, selected_id.as_deref(), p);
+                        }
                     }
                 }
             }
@@ -391,8 +504,10 @@ impl App {
         }
     }
 
-    /// In the status bar: this computer is being controlled, with a way to stop it.
+    /// In the status bar: this computer is being controlled, or is controlling another, with a way to stop it.
     pub(super) fn status_remote(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        // right to left: the sessions this computer controls come last
+        let mut rows: Vec<(String, String, bool)> = Vec::new();
         for info in self.remote.hosts() {
             let text = match &info.status {
                 Status::Live if info.direct => trf("Controlled by {} · direct", &[&info.name]),
@@ -403,9 +518,31 @@ impl App {
                     continue;
                 }
             };
-            let r = ui.add(egui::Button::new(RichText::new(format!("● {text}")).small().color(p.accent)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Click to disconnect"));
+            rows.push((info.device, text, true));
+        }
+        for info in self.remote.viewers() {
+            let text = match &info.status {
+                Status::Live if info.direct => trf("Controlling {} · direct", &[&info.name]),
+                Status::Live => trf("Controlling {}", &[&info.name]),
+                Status::Connecting => trf("Connecting to {}…", &[&info.name]),
+                // the device's card says why it ended
+                Status::Closed(_) => continue,
+            };
+            rows.push((info.device, text, false));
+        }
+        for (device, text, hosted) in rows {
+            let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(ui.text_style_height(&egui::TextStyle::Small)), p.weak);
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(galley.size().x + 13.0, 20.0), egui::Sense::click());
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Click to disconnect"));
+            ui.painter().circle_filled(egui::pos2(rect.left() + 3.0, rect.center().y), 3.0, p.ok);
+            ui.painter().galley(egui::pos2(rect.left() + 13.0, rect.center().y - galley.size().y / 2.0), galley, p.weak);
             if r.clicked() {
-                self.remote.close_host(&info.device);
+                if hosted {
+                    self.remote.close_host(&device);
+                } else {
+                    self.remote.close_viewer(&device, &mut self.state);
+                    self.remote.dismiss(&device);
+                }
             }
         }
     }
@@ -413,9 +550,11 @@ impl App {
 
 const ERROR_RED: egui::Color32 = egui::Color32::from_rgb(214, 96, 96);
 
-/// A centred dialog over a dimmed window.
-fn remote_window(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::Ui)) {
-    let _ = widgets::scrim(ctx, id);
+/// A centred dialog over a dimmed window, like the project dialog: the title with a cross at the right
+/// (the cross, like Escape on the scrim, is the "no" of the dialog), then the content. The spacing between
+/// things is set by the content, not by the line gap.
+fn remote_window(ctx: &egui::Context, id: &str, p: &theme::Palette, title: &str, content: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut no = widgets::scrim(ctx, id);
     egui::Window::new(id)
         .order(egui::Order::Foreground)
         .title_bar(false)
@@ -428,24 +567,54 @@ fn remote_window(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::
             for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
                 ui.style_mut().text_styles.insert(style, egui::FontId::proportional(14.0));
             }
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            super::dialogs::project_dialog_title(ui, p, title, &mut no);
+            ui.add_space(14.0);
             content(ui);
         });
+    no
+}
+
+/// The buttons at the bottom right: the one that goes on is the rightmost.
+fn dialog_buttons(ui: &mut egui::Ui, p: &theme::Palette, yes: &str, enabled: bool, no: &str, answer: &mut Option<bool>) {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let text = RichText::new(yes).size(13.0).bold().color(egui::Color32::WHITE);
+        let go = ui.add_enabled(enabled, egui::Button::new(text).fill(p.accent).stroke(egui::Stroke::NONE).corner_radius(8).min_size(egui::vec2(0.0, 28.0)));
+        if go.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *answer = Some(true);
+        }
+        if widgets::dialog_button(ui, no, true).clicked() {
+            *answer = Some(false);
+        }
+    });
+}
+
+/// A red-edged note for what must not be skipped.
+fn warning_box(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new().fill(ERROR_RED.gamma_multiply(0.12)).stroke(egui::Stroke::new(1.0, ERROR_RED.gamma_multiply(0.55))).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(text).size(13.0).color(ERROR_RED));
+    });
 }
 
 /// The safety code in large letters, and what to do with it.
 fn safety_block(ui: &mut egui::Ui, p: &theme::Palette, code: &str, hint: &str) {
-    ui.label(RichText::new(tr("Safety code")).small().color(p.weak));
-    ui.add_space(4.0);
-    egui::Frame::new().fill(p.bubble).corner_radius(10).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+    ui.label(RichText::new(tr("Safety code")).size(13.0).bold());
+    ui.add_space(8.0);
+    egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::symmetric(14, 14)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 6.0;
         // eight groups, in two lines
         let groups: Vec<&str> = code.split(' ').collect();
         for line in groups.chunks(4) {
-            ui.label(RichText::new(line.join("  ")).monospace().size(20.0).strong());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(line.join("   ")).monospace().size(20.0).strong());
+            });
         }
     });
-    ui.add_space(8.0);
-    ui.label(RichText::new(hint).color(p.weak));
+    ui.add_space(10.0);
+    ui.label(RichText::new(hint).size(13.0).color(p.weak));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -457,6 +626,8 @@ enum CardState {
     Connecting,
     Live,
     Closed(String),
+    /// That device is controlling this computer: it cannot be controlled back until it lets go.
+    ControlsMe,
 }
 
 enum CardHit {
@@ -493,7 +664,7 @@ fn device_card(ui: &mut egui::Ui, p: &theme::Palette, device: &Device, state: &C
     let hovered = clickable && response.hovered();
     let live = matches!(state, CardState::Live | CardState::Connecting);
     ui.painter().rect(rect, 10.0, if hovered { p.bubble } else { p.card }, egui::Stroke::new(if live { 1.5 } else { 1.0 }, if live { p.accent } else { p.line }), egui::StrokeKind::Inside);
-    let dim = matches!(state, CardState::Offline | CardState::Locked);
+    let dim = matches!(state, CardState::Offline | CardState::Locked | CardState::ControlsMe);
     let ink = if dim { p.weak } else { p.text };
     let mark = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::vec2(22.0, 22.0));
     icons::paint(ui.painter(), platform_icon(&device.platform), mark, ink);
@@ -503,6 +674,7 @@ fn device_card(ui: &mut egui::Ui, p: &theme::Palette, device: &Device, state: &C
     let sub = match state {
         CardState::Closed(reason) => reason.clone(),
         CardState::Locked => tr("Remote control is off on that device").to_string(),
+        CardState::ControlsMe => tr("It can be controlled after it stops controlling this computer").to_string(),
         CardState::Live => format!("{}{version} · {}", platform_name(&device.platform), if direct { tr("Direct connection") } else { tr("Through the platform") }),
         _ => format!("{}{version}", platform_name(&device.platform)),
     };
@@ -511,6 +683,7 @@ fn device_card(ui: &mut egui::Ui, p: &theme::Palette, device: &Device, state: &C
     // the state on the right
     let (word, color) = match state {
         CardState::Offline | CardState::Locked => (tr("Offline"), p.weak),
+        CardState::ControlsMe => (tr("Controlling this computer"), p.accent),
         CardState::Ready => (tr("Online"), ONLINE_GREEN),
         CardState::Connecting => (tr("connecting…"), p.accent),
         CardState::Live => (tr("Connected"), p.accent),

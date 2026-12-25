@@ -2539,7 +2539,7 @@ fn controlling_a_device_for_the_first_time_asks_to_compare_the_safety_code() {
     let seen = texts(&out);
     let key = crate::remote::secure::parse_public(pc.public_key.as_deref().unwrap()).unwrap();
     let code = crate::remote::secure::safety_code(&app.account.identity().public_bytes(), &key);
-    let first_line = code.split(' ').take(4).collect::<Vec<_>>().join("  ");
+    let first_line = code.split(' ').take(4).collect::<Vec<_>>().join("   ");
     assert!(seen.iter().any(|t| *t == trf("Control {}", &["Office PC"])), "{seen:?}");
     assert!(seen.contains(&first_line), "the code is shown: {first_line} in {seen:?}");
     assert!(seen.iter().any(|t| *t == tr("The codes match")));
@@ -2570,7 +2570,7 @@ fn being_asked_to_be_controlled_shows_the_code_and_the_choice() {
     let seen = texts(&out);
     let code = crate::remote::secure::safety_code(&app.account.identity().public_bytes(), &caller.public_bytes());
     assert!(seen.iter().any(|t| *t == trf("{} wants to control this computer", &["MacBook"])), "{seen:?}");
-    assert!(seen.iter().any(|t| *t == code.split(' ').take(4).collect::<Vec<_>>().join("  ")));
+    assert!(seen.iter().any(|t| *t == code.split(' ').take(4).collect::<Vec<_>>().join("   ")));
     assert!(seen.iter().any(|t| *t == tr("The codes match, allow")) && seen.iter().any(|t| *t == tr("Decline")));
     assert!(app.remote.hosts().is_empty(), "nobody controls anything before the user allowed it");
 }
@@ -2947,4 +2947,156 @@ fn the_number_and_code_boxes_are_as_wide_as_eleven_digits_need() {
     assert!(send.x - phone.x < 190.0, "the button follows close behind the number: {}", send.x - phone.x);
     assert!(send.x - phone.x > 100.0);
     assert!((action.x - code.x - (send.x - phone.x)).abs() < 40.0, "the two buttons stand in one column");
+}
+
+#[test]
+fn what_a_controlling_device_types_shows_in_the_box_live_and_the_users_own_text_comes_back() {
+    let (mut app, _, thread) = chat_app(1, false);
+    app.state.thread_mut(&thread).unwrap().live = true;
+    app.draft.text = "something I am typing".into();
+
+    app.carry_out(HostCmd::Draft { thread: thread.clone(), text: "ru".into() });
+    assert_eq!(app.draft.text, "ru");
+    assert_eq!(app.state.selected.as_deref(), Some(thread.as_str()), "the box that shows it is that thread's");
+    app.carry_out(HostCmd::Draft { thread: thread.clone(), text: "run the tests".into() });
+    assert_eq!(app.draft.text, "run the tests", "every change shows");
+
+    // sending: the message goes out, the box has what the user had before
+    app.carry_out(HostCmd::Send { thread: thread.clone(), text: "run the tests".into() });
+    assert_eq!(app.draft.text, "something I am typing");
+    assert!(app.remote_ui.typing.is_none());
+    app.carry_out(HostCmd::Draft { thread: thread.clone(), text: String::new() });
+    assert_eq!(app.draft.text, "something I am typing", "a late 'nothing typed' changes nothing");
+
+    // clearing it gives the text back too
+    app.carry_out(HostCmd::Draft { thread: thread.clone(), text: "x".into() });
+    app.carry_out(HostCmd::Draft { thread: thread.clone(), text: String::new() });
+    assert_eq!(app.draft.text, "something I am typing");
+    // a thread that is not here is ignored
+    app.carry_out(HostCmd::Draft { thread: "nope".into(), text: "x".into() });
+    assert_eq!(app.draft.text, "something I am typing");
+}
+
+#[test]
+fn the_footer_of_a_copy_shows_what_the_other_device_shows_and_the_status_line_says_who_is_controlled() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    app.account.pretend_platform("http://127.0.0.1:1");
+    // a copy of a thread on another computer, in front
+    let id = "remote:pc:t1".to_string();
+    let mut copy = crate::model::Thread::copy_of(id.clone(), "pc", "t1");
+    copy.title = "Fix the cache".into();
+    copy.live = true;
+    copy.items.push(Item::User("hi".into()));
+    copy.usage = Some((50, 100));
+    copy.remote.as_mut().unwrap().view = crate::model::RemoteView { project_id: Some("p".into()), project: Some("api".into()), branch: Some("main".into()), agent: "Claude".into(), agent_kind: String::new() };
+    app.state.threads.push(copy);
+    app.state.selected = Some(id.clone());
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert_eq!(app.state.selected.as_deref(), Some(id.as_str()), "selection kept");
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert_eq!(app.state.selected.as_deref(), Some("remote:pc:t1"), "still selected after the second frame; threads {:?}", app.state.threads.iter().map(|t| &t.id).collect::<Vec<_>>());
+    for want in ["Claude", "api", "main"] {
+        assert!(seen.iter().any(|t| t.starts_with(want)), "{want} in {seen:?}");
+    }
+
+    // controlling it: the status line names the computer
+    // (a platform that accepts the connection and never answers keeps the session connecting)
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let me = crate::remote::secure::Identity::generate();
+    let link = crate::remote::manager::Link { base: format!("http://{}", silent.local_addr().unwrap()), token: "t".into(), me, device: "me".into(), name: "jack".into(), repaint: Arc::new(|| {}) };
+    let key = crate::remote::secure::Identity::generate().public_bytes();
+    app.remote.open_viewer(&link, crate::remote::manager::Peer { id: "pc".into(), name: "Office PC".into(), key }, "t1", &mut app.state).unwrap();
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| *t == trf("Connecting to {}…", &["Office PC"])), "{seen:?}");
+    app.remote.close_viewer("pc", &mut app.state);
+    app.remote.dismiss("pc");
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(!seen.iter().any(|t| t.starts_with("Controlling") || t.starts_with("Connecting to")), "{seen:?}");
+}
+
+#[test]
+fn a_computer_that_is_controlling_this_one_cannot_be_controlled_until_it_lets_go() {
+    let (mut app, ctx, mut frame) = devices_app(vec![computer("pc", "Office PC", "windows", true, "client")]);
+    // a platform that takes the connection and never answers keeps the session open
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let me = crate::remote::secure::Identity::generate();
+    let link = crate::remote::manager::Link { base: format!("http://{}", silent.local_addr().unwrap()), token: "t".into(), me, device: "me".into(), name: "jack".into(), repaint: Arc::new(|| {}) };
+    let key = crate::remote::secure::Identity::generate().public_bytes();
+    app.remote.open_host(&link, crate::remote::manager::Peer { id: "pc".into(), name: "Office PC".into(), key }, "t1");
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    assert!(seen.iter().any(|t| t == tr("Controlling this computer")), "{seen:?}");
+    let at = flat_shapes(&out).iter().find_map(|s| match s { egui::Shape::Text(t) if t.galley.text() == "Office PC" => Some(t.pos + t.galley.size() / 2.0), _ => None }).unwrap();
+    click_at(&mut app, &ctx, &mut frame, at);
+    assert!(app.remote_ui.pairing.is_empty() && app.remote.viewers().is_empty(), "no control is started");
+    app.start_control(&app.account.devices()[0].clone());
+    assert!(app.remote_ui.error.is_some() && app.remote.viewers().is_empty());
+    // once it lets go, the card is a card again
+    app.remote.close_host("pc");
+    app.remote.dismiss("pc");
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(!seen.iter().any(|t| t == tr("Controlling this computer")), "{seen:?}");
+}
+
+#[test]
+fn the_bell_counts_new_notifications_lists_them_and_opens_the_thread_of_one() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    let first = app.state.selected.clone().unwrap();
+    app.state.thread_mut(&first).unwrap().title = "Fix the cache".into();
+    let other = app.state.new_thread("c", None);
+    app.state.selected = Some(other.clone());
+    let bell = egui::pos2(1000.0 - 10.0 - 12.0, 800.0 - 15.0);
+
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert_eq!(app.notices.unread(), 0);
+    assert!(!texts(&draw_frame(&mut app, &ctx, &mut frame, vec![])).iter().any(|t| t == "1"), "no count on a quiet bell");
+
+    // something happens in the thread that is not on screen
+    assert!(app.unwatched(&first, false) && !app.unwatched(&other, false), "the one in front is not news");
+    app.push_notice(Some(&first), None, tr("Response ready").to_string());
+    app.push_notice(Some(&first), None, tr("Response ready").to_string());
+    assert_eq!(app.notices.unread(), 1, "the same thing twice is one notice");
+    assert!(texts(&draw_frame(&mut app, &ctx, &mut frame, vec![])).iter().any(|t| t == "1"), "the count shows on the bell");
+
+    // opening the list shows it, and the bell stops counting
+    click_at(&mut app, &ctx, &mut frame, bell);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    for want in [tr("Notifications"), "Fix the cache", tr("Response ready")] {
+        assert!(seen.iter().any(|t| t == want), "{want} in {seen:?}");
+    }
+    assert_eq!(app.notices.unread(), 0);
+
+    // a click on it goes to its thread
+    let at = flat_shapes(&out).iter().find_map(|s| match s { egui::Shape::Text(t) if t.galley.text() == tr("Response ready") => Some(t.pos + t.galley.size() / 2.0), _ => None }).unwrap();
+    click_at(&mut app, &ctx, &mut frame, at);
+    assert_eq!(app.state.selected.as_deref(), Some(first.as_str()));
+
+    // and the list can be emptied
+    click_at(&mut app, &ctx, &mut frame, bell);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let at = flat_shapes(&out).iter().find_map(|s| match s { egui::Shape::Text(t) if t.galley.text() == tr("Clear all") => Some(t.pos + t.galley.size() / 2.0), _ => None }).expect("a clear button");
+    click_at(&mut app, &ctx, &mut frame, at);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(app.notices.items.is_empty());
+}
+
+#[test]
+fn another_computer_taking_over_this_one_is_a_notification() {
+    let (mut app, _, _) = remote_app();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let me = crate::remote::secure::Identity::generate();
+    let link = crate::remote::manager::Link { base: format!("http://{}", silent.local_addr().unwrap()), token: "t".into(), me, device: "me".into(), name: "jack".into(), repaint: Arc::new(|| {}) };
+    let key = crate::remote::secure::Identity::generate().public_bytes();
+    app.remote.open_host(&link, crate::remote::manager::Peer { id: "pc".into(), name: "Office PC".into(), key }, "t1");
+    app.note_sessions();
+    assert_eq!(app.notices.unread(), 0, "connecting is not news yet");
+    app.remote.close_host("pc");
+    app.note_sessions();
+    assert_eq!(app.notices.unread(), 0, "ending it here is not news either");
 }

@@ -147,8 +147,8 @@ fn messages_have_a_stable_shape() {
     let answer = ToHost::Answer { thread: "t".into(), req: "r".into(), option: None };
     assert_eq!(serde_json::to_value(&answer).unwrap(), json!({ "t": "answer", "thread": "t", "req": "r", "option": null }));
 
-    let meta = ThreadMeta { id: "t1".into(), title: "Cache".into(), project: Some("api".into()), agent: "Claude".into(), live: true, busy: false, connecting: false };
-    let welcome = ToViewer::Welcome { version: 1, name: "Office PC".into(), threads: vec![meta] };
+    let meta = ThreadMeta { id: "t1".into(), title: "Cache".into(), project: Some("api".into()), agent: "Claude".into(), live: true, busy: false, connecting: false, ..Default::default() };
+    let welcome = ToViewer::Welcome { version: 1, name: "Office PC".into(), threads: vec![meta], projects: Vec::new() };
     let back: ToViewer = serde_json::from_str(&serde_json::to_string(&welcome).unwrap()).unwrap();
     assert_eq!(back, welcome);
 
@@ -545,7 +545,7 @@ fn real_platform_control() {
     let mut sent = false;
     loop {
         viewer.tick_viewers(&mut viewer_state);
-        commands.extend(host.tick_hosts(&host_state));
+        commands.extend(host.tick_hosts(&host_state, None));
         if viewer_state.thread(&mirror).is_some() && viewer_state.selected.as_deref() != Some(mirror.as_str()) {
             viewer_state.selected = Some(mirror.clone());
         }
@@ -758,5 +758,53 @@ mod direct_channel {
         controller.poll();
         assert!(!controller.is_direct());
         assert!(controller.send("again") && run(&mut controller, &mut controlled, |_, y| text(y).contains(&"again")).1.len() == 1);
+    }
+}
+
+mod typing {
+    use super::*;
+    use crate::model::{Connection, State, Thread};
+    use crate::remote::manager::{mirror_id, HostCmd, Link, Manager, Peer};
+
+    #[test]
+    fn what_is_typed_in_a_copy_shows_on_the_host_as_it_is_typed_and_ends_when_it_is_cleared() {
+        let relay = relay();
+        let (a, b) = (Identity::generate(), Identity::generate());
+        let link = |token: &str, device: &str, id: &Identity| Link { base: relay.base.clone(), token: token.into(), me: id.clone(), device: device.into(), name: device.into(), repaint: Arc::new(|| {}) };
+        let (mut viewer, mut host) = (Manager::default(), Manager::default());
+        let (mut viewer_state, mut host_state) = (State::default(), State::default());
+        host_state.connections.push(Connection { id: "c".into(), name: "Claude".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+        let mut thread = Thread::default();
+        (thread.id, thread.title, thread.connection) = ("t1".into(), "Fix the cache".into(), "c".into());
+        host_state.threads.push(thread);
+        host.open_host(&link("tok-b", "dev-b", &b), Peer { id: "dev-a".into(), name: "A".into(), key: a.public_bytes() }, "t1");
+        viewer.open_viewer(&link("tok-a", "dev-a", &a), Peer { id: "dev-b".into(), name: "B".into(), key: b.public_bytes() }, "t1", &mut viewer_state).unwrap();
+        let mirror = mirror_id("dev-b", "t1");
+
+        let mut got = Vec::new();
+        let step = |viewer: &mut Manager, host: &mut Manager, viewer_state: &mut State, typed: &str, want: usize, got: &mut Vec<HostCmd>| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                viewer.tick_viewers(viewer_state);
+                got.extend(host.tick_hosts(&host_state, None));
+                if viewer_state.thread(&mirror).is_some() {
+                    viewer_state.selected = Some(mirror.clone());
+                    viewer.viewer_typing(Some(&mirror), typed);
+                }
+                if got.len() >= want {
+                    return;
+                }
+                assert!(Instant::now() < until, "stuck at {typed:?}: {got:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let draft = |text: &str| HostCmd::Draft { thread: "t1".into(), text: text.into() };
+        step(&mut viewer, &mut host, &mut viewer_state, "hel", 1, &mut got);
+        assert_eq!(got, vec![draft("hel")]);
+        step(&mut viewer, &mut host, &mut viewer_state, "hello 你好", 2, &mut got);
+        assert_eq!(got[1], draft("hello 你好"));
+        step(&mut viewer, &mut host, &mut viewer_state, "", 3, &mut got);
+        assert_eq!(got[2], draft(""), "an emptied box is told too");
+        assert_eq!(got.len(), 3);
     }
 }
