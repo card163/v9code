@@ -2,6 +2,7 @@ use crate::theme::Tip;
 use super::{Board, Draft, Value, issue, json, status, theme};
 use eframe::egui::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
     b: &Board,

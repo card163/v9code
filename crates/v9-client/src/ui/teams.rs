@@ -107,6 +107,7 @@ struct Board {
     comments: Vec<(u64,u64,String,String,String)>,
     #[serde(default)]
     authors: Vec<(u64,u64)>,
+    #[allow(clippy::type_complexity)]
     posts: Vec<(u64, u64, String, String, String, String, String, String, Option<bool>)>,
 }
 

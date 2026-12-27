@@ -280,6 +280,7 @@ impl Draft {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dialog<'a>(
         &mut self,
         parent: &Ui,

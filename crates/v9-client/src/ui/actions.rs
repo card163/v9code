@@ -443,7 +443,7 @@ impl App {
                 };
                 let limit = args["limit"].as_u64().unwrap_or(40).min(100) as usize;
                 Ok(json!(self.state.threads.iter().rev().filter(|t| !t.start && t.parent.is_none() && project.as_deref().is_none_or(|p| t.project.as_deref() == Some(p))).take(limit)
-                    .map(|t| thread_summary(t)).collect::<Vec<_>>()))
+                    .map(thread_summary).collect::<Vec<_>>()))
             }
             "read_thread" => {
                 let id = args["id"].as_str().ok_or("\"id\" is required")?;
@@ -484,7 +484,7 @@ impl App {
                         // a project with conversations: the sender picks the one that fits the task (or asks for a new one)
                         let existing: Vec<serde_json::Value> = if args["new"].as_bool().unwrap_or(false) { Vec::new() } else {
                             self.state.threads.iter().rev().filter(|t| t.project.as_deref() == Some(project.as_str()) && t.bot_id.is_none() && t.parent.is_none()
-                                && !t.start && t.remote.is_none() && t.id != thread).take(30).map(|t| thread_summary(t)).collect()
+                                && !t.start && t.remote.is_none() && t.id != thread).take(30).map(thread_summary).collect()
                         };
                         if !existing.is_empty() {
                             return Err(format!("this project already has conversations. Choose the one whose topic fits the task best and send again with its \"id\" (a \"busy\" one is answering: wait for it, or choose another); if none fits, send again with \"new\": true. Conversations, newest first: {}", serde_json::Value::Array(existing)));

@@ -32,8 +32,8 @@ impl App {
                     let mb = d.done / (1 << 20);
                     let text = if d.done == 0 {
                         tr("Connecting…").to_string()
-                    } else if d.total > 0 {
-                        format!("{}%  ({} MB)", (d.done * 100 / d.total).min(100), mb)
+                    } else if let Some(percent) = (d.done * 100).checked_div(d.total) {
+                        format!("{}%  ({} MB)", percent.min(100), mb)
                     } else {
                         format!("{mb} MB")
                     };

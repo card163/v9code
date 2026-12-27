@@ -614,6 +614,50 @@ pub fn title_from(text: &str) -> String {
     if out.is_empty() { "New thread".into() } else { out }
 }
 
+impl State {
+    /// The conversation to show when a bot is opened: the one it last had on screen, else its latest.
+    pub fn bot_thread(&self, bot: &str) -> Option<String> {
+        let eligible = |t: &&Thread| !t.start && t.remote.is_none() && t.parent.is_none() && t.bot_id.as_deref() == Some(bot);
+        self.bot.profiles.iter().find(|b| b.id == bot).and_then(|b| b.last_thread.as_ref()).and_then(|id| self.thread(id)).filter(eligible)
+            .or_else(|| self.threads.iter().rev().find(eligible)).map(|t| t.id.clone())
+    }
+}
+
+impl State {
+    /// A line on what a bot did in this conversation, from this conversation alone (every one has its own):
+    /// - the bot wrote a prompt into it: the answer that came after it, else the prompt;
+    /// - the bot put a reply into it: that reply;
+    /// - the user only named it with an @: that message.
+    ///
+    /// Empty when there is nothing of the bot here.
+    pub fn bot_brief(&self, thread: &str, bot: &str) -> String {
+        let first = |s: &str| -> String {
+            let plain = crate::runtime::attachments::display(s);
+            plain.lines().map(|l| l.trim().trim_matches('*').trim()).find(|l| !l.is_empty()).unwrap_or("").to_string()
+        };
+        let (Some(b), Some(t)) = (self.bot.profiles.iter().find(|b| b.id == bot), self.thread(thread)) else { return String::new() };
+        let (name, token) = (b.name.trim(), b.mention());
+        let written = |i: &Item| match i {
+            Item::User(s) => crate::runtime::attachments::bot_of(s).is_some_and(|(n, _)| n == name),
+            Item::Agent(s) => s.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).is_some_and(|(n, _)| n.trim() == name),
+            _ => false,
+        };
+        if let Some(at) = t.items.iter().rposition(written) {
+            return match &t.items[at] {
+                // a prompt: what came of it, if anything did
+                Item::User(s) => t.items[at + 1..].iter().rev().find_map(|i| if let Item::Agent(a) = i { Some(first(a)) } else { None }).filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| first(crate::runtime::attachments::bot_of(s).map_or(s.as_str(), |(_, rest)| rest))),
+                Item::Agent(s) => first(s.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).map_or(s.as_str(), |(_, rest)| rest)),
+                _ => String::new(),
+            };
+        }
+        t.items.iter().rev().find_map(|i| match i {
+            Item::User(s) if crate::runtime::attachments::bot_of(s).is_none() && s.split_whitespace().any(|w| w.strip_prefix('@').is_some_and(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(&token))) => Some(first(s)),
+            _ => None,
+        }).unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod bot_tests {
     use super::*;
@@ -649,48 +693,5 @@ mod bot_tests {
         assert!(client.bot.profiles.is_empty());
         assert!(client.bot.active().is_none());
         assert!(!State::fresh().bot.enabled);
-    }
-}
-
-impl State {
-    /// The conversation to show when a bot is opened: the one it last had on screen, else its latest.
-    pub fn bot_thread(&self, bot: &str) -> Option<String> {
-        let eligible = |t: &&Thread| !t.start && t.remote.is_none() && t.parent.is_none() && t.bot_id.as_deref() == Some(bot);
-        self.bot.profiles.iter().find(|b| b.id == bot).and_then(|b| b.last_thread.as_ref()).and_then(|id| self.thread(id)).filter(eligible)
-            .or_else(|| self.threads.iter().rev().find(eligible)).map(|t| t.id.clone())
-    }
-}
-
-impl State {
-    /// A line on what a bot did in this conversation, from this conversation alone (every one has its own):
-    /// - the bot wrote a prompt into it: the answer that came after it, else the prompt;
-    /// - the bot put a reply into it: that reply;
-    /// - the user only named it with an @: that message.
-    /// Empty when there is nothing of the bot here.
-    pub fn bot_brief(&self, thread: &str, bot: &str) -> String {
-        let first = |s: &str| -> String {
-            let plain = crate::runtime::attachments::display(s);
-            plain.lines().map(|l| l.trim().trim_matches('*').trim()).find(|l| !l.is_empty()).unwrap_or("").to_string()
-        };
-        let (Some(b), Some(t)) = (self.bot.profiles.iter().find(|b| b.id == bot), self.thread(thread)) else { return String::new() };
-        let (name, token) = (b.name.trim(), b.mention());
-        let written = |i: &Item| match i {
-            Item::User(s) => crate::runtime::attachments::bot_of(s).is_some_and(|(n, _)| n == name),
-            Item::Agent(s) => s.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).is_some_and(|(n, _)| n.trim() == name),
-            _ => false,
-        };
-        if let Some(at) = t.items.iter().rposition(written) {
-            return match &t.items[at] {
-                // a prompt: what came of it, if anything did
-                Item::User(s) => t.items[at + 1..].iter().rev().find_map(|i| if let Item::Agent(a) = i { Some(first(a)) } else { None }).filter(|l| !l.is_empty())
-                    .unwrap_or_else(|| first(crate::runtime::attachments::bot_of(s).map_or(s.as_str(), |(_, rest)| rest))),
-                Item::Agent(s) => first(s.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).map_or(s.as_str(), |(_, rest)| rest)),
-                _ => String::new(),
-            };
-        }
-        t.items.iter().rev().find_map(|i| match i {
-            Item::User(s) if crate::runtime::attachments::bot_of(s).is_none() && s.split_whitespace().any(|w| w.strip_prefix('@').is_some_and(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(&token))) => Some(first(s)),
-            _ => None,
-        }).unwrap_or_default()
     }
 }

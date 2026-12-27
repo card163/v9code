@@ -268,7 +268,6 @@ impl Manager {
     }
 
     /// Legacy bounded messages and prepared images.
-
     pub fn send_attached(&mut self, mirror: &str, text: String, items: Vec<super::attachments::Attachment>) -> Result<(), String> {
         super::attachments::check(&items)?;
         if text.len() > proto::MAX_TEXT { return Err("Message too long".into()); }

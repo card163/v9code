@@ -12,7 +12,7 @@ use std::{
 enum Phase {
     Connecting,
     Waiting,
-    Opening(secure::Opening),
+    Opening(Box<secure::Opening>),
     Ready(secure::Session),
 }
 pub(super) struct Link {
@@ -103,7 +103,7 @@ impl Link {
                         let Ok((opening, first)) = secure::open(me, &self.key, &binding) else {
                             return Some(Change::Closed);
                         };
-                        self.phase = Phase::Opening(opening);
+                        self.phase = Phase::Opening(Box::new(opening));
                         self.socket.send(first);
                     } else {
                         self.phase = Phase::Waiting;
@@ -124,7 +124,7 @@ impl Link {
                         }
                     }
                     let session = match std::mem::replace(&mut self.phase, Phase::Connecting) {
-                        Phase::Opening(opening) => opening.finish(&frame),
+                        Phase::Opening(opening) => (*opening).finish(&frame),
                         Phase::Waiting => secure::accept(me, &binding, &frame, &self.key).map(
                             |(session, answer)| {
                                 self.socket.send(answer);

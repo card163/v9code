@@ -196,6 +196,7 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
 }
 
 /// Keep approval actions separate from the agent-supplied, read-only request.
+#[allow(clippy::too_many_arguments)]
 fn permission_card(
     ui: &mut egui::Ui,
     thread: &str,

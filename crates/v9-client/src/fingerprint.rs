@@ -5,6 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
+#[allow(clippy::needless_return)]
 fn system_id() -> Option<String> {
     #[cfg(target_os = "macos")]
     {

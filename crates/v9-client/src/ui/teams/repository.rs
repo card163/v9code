@@ -14,6 +14,7 @@ use pulls::Pull;
 #[derive(Default)]
 pub(super) struct Lookup {
     path: Option<String>,
+    #[allow(clippy::type_complexity)]
     pending: Option<mpsc::Receiver<(String, Result<Vec<Pull>, String>)>>,
     rows: Vec<Pull>,
     error: Option<String>,
@@ -24,6 +25,7 @@ pub(super) struct Lookup {
 }
 
 impl Lookup {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,

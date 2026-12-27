@@ -138,6 +138,7 @@ impl Direct {
             }
         }
     }
+    #[allow(clippy::collapsible_match)]
     fn receive(&mut self, user: u64, packet: Packet) {
         match packet {
             Packet::Text { id, text, at }
