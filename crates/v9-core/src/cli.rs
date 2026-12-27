@@ -150,7 +150,7 @@ fn dispatch_as(origin: Origin, args: &[String]) -> Result<String, Box<dyn std::e
         return Err(err("this is for the user to do in V9 Code: it decides what may run and what is allowed").into());
     }
     if args.is_empty() || args[0] == "help" {
-        output = format!(
+        output = String::from(
             "v9-cli approve <id> | deny <id> (modifying commands an agent asked for) | authorize <task> [off] (let an unattended task change things)\nv9-cli register <id> <executable>\nv9-cli list | enable <id> | disable <id> | remove <id>\nv9-cli run <id> [args...]\nv9-cli schedule <task> <plugin> <interval-seconds> [args...]\nv9-cli pause <task> | resume <task> | unschedule <task>\nv9-cli tick  (execute due tasks once; invoke periodically)\nV9_CLI_CONFIG overrides ~/.v9/cli.json; each command has a 300s timeout."
         );
 
