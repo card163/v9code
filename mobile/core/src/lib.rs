@@ -1,4 +1,5 @@
 mod agent;
+mod bots;
 mod events;
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider as direct_provider;
@@ -33,6 +34,16 @@ fn rows(v: &V) -> impl Iterator<Item = &V> {
     v.as_array().into_iter().flatten()
 }
 fn user_row(text: &str, pic_count: usize) -> V {
+    // written by a bot of the computer: its name leads the text
+    if let Some((bot, rest)) = bots::split_bot(text) {
+        let mut row = user_row(rest, pic_count);
+        if row.is_null() {
+            return row;
+        }
+        row["role"] = json!("Bot");
+        row["bot"] = json!(bot);
+        return row;
+    }
     let mut text = text;
     if pic_count > 0 {
         let marks = (1..=pic_count)
@@ -264,6 +275,9 @@ struct Link {
     connected: bool,
     lost: bool,
     attempt: u8,
+    /// The conversation asked for (`watch`) and when: until its first items come, the screens say it is loading,
+    /// and a request that is not answered is made again.
+    loading: Option<(String, Instant)>,
 }
 impl Link {
     fn send(&mut self, msg: V) -> R<()> {
@@ -285,6 +299,12 @@ impl Link {
     fn pump(&mut self, view: &mut V, items: &mut History) -> R<()> {
         if !self.connected && self.start.elapsed().as_secs() > 60 {
             return Err("连接超时".into());
+        }
+        if let Some((id, at)) = self.loading.clone() {
+            if self.connected && at.elapsed() > Duration::from_secs(8) {
+                self.send(json!({"t":"watch","thread":id}))?;
+                self.loading = Some((id, Instant::now()));
+            }
         }
         for event in self.channel.poll() {
             match event {
@@ -322,6 +342,8 @@ impl Link {
                             view["threads"] = v["threads"].clone();
                             view["projects"] = v["projects"].clone();
                             view["agents"] = v["agents"].clone();
+                            view["bots"] = if v["bots"].is_array() { v["bots"].clone() } else { json!([]) };
+                            bots::decorate(view);
                             // a thread this phone asked the computer to start: open it once it is listed
                             if let Some(known) = view["awaitNew"].as_array() {
                                 if let Some(t) = rows(&v["threads"]).find(|t| !known.contains(&t["id"])) {
@@ -332,7 +354,10 @@ impl Link {
                         }
                         "items" if v["thread"] == view["thread"] => {
                             let from = v["from"].as_u64().unwrap_or(0) as usize;
+                            self.loading = None;
+                            view["loading"] = json!(false);
                             view["items"] = items.update(from, &mut v["items"])?;
+                            bots::decorate(view);
                         }
                         "file_data" => {
                             // a picture the agent showed by file path: kept for the `image` op ("!" is a failure)
@@ -851,7 +876,7 @@ impl App {
         self.submitting = None;
         self.view["approval"] = V::Null;
         for k in [
-            "thread", "threads", "projects", "agents", "awaitNew", "newThread", "items", "host", "activity", "run",
+            "thread", "threads", "projects", "agents", "bots", "participants", "loading", "awaitNew", "newThread", "items", "host", "activity", "run",
         ] {
             self.view[k] = V::Null
         }
@@ -920,6 +945,7 @@ impl App {
             lost: false,
             attempt: 0,
             start: Instant::now(),
+            loading: None,
         });
         self.view["host"] = json!(host);
         self.view["status"] = json!(format!(
@@ -1277,8 +1303,12 @@ impl App {
                     self.view["run"] = V::Null;
                     self.view["thread"] = v["id"].clone();
                     self.view["newThread"] = V::Null;
+                    l.loading = None;
+                    self.view["loading"] = json!(false);
                     if op == "watch" {
-                        l.send(json!({"t":"watch","thread":v["id"]}))?
+                        l.send(json!({"t":"watch","thread":v["id"]}))?;
+                        l.loading = Some((s(&v["id"]).to_string(), Instant::now()));
+                        self.view["loading"] = json!(true);
                     }
                 } else {
                     l.send(json!({"t":op,"thread":self.view["thread"],"text":v["text"],"req":v["req"],"option":v["option"]}))?;
@@ -1329,6 +1359,8 @@ fn call(input: &str) -> String {
             if unchanged {
                 return String::new();
             }
+            // what changed without the items at hand (the list of threads, the bots) is brought to them now
+            bots::decorate(&mut app.view);
         }
     }
     let out = app.view.to_string();

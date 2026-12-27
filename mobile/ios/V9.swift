@@ -515,11 +515,15 @@ struct Root: View {
         let approvals = t["pending_approvals"] as? Int ?? 0
         let questions = (t["questions"] as? [Any] ?? []).count
         let operation = t.str("operation")
-        let place = [showProject ? t.str("project") : "",t.str("agent")].filter {!$0.isEmpty}.joined(separator:" · ")
+        let place = [showProject ? t.str("project") : "",t.str("botName").isEmpty ? t.str("agent") : t.str("botName")].filter {!$0.isEmpty}.joined(separator:" · ")
         return Button { openThread(t.str("id")) } label:{
             HStack(spacing:12) {
                 ZStack(alignment:.bottomTrailing) {
-                    AgentMark(names:[t.str("agent"),t.str("agent_kind")],size:22).frame(width:42,height:42).background(Color(.secondarySystemBackground),in:Circle())
+                    if !t.str("botName").isEmpty {
+                        BotFace(index:t["botAvatar"] as? Int ?? -1,name:t.str("botName"),size:42,round:true)
+                    } else {
+                        AgentMark(names:[t.str("agent"),t.str("agent_kind")],size:22).frame(width:42,height:42).background(Color(.secondarySystemBackground),in:Circle())
+                    }
                     if busy {
                         Circle().fill(Color.blue).frame(width:13,height:13).overlay(Circle().stroke(Color(.systemBackground),lineWidth:2.5)).offset(x:2,y:2)
                     }
@@ -742,6 +746,10 @@ struct Root: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment:.leading,spacing:14) {
+                        // the bots of this conversation float over the top: room for them before the first message
+                        // (always there, only its height changes: a row that comes and goes at the head of a lazy stack
+                        // makes it lose its layout, and the list is blank until it is scrolled)
+                        Color.clear.frame(height:v.list("participants").isEmpty ? 0 : 88).padding(.top,-14).id("top")
                         // command and plan steps are shown live in the run bar above the message box, not in the list
                         ForEach(messages.indices.filter{messages[$0].str("role") != "Tool" && messages[$0].str("role") != "Plan"},id:\.self) { n in
                             let item = messages[n]
@@ -754,6 +762,9 @@ struct Root: View {
                                     .id(item.str("id")+"-"+String(n)+"-"+v.str("thread"))
                             } else if item.str("role") == "Elapsed" {
                                 Label(item.str("text"),systemImage:"clock").font(.caption).foregroundStyle(.secondary)
+                            } else if !item.str("bot").isEmpty {
+                                // a bot of the computer speaking: its face and name, the words in a bubble
+                                BotBubble(item:item)
                             } else if let images = item["images"] as? [String] {
                                 ForEach(images,id:\.self) { id in
                                     ChatPicture(key:id).id(id).frame(maxWidth:.infinity,alignment:.trailing)
@@ -785,6 +796,18 @@ struct Root: View {
                 }.scrollDismissesKeyboard(.interactively)
                 .simultaneousGesture(TapGesture().onEnded{UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)})
                 .onAppear {jumpToEnd(proxy)}.onChange(of:messages.count){_ in if following {jumpToEnd(proxy)}}.onChange(of:v.str("thread")){_ in jumpToEnd(proxy)}
+                .overlay {
+                    // the conversation was asked for and has not come yet
+                    if v["loading"] as? Bool == true && messages.isEmpty {
+                        VStack(spacing:10) {ProgressView();Text("正在加载对话…").font(.footnote).foregroundStyle(.secondary)}
+                    }
+                }
+                .overlay(alignment:.top) {
+                    let bots = v.list("participants")
+                    if !bots.isEmpty {
+                        BotStrip(bots:bots) { thread in if !thread.isEmpty {openThread(thread)} }.padding(.top,4)
+                    }
+                }
                 .overlay(alignment:.bottom) {
                     if !following {
                         Button {withAnimation {proxy.scrollTo("end",anchor:.bottom)}} label:{
@@ -2033,5 +2056,110 @@ struct CodeMark: View {
             RoundedRectangle(cornerRadius:190*k).fill(LinearGradient(colors:[top,bottom],startPoint:.top,endPoint:.bottom))
             path.stroke(Color.white.opacity(0.95),style:StrokeStyle(lineWidth:76*k,lineCap:.round,lineJoin:.round))
         }.frame(width:w,height:w)
+    }
+}
+
+
+// MARK: - Bots of the computer
+
+/// The faces of the computer's bots: one sheet of 5 x 4 squares, cut when first wanted.
+@MainActor enum BotFaces {
+    private static var cut:[Int:UIImage] = [:]
+    static func face(_ index:Int)->UIImage? {
+        guard (0..<20).contains(index) else {return nil}
+        if let image = cut[index] {return image}
+        guard let sheet = UIImage(named:"BotAvatars")?.cgImage else {return nil}
+        let w = sheet.width/5, h = sheet.height/4
+        guard let part = sheet.cropping(to:CGRect(x:(index%5)*w,y:(index/5)*h,width:w,height:h)) else {return nil}
+        let image = UIImage(cgImage:part)
+        cut[index] = image
+        return image
+    }
+}
+
+/// A bot's face (a rounded square, or a circle); a bot that is gone shows the first letter of its name.
+struct BotFace:View {
+    let index:Int
+    let name:String
+    var size:CGFloat = 36
+    var round = false
+    var body:some View {
+        Group {
+            if let face = BotFaces.face(index) {
+                Image(uiImage:face).resizable().scaledToFill()
+            } else {
+                Text(String(name.prefix(1))).font(.system(size:size*0.45,weight:.semibold)).foregroundStyle(.white)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity).background(Color.blue.gradient)
+            }
+        }.frame(width:size,height:size).clipShape(RoundedRectangle(cornerRadius:round ? size/2 : size*0.25))
+    }
+}
+
+/// What a bot said, as the computer shows it: the face on the left, its name in bold, the words in a bubble.
+private struct BotBubble:View {
+    let item:Row
+    var body:some View {
+        let name = item.str("bot")
+        HStack(alignment:.top,spacing:10) {
+            BotFace(index:item["avatar"] as? Int ?? -1,name:name,size:36)
+            VStack(alignment:.leading,spacing:4) {
+                Text(name).font(.caption.bold()).foregroundStyle(.primary)
+                VStack(alignment:.leading) {
+                    if let blocks = item["blocks"] as? [Row], !blocks.isEmpty {
+                        MarkdownView(blocks:blocks)
+                        ForEach((item["files"] as? [Row] ?? []).indices,id:\.self) { n in
+                            FileCard(file:(item["files"] as? [Row] ?? [])[n]).padding(.top,6)
+                        }
+                    } else {
+                        Text(item.str("text")).lineSpacing(5)
+                    }
+                }.padding(12).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:14))
+                .contextMenu { Button {UIPasteboard.general.string = item.str("text")} label:{Label("复制",systemImage:"doc.on.doc")} }
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+
+/// The bots of the conversation, centred over its top: a face on a small card with the name and what it does.
+/// A bot that works has a ring turning round its face. Tapping one opens its own conversation.
+private struct BotStrip:View {
+    let bots:[Row]
+    let open:(String)->Void
+    var body:some View {
+        HStack(alignment:.top,spacing:14) {
+            ForEach(bots.indices,id:\.self) { n in
+                BotChip(bot:bots[n]).onTapGesture {open(bots[n].str("thread"))}
+            }
+        }.frame(maxWidth:.infinity).allowsHitTesting(true)
+    }
+}
+
+private struct BotChip:View {
+    let bot:Row
+    private var working:Bool {bot["working"] as? Bool == true}
+    var body:some View {
+        let name = bot.str("name")
+        ZStack(alignment:.top) {
+            VStack(spacing:1) {
+                Text(name+" ›").font(.subheadline.bold()).lineLimit(1)
+                Text(working ? "工作中…" : "空闲").font(.caption2).foregroundStyle(working ? Color.blue : Color.secondary)
+            }.padding(.top,30).padding(.bottom,8).padding(.horizontal,14).frame(minWidth:88)
+            .background(RoundedRectangle(cornerRadius:16).fill(Color(.systemBackground)).shadow(color:.black.opacity(0.14),radius:8,y:3)
+                .overlay(RoundedRectangle(cornerRadius:16).stroke(Color.primary.opacity(0.07))))
+            .padding(.top,22)
+            TimelineView(.animation(minimumInterval:1.0/30.0,paused:!working)) { context in
+                ZStack {
+                    BotFace(index:bot["avatar"] as? Int ?? -1,name:name,size:44,round:true)
+                        .padding(3).background(Circle().fill(Color(.systemBackground)))
+                        .overlay(Circle().stroke(Color.primary.opacity(0.1)))
+                        .shadow(color:.black.opacity(0.2),radius:5,y:3)
+                    if working {
+                        Circle().trim(from:0,to:0.66).stroke(Color.blue,style:StrokeStyle(lineWidth:2.5,lineCap:.round))
+                            .frame(width:56,height:56)
+                            .rotationEffect(.degrees(context.date.timeIntervalSinceReferenceDate*230))
+                    }
+                }
+            }
+        }.accessibilityElement(children:.combine).accessibilityLabel(name+(working ? "，工作中" : "，空闲"))
     }
 }

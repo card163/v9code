@@ -345,7 +345,8 @@ class MainActivity : Activity() {
             for(t in threads) list.addView(LinearLayout(this).apply {
                 gravity=Gravity.CENTER_VERTICAL
                 setPadding(dp(12),0,0,0)
-                addView(markView(listOf(t.str("agent"),t.str("agent_kind")),20))
+                if(t.str("botName").isNotEmpty()) addView(BotFace(t.optInt("botAvatar",-1),t.str("botName"),dp(28),true),LinearLayout.LayoutParams(dp(28),dp(28)).apply { marginEnd=dp(8) })
+                else addView(markView(listOf(t.str("agent"),t.str("agent_kind")),20))
                 addView(label(approvalPrefix(t)+t.str("title").ifBlank {"新会话"}).apply {
                     maxLines=1
                     ellipsize=android.text.TextUtils.TruncateAt.END
@@ -594,6 +595,125 @@ class MainActivity : Activity() {
             all.contains("claude") || all.contains("anthropic") -> 1
             listOf("chatgpt","gpt","openai","codex").any { all.contains(it) } -> 2
             else -> 0
+        }
+    }
+    /** The faces of the computer's bots: one sheet of 5 x 4 squares, each cut when first wanted. */
+    private val botSheet by lazy { BitmapFactory.decodeResource(resources,R.drawable.bot_avatars) }
+    private val botCuts = HashMap<Int,Bitmap>()
+    private fun botCut(index:Int):Bitmap? {
+        if(index !in 0..19) return null
+        return botCuts.getOrPut(index) {
+            val sheet=botSheet?:return null
+            val w=sheet.width/5;val h=sheet.height/4
+            Bitmap.createBitmap(sheet,(index%5)*w,(index/5)*h,w,h)
+        }
+    }
+    /** A bot's face as a rounded square or a circle; a bot that is gone shows the first letter of its name. With [ring]
+     *  on, a ring turns round it (the bot is working). */
+    private inner class BotFace(val index:Int,val who:String,val px:Int,val round:Boolean,val ring:Boolean=false,val rim:Boolean=false):View(this@MainActivity) {
+        private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val pad=if(rim) dp(3) else 0
+        private val room=dp(if(rim) 7 else 0)
+        override fun onMeasure(w:Int,h:Int)=setMeasuredDimension(px+2*room,px+2*room)
+        override fun onDraw(canvas:Canvas) {
+            val c=(px+2*room)/2f
+            val face=android.graphics.RectF(room.toFloat(),room.toFloat(),(room+px).toFloat(),(room+px).toFloat())
+            if(rim) {
+                paint.style=android.graphics.Paint.Style.FILL
+                paint.color=Color.WHITE
+                paint.setShadowLayer(dp(4).toFloat(),0f,dp(2).toFloat(),Color.argb(60,0,0,0))
+                setLayerType(LAYER_TYPE_SOFTWARE,null)
+                canvas.drawCircle(c,c,px/2f,paint)
+                paint.clearShadowLayer()
+                paint.style=android.graphics.Paint.Style.STROKE
+                paint.strokeWidth=dp(1).toFloat()
+                paint.color=Color.argb(26,0,0,0)
+                canvas.drawCircle(c,c,px/2f,paint)
+                face.inset(pad.toFloat(),pad.toFloat())
+            }
+            val radius=if(round) face.width()/2 else face.width()*0.25f
+            val clip=android.graphics.Path().apply { addRoundRect(face,radius,radius,android.graphics.Path.Direction.CW) }
+            canvas.save()
+            canvas.clipPath(clip)
+            val bitmap=botCut(index)
+            if(bitmap!=null) {
+                canvas.drawBitmap(bitmap,null,face,paint)
+            } else {
+                paint.style=android.graphics.Paint.Style.FILL
+                paint.color=blue
+                canvas.drawRect(face,paint)
+                paint.color=Color.WHITE
+                paint.textSize=face.width()*0.45f
+                paint.textAlign=android.graphics.Paint.Align.CENTER
+                canvas.drawText(who.take(1),face.centerX(),face.centerY()+paint.textSize*0.35f,paint)
+            }
+            canvas.restore()
+            if(ring) {
+                paint.style=android.graphics.Paint.Style.STROKE
+                paint.strokeWidth=dp(3).toFloat()
+                paint.strokeCap=android.graphics.Paint.Cap.ROUND
+                paint.color=blue
+                val r=px/2f+dp(2)
+                canvas.drawArc(c-r,c-r,c+r,c+r,(System.currentTimeMillis()%1000)*0.36f,240f,false,paint)
+                if(isAttachedToWindow) postInvalidateOnAnimation()
+            }
+        }
+    }
+    /** What a bot said, as the computer shows it: the face, its name in bold, the words in a bubble. */
+    private fun botBubble(item:JSONObject):View {
+        val name=item.str("bot")
+        val bubble=column().apply {
+            background=surface(mist,14)
+            setPadding(dp(12),dp(10),dp(12),dp(10))
+        }
+        val blocks=item.optJSONArray("blocks")
+        if(blocks!=null && blocks.length()>0) {
+            bubble.addView(markdown(blocks).apply {
+                item.optJSONArray("files")?.let { files ->
+                    for(k in 0 until files.length()) addView(fileCard(files.getJSONObject(k)),LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) })
+                }
+            })
+        } else {
+            bubble.addView(label(item.str("text"),17,ink).apply { setPadding(0,0,0,0);setLineSpacing(dp(4).toFloat(),1f) })
+        }
+        bubble.setOnLongClickListener {
+            (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("V9",item.str("text")))
+            hint("已复制");true
+        }
+        return LinearLayout(this).apply {
+            orientation=LinearLayout.HORIZONTAL
+            layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(12);bottomMargin=dp(4) }
+            addView(BotFace(item.optInt("avatar",-1),name,dp(36),false),LinearLayout.LayoutParams(dp(36),dp(36)).apply { marginEnd=dp(10) })
+            addView(column().apply {
+                addView(label(name,13,ink).apply { setTypeface(null,1);setPadding(0,0,0,dp(4)) })
+                addView(bubble)
+            },LinearLayout.LayoutParams(0,-2,1f))
+        }
+    }
+    /** The bots of the conversation, centred over its top: a face on a small card with the name and what it does. */
+    private fun botStrip(bots:List<JSONObject>):View = LinearLayout(this).apply {
+        orientation=LinearLayout.HORIZONTAL
+        gravity=Gravity.CENTER_HORIZONTAL or Gravity.TOP
+        setPadding(0,dp(4),0,0)
+        for(bot in bots) {
+            val working=bot.optBoolean("working")
+            val name=bot.str("name")
+            addView(FrameLayout(this@MainActivity).apply {
+                val card=column().apply {
+                    background=surface(Color.WHITE,16,true)
+                    elevation=dp(4).toFloat()
+                    gravity=Gravity.CENTER_HORIZONTAL
+                    setPadding(dp(14),dp(30),dp(14),dp(8))
+                    minimumWidth=dp(88)
+                    addView(label(name+" ›",15,ink).apply { setTypeface(null,1);setPadding(0,0,0,0);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END })
+                    addView(label(if(working) "工作中…" else "空闲",12,if(working) blue else muted).apply { setPadding(0,dp(1),0,0) })
+                }
+                addView(card,FrameLayout.LayoutParams(-2,-2).apply { topMargin=dp(22) })
+                val face=BotFace(bot.optInt("avatar",-1),name,dp(44),true,working,true)
+                addView(face,FrameLayout.LayoutParams(-2,-2,Gravity.CENTER_HORIZONTAL or Gravity.TOP))
+                contentDescription=name+(if(working) "，工作中" else "，空闲")
+                setOnClickListener { bot.str("thread").takeIf { it.isNotEmpty() }?.let { openThread(it) } }
+            },LinearLayout.LayoutParams(-2,-2).apply { marginStart=dp(7);marginEnd=dp(7) })
         }
     }
     /** The agent's mark, the same simplified drawing as the desktop and iPhone clients. */
@@ -1617,6 +1737,10 @@ class MainActivity : Activity() {
                     for(i in 0 until images.length()) body.addView(Picture(images.getString(i)))
                     return body
                 }
+                if(item.str("bot").isNotEmpty()) {
+                    body.addView(botBubble(item))
+                    return body
+                }
                 val mine = item.str("role") == "User"
                 val blocks = item.optJSONArray("blocks")
                 if(!mine && blocks!=null && blocks.length()>0) {
@@ -1848,8 +1972,18 @@ class MainActivity : Activity() {
             }
             toBottom=jump
             list.post {jump.visibility=if(list.canScrollVertically(1))View.VISIBLE else View.GONE}
+            val bots=state.rows("participants")
+            val loading=state.optBoolean("loading") && (state.optJSONArray("items")?.length()?:0)==0
+            if(bots.isNotEmpty()) {
+                // room for the bots before the first message; they float over the top
+                list.clipToPadding=false
+                list.setPadding(0,dp(92),0,0)
+            }
             val frame=FrameLayout(this).apply {
                 addView(list,FrameLayout.LayoutParams(-1,-1))
+                if(bots.isNotEmpty()) addView(botStrip(bots),FrameLayout.LayoutParams(-1,-2,Gravity.TOP))
+                // the conversation was asked for and has not come yet
+                if(loading) addView(label("正在加载对话…",15,muted),FrameLayout.LayoutParams(-2,-2,Gravity.CENTER))
                 addView(jump,FrameLayout.LayoutParams(dp(40),dp(40),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {bottomMargin=dp(10)})
             }
             root.addView(frame,1+(if(showChoices)1 else 0)+(if(state.str("note").isNotEmpty())1 else 0),LinearLayout.LayoutParams(-1,0,1f))

@@ -29,6 +29,7 @@ fn exercise(direct: bool) {
         lost: false,
         attempt: 0,
         start: Instant::now(),
+        loading: None,
     });
     let until = Instant::now() + Duration::from_secs(12);
     let mut sent = false;
