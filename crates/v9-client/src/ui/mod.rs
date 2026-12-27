@@ -21,6 +21,9 @@ use crate::theme::{self, Tip};
 
 pub(crate) mod document;
 mod account;
+mod admin;
+mod awake;
+mod device_icon;
 mod notices;
 mod actions;
 mod artifact;
@@ -42,9 +45,13 @@ mod messages;
 mod panes;
 mod send;
 mod settings;
+mod settings_voice;
 mod settings_widgets;
 mod skills_page;
+mod mobile;
 mod sidebar;
+mod direct;
+mod teams;
 mod statusbar;
 mod style;
 mod tabs;
@@ -103,6 +110,7 @@ enum Action {
     /// Changes the permission mode or the model of a thread's session.
     SetChoice { thread: String, kind: v9_core::acp::ChoiceKind, via: v9_core::acp::Via, value: String },
     Answer { thread: String, req: String, option: Option<String>, label: String },
+    RenameRemoteThread(String),
     DeleteThread(String),
     ToggleChanges,
     TogglePane,
@@ -235,6 +243,7 @@ pub struct App {
     backend: Backend,
     path: PathBuf,
     draft: Draft,
+    bot_drafts: HashMap<Option<String>, Draft>,
     settings_open: bool,
     /// Which settings page is showing (index into `SETTINGS_PAGES`).
     settings_page: usize,
@@ -248,8 +257,19 @@ pub struct App {
     settings_search: String,
     agent_usage: HashMap<String, usage_resets::AgentUsage>,
     /// The Skills page of the settings.
+    direct: direct::Direct,
+    bot_sidebar: bool,
+    /// Bots the user just named with an @, and when: each answers "I'm here!" over its face for a moment.
+    greet: Vec<(String, std::time::Instant)>,
+    /// The bot whose message `send` is putting into a conversation (it shows under the bot's name and face).
+    speaking_bot: Option<String>,
+    bot_editor: Option<crate::model::Bots>,
     skills: SkillsView,
     probes: std::collections::HashMap<String, String>,
+    /// The version of the platform's connection list the connections were last matched with.
+    presets_seen: u64,
+    /// Picks the limits made for a thread (thread, kind and the value that was replaced), so a refusal is not asked again.
+    enforced: std::collections::HashSet<(String, String)>,
     /// What each server (by host) last said about its memory, for the trend in the connection settings.
     server_stats: std::collections::HashMap<String, trend::ServerStats>,
     /// The range the memory trend shows: `30m`, `1h` or `24h`.
@@ -301,6 +321,8 @@ pub struct App {
     /// The left sidebar shows Git instead of chats or files.
     source_sidebar: bool,
     /// The sidebar lists the user's other computers instead of the threads (the devices button of the rail).
+    mobile: mobile::Pairing,
+    teams: teams::Teams,
     devices_sidebar: bool,
     /// The widths and animation state used by the window layout.
     side_w: f32,
@@ -348,6 +370,8 @@ pub struct App {
     started: std::collections::HashSet<String>,
     /// Threads whose connection dropped: the attempt about to be made and when.
     reconnect: HashMap<String, (u32, Instant)>,
+    /// Holds off the Mac's idle sleep while an agent works.
+    awake: awake::Awake,
     /// Threads whose session was just opened and is being put back to the user's mode, model and effort:
     /// what is still to change, or `None` until the session's own choices have arrived.
     restoring: HashMap<String, Option<Vec<(ChoiceKind, String)>>>,
@@ -378,6 +402,8 @@ pub struct App {
     permission_notices: HashMap<String, Vec<String>>,
     live_questions: HashMap<String, std::collections::VecDeque<LiveQuestion>>,
     demo: Option<Demo>,
+    /// Nobody can use the window without signing in (off in the tests of the rest of the window).
+    pub(super) require_login: bool,
     /// The right-hand pane is shown (its tabs keep their state while it is hidden).
     pane_open: bool,
     /// The side pane fills the window, the session hidden.
@@ -419,9 +445,12 @@ impl App {
             let ctx = ctx.clone();
             Arc::new(move || ctx.request_repaint())
         };
+        #[cfg(target_os = "macos")]
+        crate::mac::stay_responsive();
         crate::local::set_agent_terminal(state.agent_terminal);
         crate::local::set_agent_app(state.agent_app);
         crate::local::set_agent_http(state.agent_http);
+        crate::voice::set_selected(&state.voice_model);
         // not in tests: the choices are one for the whole process, and every test builds an app (see `skills::CHOICES_TEST_LOCK`)
         if !cfg!(test) {
             crate::skills::set_choices(state.skills_choices.clone());
@@ -434,6 +463,8 @@ impl App {
         if !state.theme.is_empty() {
             apply_theme(&ctx, &state.theme);
         }
+        let mut teams = teams::Teams::default();
+        teams.load_gitlab(&path);
         let app = App {
             update: crate::update::spawn(repaint.clone()),
             version_check: None,
@@ -446,12 +477,20 @@ impl App {
             remote_ui: Default::default(),
             settings_search: String::new(),
             agent_usage: HashMap::new(),
+            direct: Default::default(),
+            bot_sidebar: false,
+            greet: Vec::new(),
+            speaking_bot: None,
+            bot_editor: None,
             skills: SkillsView::default(),
             state,
             backend: Backend::start(repaint.clone()),
             path,
             draft: Draft::default(),
+            bot_drafts: HashMap::new(),
             probes: Default::default(),
+            presets_seen: 0,
+            enforced: Default::default(),
             server_stats: Default::default(),
             trend_range: "1h".into(),
             add_connection: Connection::default(),
@@ -481,6 +520,8 @@ impl App {
             chat_rect: None,
             sidebar_open: true,
             source_sidebar: false,
+            mobile: Default::default(),
+            teams,
             devices_sidebar: false,
             side_w: 310.0,
             side_gen: 0,
@@ -539,6 +580,7 @@ impl App {
             viewing_pic: None,
             started: Default::default(),
             reconnect: HashMap::new(),
+            awake: awake::Awake::default(),
             restoring: HashMap::new(),
             gave_up: HashMap::new(),
             interrupted: HashMap::new(),
@@ -552,6 +594,7 @@ impl App {
             pending_notices: HashMap::new(),
             notice_clicks: std::sync::mpsc::channel(),
             notices: Default::default(),
+            require_login: !cfg!(test),
             questions: HashMap::new(),
             permission_notices: HashMap::new(),
             live_questions: HashMap::new(),
@@ -583,6 +626,17 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs also while the window is hidden (the display is off, it is covered or minimized), when `ui` does
+    /// not: the phone connects, the agents' replies are taken in and the queue is sent through `ui`, so a signed-in
+    /// computer asks for its `ui` to run anyway.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        if hidden && self.account.is_signed_in() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // A right-click makes egui drop the text selection. Over the conversation, with something
         // selected, the click is kept back and handled by the message menu alone.
@@ -639,14 +693,38 @@ impl eframe::App for App {
             self.open_notice(ctx, id);
         }
         self.tend_account(ctx);
+        let events = self.account.take_direct_events();
+        self.direct.tick(self.account.session(), events, self.account.identity(), &self.path, ctx);
         self.tend_remote(ctx);
         self.drain(ctx, ui.input(|i| !i.focused || i.viewport().minimized == Some(true)));
         self.pay_assist();
-        self.send_queued();
-        self.tend_start_thread();
-        self.autostart();
-        self.reconnect_tick(ui.ctx());
+        let locked = self.require_login && self.demo.is_none() && !self.account.is_signed_in();
+        if !locked {
+            self.send_queued();
+            self.tend_start_thread();
+            self.autostart();
+            self.reconnect_tick(ui.ctx());
+        }
+        let working = self.state.threads.iter().any(|t| t.busy || t.connecting) || !self.reconnect.is_empty();
+        self.awake.set(working);
+        // the computer woke up: its sockets are dead, so connections come back now, not after the next wait
+        ui.ctx().request_repaint_after(awake::Awake::look_again_in());
+        if self.awake.woke() {
+            let now = Instant::now();
+            for (n, at) in self.reconnect.values_mut() {
+                *n = 1;
+                *at = now;
+            }
+        }
         self.run_demo(ui.ctx());
+        if locked {
+            if cfg!(windows) {
+                window_edges(ui.ctx());
+            }
+            self.login_gate(ui);
+            self.save_soon(false);
+            return;
+        }
         let mut actions = Vec::new();
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             actions.push(Action::NewThread);
@@ -695,6 +773,7 @@ impl eframe::App for App {
         self.activity_bar(ui);
         self.layout_rules(ui.ctx());
         if self.settings_open {
+            self.bot_editor = None;
             self.settings_sidebar(ui);
             self.settings_content(ui);
         } else {
@@ -705,8 +784,17 @@ impl eframe::App for App {
                 self.source_sidebar = false;
                 self.show_sidebar();
             }
+            if self.state.code_mode || self.teams.open || self.devices_sidebar || self.source_sidebar || !self.bot_sidebar {
+                self.direct.select(None);
+            }
             self.sidebar(ui, &mut actions);
-            if self.source_diff_visible() {
+            if self.bot_editor.is_some() {
+                self.bot_panel(ui);
+            } else if self.direct.peer.is_some() {
+                self.direct.panel(ui);
+            } else if self.teams.open && self.teams.has_project() {
+                self.teams.panel(ui, &self.state.projects, &self.avatar_tex, self.account.session());
+            } else if self.source_diff_visible() {
                 self.source_diff_panel(ui);
             } else if self.state.code_mode {
                 self.code.watch_disk(ui.ctx());
@@ -716,6 +804,13 @@ impl eframe::App for App {
                 self.side_pane(ui, &mut actions);
                 if !(self.pane_open && self.pane_max && self.state.selected.is_some()) {
                     self.main_panel(ui, &mut actions);
+                    if ui.input(|i| i.focused) && self.chat_rect.is_some() && self.chat_view.as_ref().is_some_and(|v|
+                        self.state.selected.as_ref() == Some(&v.thread) && v.content - v.offset - v.view <= 80.) {
+                        if let Some(id) = self.state.selected.clone().filter(|id| self.state.thread(id).is_some_and(|t| t.unread_replies > 0)) {
+                            self.state.thread_mut(&id).unwrap().unread_replies = 0;
+                            self.dirty = true;
+                        }
+                    }
                 }
             }
             self.restore_dialog(ui.ctx(), &mut actions);
@@ -723,6 +818,8 @@ impl eframe::App for App {
         }
         self.remote_dialogs(ui.ctx());
         if actions.iter().any(|a| matches!(a, Action::Select(_) | Action::NewThread)) {
+            self.bot_editor = None;
+            self.direct.select(None);
             // picking or starting a thread brings the conversation tab forward
             self.code.file_front = false;
         }

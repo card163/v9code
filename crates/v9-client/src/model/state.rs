@@ -6,6 +6,93 @@ fn yes() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Bot {
+    #[serde(default = "new_id")]
+    pub id: String,
+    #[serde(default)]
+    pub last_thread: Option<String>,
+    pub name: String,
+    pub instructions: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub connection: Option<String>,
+    #[serde(default)]
+    pub avatar: u8,
+}
+
+impl Default for Bot {
+    fn default() -> Self {
+        Self { id: new_id(), last_thread: None, name: String::new(), instructions: String::new(), model: None, connection: None, avatar: 0 }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Bots {
+    pub profiles: Vec<Bot>,
+    pub selected: usize,
+    pub enabled: bool,
+}
+
+fn read_bots<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Bots, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Multiple(Bots),
+        Single { name: String, instructions: String, enabled: bool },
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Multiple(bots) => bots,
+        Saved::Single { name, instructions, enabled } => {
+            if name.is_empty() && instructions.is_empty() {
+                Bots::default()
+            } else {
+                Bots { profiles: vec![Bot { name, instructions, ..Default::default() }], selected: 0, enabled }
+            }
+        }
+    })
+}
+
+impl Bots {
+    pub fn active(&self) -> Option<&Bot> {
+        self.profiles.get(self.selected).filter(|bot| {
+            self.enabled && !bot.name.trim().is_empty() && !bot.instructions.trim().is_empty()
+        })
+    }
+
+    pub fn without_empty_drafts(mut self) -> Self {
+        let keep = |bot: &Bot| !bot.name.trim().is_empty() || !bot.instructions.trim().is_empty();
+        self.selected = self.profiles.iter().take(self.selected).filter(|bot| keep(bot)).count();
+        self.profiles.retain(keep);
+        self.selected = self.selected.min(self.profiles.len().saturating_sub(1));
+        self
+    }
+
+    pub fn remove_selected(&mut self) {
+        if self.selected < self.profiles.len() {
+            self.profiles.remove(self.selected);
+            self.selected = self.selected.min(self.profiles.len().saturating_sub(1));
+            self.enabled = false;
+        }
+    }
+
+}
+
+impl Bot {
+    /// What follows the @ to address this bot: its name without spaces.
+    pub fn mention(&self) -> String {
+        self.name.split_whitespace().collect()
+    }
+    pub fn prompt(&self, text: String) -> String {
+        let bot = self;
+        if text.trim_start().starts_with('/') {
+            return text;
+        }
+        format!("Your name is {}. Follow these role instructions:\n{}\n\nUser message:\n{text}", bot.name.trim(), bot.instructions.trim())
+    }
+}
+
 impl State {
     /// A first run: the agent permissions in Settings start on.
     pub fn fresh() -> State {
@@ -54,6 +141,8 @@ pub struct State {
     #[serde(serialize_with = "serialize_threads")]
     pub threads: Vec<Thread>,
     pub selected: Option<String>,
+    #[serde(default)]
+    pub last_plain_thread: Option<String>,
     /// The threads that have a tab in the top bar of the chat view, in the order they were opened. A tab is
     /// only a shortcut: closing it leaves the thread in the list.
     #[serde(default)]
@@ -70,6 +159,9 @@ pub struct State {
     /// The microphone for dictation by name; "" is the system's default.
     #[serde(default)]
     pub voice_device: String,
+    /// The Whisper model picked in Settings (`voice::MODELS` id); "" the best one on disk.
+    #[serde(default)]
+    pub voice_model: String,
     /// Dictation records only while the microphone button is held down.
     #[serde(default)]
     pub voice_hold: bool,
@@ -115,6 +207,8 @@ pub struct State {
     /// Agents may make network requests from this computer (the first request to a host asks).
     #[serde(default = "yes")]
     pub agent_http: bool,
+    #[serde(default, deserialize_with = "read_bots")]
+    pub bot: Bots,
     /// Skills the user switched on or off, by the real path of the skill's folder (see `skills`).
     #[serde(default)]
     pub skills_choices: Vec<(String, bool)>,
@@ -198,10 +292,89 @@ impl State {
         want
     }
 
+    pub fn active_bot_id(&self) -> Option<&str> {
+        self.bot.active().map(|b| b.id.as_str())
+    }
+
+    pub fn visible_thread(&self, t: &Thread) -> bool {
+        t.bot_id.as_deref() == self.active_bot_id()
+    }
+
+    /// The bots that took part in a conversation, as (name, avatar, working): its own bot, those the user
+    /// named with an @, and those that put a message in. A bot works while any of its conversations does.
+    pub fn bot_participants(&self, thread: &str) -> Vec<(String, u8, bool, String)> {
+        let Some(t) = self.thread(thread) else { return Vec::new() };
+        self.bot.profiles.iter().filter(|b| {
+            let (name, token) = (b.name.trim(), b.mention());
+            if name.is_empty() {
+                return false;
+            }
+            t.bot_id.as_deref() == Some(b.id.as_str()) || t.items.iter().any(|i| match i {
+                Item::User(x) if crate::runtime::attachments::bot_of(x).is_some_and(|(n, _)| n == name) => true,
+                Item::User(x) => x.split_whitespace().any(|w| w.strip_prefix('@').is_some_and(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(&token))),
+                Item::Agent(x) => x.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).is_some_and(|(n, _)| n.trim() == name),
+                _ => false,
+            })
+        }).map(|b| (b.name.trim().to_string(), b.avatar, self.threads.iter().any(|t| t.bot_id.as_deref() == Some(b.id.as_str()) && (t.busy || t.connecting)), b.id.clone())).collect()
+    }
+
+    pub fn thread_bot(&self, id: &str) -> Option<&Bot> {
+        let owner = self.thread(id)?.bot_id.as_deref()?;
+        self.bot.profiles.iter().find(|b| b.id == owner)
+    }
+
+    pub fn bot_model_for_thread(&self, id: &str) -> Option<&str> {
+        let bot = self.thread_bot(id)?;
+        if let Some(connection) = &bot.connection {
+            if self.thread(id)?.connection != *connection {
+                return None;
+            }
+        }
+        bot.model.as_deref()
+    }
+
+    pub fn history_selection(&self) -> Option<String> {
+        let last = match self.bot.active() {
+            Some(bot) => bot.last_thread.as_ref(),
+            None => self.last_plain_thread.as_ref(),
+        };
+        let eligible = |t: &&Thread| self.visible_thread(t) && !t.start && t.remote.is_none();
+        last.and_then(|id| self.thread(id)).filter(eligible)
+            .or_else(|| self.threads.iter().rev().find(eligible)).map(|t| t.id.clone())
+    }
+
+    pub fn replace_bots(&mut self, mut bots: Bots) {
+        let old = self.active_bot_id().map(str::to_owned);
+        let changed = old.as_deref() != bots.active().map(|b| b.id.as_str());
+        if changed {
+            let last = self.selected.as_deref().and_then(|id| self.thread(id))
+                .filter(|t| t.remote.is_none() && !t.start && self.visible_thread(t)).map(|t| t.id.clone());
+            if let Some(id) = old {
+                if let Some(bot) = bots.profiles.iter_mut().find(|b| b.id == id) {
+                    bot.last_thread = last;
+                }
+            } else {
+                self.last_plain_thread = last;
+            }
+        }
+        // Keep conversations accessible after deleting a profile.
+        for t in &mut self.threads {
+            if t.bot_id.as_ref().is_some_and(|id| !bots.profiles.iter().any(|b| &b.id == id)) {
+                t.saved.clear();
+                t.bot_id = None;
+            }
+        }
+        self.bot = bots;
+        if changed {
+            self.selected = self.history_selection();
+        }
+    }
+
     pub fn new_thread(&mut self, connection: &str, project: Option<&str>) -> String {
         let id = new_id();
         self.threads.push(Thread {
             id: id.clone(),
+            bot_id: self.active_bot_id().map(str::to_owned),
             title: "New thread".into(),
             project: project.map(String::from),
             connection: connection.into(),
@@ -245,7 +418,8 @@ impl State {
         if self.selected.as_deref() != Some(id) {
             return None;
         }
-        let next = self.thread_tabs.get(at).or_else(|| at.checked_sub(1).and_then(|p| self.thread_tabs.get(p))).cloned();
+        let next = self.thread_tabs[at..].iter().chain(self.thread_tabs[..at].iter().rev())
+            .find(|id| self.thread(id).is_some_and(|t| self.visible_thread(t))).cloned();
         if next.is_none() {
             self.selected = None;
         }
@@ -255,8 +429,8 @@ impl State {
     pub fn delete_thread(&mut self, id: &str) {
         // its sub-threads go with it
         self.threads.retain(|t| t.id != id && t.parent.as_deref() != Some(id));
-        if self.selected.as_deref() == Some(id) {
-            self.selected = self.threads.last().map(|t| t.id.clone());
+        if self.selected.as_deref().is_some_and(|s| self.thread(s).is_none()) {
+            self.selected = self.history_selection();
         }
     }
 
@@ -264,11 +438,13 @@ impl State {
     /// the caller to start; the thread on screen stays what it was.
     pub fn new_child_thread(&mut self, parent: &str, title: &str, connection: Option<&str>) -> Option<String> {
         let p = self.thread(parent)?;
+        let owner = p.bot_id.clone();
         let (project, parent_connection) = (p.project.clone(), p.connection.clone());
         let selected = self.selected.clone();
         let id = self.new_thread(connection.unwrap_or(&parent_connection), project.as_deref());
         self.selected = selected;
         let t = self.thread_mut(&id)?;
+        t.bot_id = owner;
         t.parent = Some(parent.to_string());
         if !title.is_empty() {
             t.title = title.to_string();
@@ -293,7 +469,7 @@ impl State {
         let alive: Vec<String> = self.threads.iter().map(|t| t.id.clone()).collect();
         self.threads.retain(|t| t.parent.as_ref().is_none_or(|p| alive.contains(p)));
         if self.selected.as_ref().is_some_and(|s| self.thread(s).is_none()) {
-            self.selected = self.threads.last().map(|t| t.id.clone());
+            self.selected = self.history_selection();
         }
     }
 
@@ -308,10 +484,12 @@ impl State {
     /// A new thread holding the conversation up to and including item `index`.
     pub fn fork_at(&mut self, thread: &str, index: usize) -> Option<String> {
         let t = self.thread(thread)?;
+        let owner = t.bot_id.clone();
         let items: Vec<Item> = t.items.get(..=index)?.to_vec();
         let (title, connection, project) = (format!("{} (fork)", t.title), t.connection.clone(), t.project.clone());
         let id = self.new_thread(&connection, project.as_deref());
         let nt = self.thread_mut(&id)?;
+        nt.bot_id = owner;
         nt.title = title;
         nt.carry = transcript(&items);
         nt.items = items;
@@ -406,9 +584,10 @@ impl State {
 
     pub fn push_user(&mut self, thread: &str, text: &str) {
         let Some(t) = self.thread_mut(thread) else { return };
-        if t.items.iter().all(|i| !matches!(i, Item::User(_))) {
-            t.title = title_from(text);
+        if !t.title_given && t.items.iter().all(|i| !matches!(i, Item::User(_))) {
+            t.title = title_from(crate::runtime::attachments::bot_of(text).map_or(text, |(_, rest)| rest));
         }
+        t.record_message_time();
         t.items.push(Item::User(text.to_string()));
         t.suggestion = None;
         t.busy = true;
@@ -423,4 +602,85 @@ pub(super) fn title_from(text: &str) -> String {
         out.push('…');
     }
     if out.is_empty() { "New thread".into() } else { out }
+}
+
+#[cfg(test)]
+mod bot_tests {
+    use super::*;
+
+    #[test]
+    fn local_bot_roundtrip() {
+        let mut old = serde_json::to_value(State::fresh()).unwrap();
+        old.as_object_mut().unwrap().remove("bot");
+        let mut client: State = serde_json::from_value(old).unwrap();
+        assert!(!client.bot.enabled);
+        let mut legacy = serde_json::to_value(State::fresh()).unwrap();
+        legacy["bot"] = serde_json::json!({"name":"Atlas","instructions":"Translate","enabled":true});
+        client = serde_json::from_value(legacy).unwrap();
+        assert_eq!(client.bot.active().unwrap().name, "Atlas");
+        client.bot.profiles.push(Bot { name: "Nova".into(), instructions: "Be brief".into(), model: Some("nova-model".into()), ..Default::default() });
+        client.bot.profiles.insert(1, Bot::default());
+        client.bot.selected = 2;
+        client.bot = client.bot.without_empty_drafts();
+        assert_eq!(client.bot.selected, 1);
+        let saved: State = serde_json::from_slice(&serde_json::to_vec(&client).unwrap()).unwrap();
+        let prompt = saved.bot.active().unwrap().prompt("Hello".into());
+        assert!(prompt.contains("Nova") && prompt.contains("Be brief") && prompt.ends_with("Hello"));
+        assert_eq!(saved.bot.active().unwrap().prompt("/compact".into()), "/compact");
+        assert!(!prompt.contains("Translate"));
+        assert_eq!(saved.bot.profiles.len(), 2);
+        assert_eq!(saved.bot.active().unwrap().model.as_deref(), Some("nova-model"));
+        assert_eq!(saved.bot.profiles[0].model, None);
+        client.bot.remove_selected();
+        assert!(client.bot.active().is_none());
+        client.bot.enabled = true;
+        assert_eq!(client.bot.active().unwrap().name, "Atlas");
+        client.bot.remove_selected();
+        assert!(client.bot.profiles.is_empty());
+        assert!(client.bot.active().is_none());
+        assert!(!State::fresh().bot.enabled);
+    }
+}
+
+impl State {
+    /// The conversation to show when a bot is opened: the one it last had on screen, else its latest.
+    pub fn bot_thread(&self, bot: &str) -> Option<String> {
+        let eligible = |t: &&Thread| !t.start && t.remote.is_none() && t.parent.is_none() && t.bot_id.as_deref() == Some(bot);
+        self.bot.profiles.iter().find(|b| b.id == bot).and_then(|b| b.last_thread.as_ref()).and_then(|id| self.thread(id)).filter(eligible)
+            .or_else(|| self.threads.iter().rev().find(eligible)).map(|t| t.id.clone())
+    }
+}
+
+impl State {
+    /// A line on what a bot did in this conversation, from this conversation alone (every one has its own):
+    /// - the bot wrote a prompt into it: the answer that came after it, else the prompt;
+    /// - the bot put a reply into it: that reply;
+    /// - the user only named it with an @: that message.
+    /// Empty when there is nothing of the bot here.
+    pub fn bot_brief(&self, thread: &str, bot: &str) -> String {
+        let first = |s: &str| -> String {
+            let plain = crate::runtime::attachments::display(s);
+            plain.lines().map(|l| l.trim().trim_matches('*').trim()).find(|l| !l.is_empty()).unwrap_or("").to_string()
+        };
+        let (Some(b), Some(t)) = (self.bot.profiles.iter().find(|b| b.id == bot), self.thread(thread)) else { return String::new() };
+        let (name, token) = (b.name.trim(), b.mention());
+        let written = |i: &Item| match i {
+            Item::User(s) => crate::runtime::attachments::bot_of(s).is_some_and(|(n, _)| n == name),
+            Item::Agent(s) => s.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).is_some_and(|(n, _)| n.trim() == name),
+            _ => false,
+        };
+        if let Some(at) = t.items.iter().rposition(written) {
+            return match &t.items[at] {
+                // a prompt: what came of it, if anything did
+                Item::User(s) => t.items[at + 1..].iter().rev().find_map(|i| if let Item::Agent(a) = i { Some(first(a)) } else { None }).filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| first(crate::runtime::attachments::bot_of(s).map_or(s.as_str(), |(_, rest)| rest))),
+                Item::Agent(s) => first(s.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).map_or(s.as_str(), |(_, rest)| rest)),
+                _ => String::new(),
+            };
+        }
+        t.items.iter().rev().find_map(|i| match i {
+            Item::User(s) if crate::runtime::attachments::bot_of(s).is_none() && s.split_whitespace().any(|w| w.strip_prefix('@').is_some_and(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(&token))) => Some(first(s)),
+            _ => None,
+        }).unwrap_or_default()
+    }
 }

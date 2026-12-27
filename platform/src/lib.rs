@@ -6,6 +6,8 @@ pub mod hub;
 pub mod oauth;
 pub mod ratelimit;
 pub mod routes;
+pub mod push;
+pub mod relay;
 pub mod sms;
 pub mod state;
 pub mod stun;
@@ -33,6 +35,8 @@ pub async fn build_state(cfg: Config) -> Result<AppState, String> {
 /// Housekeeping that must not pile up: expired sign-in attempts and sessions.
 pub async fn cleanup(st: &AppState) {
     use chrono::Duration;
+    let _ = sqlx::query("DELETE FROM mobile_outbox WHERE expires <= ?").bind(util::now()).execute(&st.db).await;
+    let _ = sqlx::query("DELETE FROM team_requests WHERE created_at < ?").bind(util::now()-Duration::days(1)).execute(&st.db).await;
     let cutoff = util::now() - Duration::hours(1);
     let _ = sqlx::query("DELETE FROM oauth_logins WHERE created_at < ?").bind(cutoff).execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(util::now()).execute(&st.db).await;

@@ -60,7 +60,7 @@ fn pump(backend: &Backend, state: &mut State, mut done: impl FnMut(&State) -> bo
 fn setup(addr: std::net::SocketAddr, token: &str) -> (Backend, State, String, ProxyLink) {
     let backend = Backend::start(Arc::new(|| {}));
     let mut state = State::default();
-    state.connections.push(Connection { id: "c".into(), name: "mock".into(), address: addr.to_string(), token: token.into(), agent: "Mock".into() });
+    state.connections.push(Connection { id: "c".into(), name: "mock".into(), address: addr.to_string(), token: token.into(), agent: "Mock".into(), preset: None });
     let thread = state.new_thread("c", None);
     let link = state.connection("c").unwrap().link();
     (backend, state, thread, link)
@@ -261,13 +261,14 @@ fn loading_an_old_session_does_not_duplicate_its_replayed_history() {
 }
 
 #[test]
-fn an_unknown_session_falls_back_to_a_new_one_with_a_notice() {
+fn an_unknown_session_falls_back_to_a_new_one_with_an_alert() {
     let addr = serve();
     let (mut state, thread, _) = first_run(addr);
     second_run(addr, &mut state, &thread, Some("gone-for-good".into()));
     let log = texts(&state, &thread);
-    // the notice stays in the conversation: it explains why the agent forgets what is above it
-    assert!(log.iter().any(|l| l.starts_with("notice:The agent could not restore")), "{log:?}");
+    let t = state.thread(&thread).unwrap();
+    assert!(t.alerts.iter().any(|a| a.text.starts_with("The agent could not restore")));
+    assert!(!log.iter().any(|l| l.starts_with("notice:The agent could not restore")), "{log:?}");
     assert_eq!(log.last().unwrap(), "agent:again");
     assert!(state.thread(&thread).unwrap().session.as_deref().unwrap().starts_with("mock:"), "the new session id replaces the old");
 }
@@ -286,6 +287,20 @@ fn switch_choices(args: &'static str, expect_config: bool) {
     assert_eq!((mode.current.as_str(), model.current.as_str()), ("ask", "mock-small"));
     assert_eq!(matches!(mode.via, Via::Config(_)), expect_config);
     assert_eq!(model.options.len(), 2);
+
+    state.push_user(&thread, "state?");
+    backend.send(Cmd::BotPrompt {
+        thread: thread.clone(), text: "state?".into(), images: vec![], via: model.via.clone(),
+        model: "mock-large".into(), previous: model.current.clone(),
+    });
+    pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
+    let t = state.thread(&thread).unwrap();
+    assert!(matches!(t.items.last(), Some(Item::Agent(text)) if text.contains("model=mock-large")));
+    assert_eq!(t.choices.model.as_ref().unwrap().current, "mock-small");
+    state.push_user(&thread, "state?");
+    backend.send(Cmd::Prompt { thread: thread.clone(), text: "state?".into(), images: vec![] });
+    pump(&backend, &mut state, |s| !s.thread(&thread).unwrap().busy);
+    assert!(matches!(state.thread(&thread).unwrap().items.last(), Some(Item::Agent(text)) if text.contains("model=mock-small")));
 
     backend.send(Cmd::SetChoice { thread: thread.clone(), kind: ChoiceKind::Mode, via: mode.via, value: "plan".into() });
     backend.send(Cmd::SetChoice { thread: thread.clone(), kind: ChoiceKind::Model, via: model.via, value: "mock-large".into() });

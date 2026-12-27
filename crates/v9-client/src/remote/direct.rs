@@ -48,7 +48,7 @@ pub enum Event {
     /// This device's half of the offer is ready to be sent.
     Local(Offer),
     /// The direct connection works.
-    Up,
+    Up(SocketAddr),
     Frame(Vec<u8>),
     /// It stopped working after it was up.
     Down(String),
@@ -126,7 +126,7 @@ impl Direct {
 type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    Arc::new(super::direct_provider())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -213,7 +213,7 @@ async fn run(
     };
     punching.abort();
     let (connection, send, recv) = connected?;
-    emit(Event::Up);
+    emit(Event::Up(connection.remote_address()));
     pipe(connection, send, recv, out, cmd, emit).await;
     endpoint.close(0u32.into(), b"done");
     // the goodbye has to leave before the socket goes
@@ -402,6 +402,10 @@ async fn connect(endpoint: &quinn::Endpoint, targets: &[SocketAddr], fp: &[u8], 
         for target in targets {
             let (endpoint, config, token, target) = (endpoint.clone(), config.clone(), token.to_vec(), *target);
             attempts.spawn(async move {
+                // Give local candidates a head start over a NAT hairpin.
+                if matches!(target.ip(), IpAddr::V4(ip) if !ip.is_private() && !ip.is_loopback()) {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
                 let connecting = endpoint.connect_with(config, target, "v9").ok()?;
                 let connection = tokio::time::timeout(Duration::from_secs(3), connecting).await.ok()?.ok()?;
                 let (mut send, mut recv) = connection.open_bi().await.ok()?;

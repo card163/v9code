@@ -27,7 +27,7 @@ const CODE_TTL: Span = Span::minutes(5);
 /// Between two codes for one number.
 const COOLDOWN: Span = Span::seconds(60);
 /// Codes for one number in 24 hours.
-const PER_DAY: i64 = 10;
+const PER_DAY: i64 = 50;
 /// Wrong tries before the code is dead.
 const MAX_ATTEMPTS: u8 = 5;
 
@@ -63,7 +63,7 @@ pub struct SendReq {
     phone: String,
 }
 
-/// Sends a code to `phone`, within the limits: per address, per number (a minute apart, ten a day).
+/// Sends a code to `phone`, within the limits: per address, per number (a minute apart, fifty a day).
 async fn issue(st: &AppState, ip: &str, phone: &str) -> ApiResult<Json<serde_json::Value>> {
     // a test number has its own code and is sent nothing; any other number needs the SMS service
     let test_code = st.cfg.test_code.clone().filter(|_| st.cfg.test_numbers.iter().any(|n| n == phone));

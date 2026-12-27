@@ -120,3 +120,16 @@ fn toggle(window: &NSWindow) {
     };
     window.setFrame_display_animate(target, true, false);
 }
+
+/// Keeps macOS from putting this app to "App Nap" while the display is off or the window is covered: a napping
+/// app answers its timers seconds late, and a phone trying to connect would wait for ever. The system may still
+/// sleep when idle. Held for as long as the process lives.
+pub fn stay_responsive() {
+    use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::Relaxed) {
+        let reason = NSString::from_str("Answering the phone and the agents while the display is off");
+        // the activity lasts as long as its token lives: it is kept for the life of the process
+        std::mem::forget(NSProcessInfo::processInfo().beginActivityWithOptions_reason(NSActivityOptions::UserInitiatedAllowingIdleSystemSleep, &reason));
+    }
+}

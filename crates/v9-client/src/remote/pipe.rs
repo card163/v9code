@@ -114,6 +114,7 @@ async fn pump(url: &str, token: &str, mut out: tokio_mpsc::UnboundedReceiver<Vec
 /// The platform says why it closes a tunnel (`rejected`, `closed`, `timeout` …).
 fn close_reason(reason: Option<String>) -> String {
     match reason.as_deref() {
+        Some("idle-timeout") => tr("The connection was lost").to_string(),
         Some("rejected") => tr("The other device declined").to_string(),
         Some("timeout") => tr("The other device did not answer in time").to_string(),
         Some("peer closed") | Some("closed") | Some("") | None => tr("The other device disconnected").to_string(),

@@ -104,6 +104,30 @@ GET    /api/me                     当前用户与设备
 POST   /api/auth/logout            退出(并切断本设备)
 ```
 
+### 6. 角色与平台预设连接
+
+用户有两种角色:`user`(普通用户,默认)和 `admin`(系统管理员)。`GET /api/me` 的 `user.role` 带着角色。管理在平台网页上做:管理员登录后页面下方有「系统管理」卡片(用户、模型与推理强度限制、平台连接),桌面客户端里没有管理页。每个接口都由平台检查(非管理员返回 403)。
+
+**第一个管理员**:在 `V9P_ADMINS` 里写邮箱(逗号分隔,账号的邮箱必须已验证),该账号下次登录时升为管理员。之后管理员可以在网页上把别的用户设为管理员。
+
+```
+GET   /api/admin/users                 用户列表(角色、是否停用、设备数)
+PATCH /api/admin/users/{id}            {"role"?,"disabled"?,"allowed_models"?:[..],"allowed_efforts"?:[..]}
+GET   /api/admin/presets               平台预设连接(不返回令牌)
+POST  /api/admin/presets               {"name","address","token","agent"?,"enabled"?}
+PATCH /api/admin/presets/{id}          同上,令牌为空则保持原值
+DELETE /api/admin/presets/{id}
+GET   /api/presets                     任何已登录用户:已启用的预设连接,只有 id、name、agent
+WS    /ws/preset/{id}                  经平台连到预设连接的代理(见下)
+```
+
+- 管理员不能降级或停用自己,平台至少保留一位可用的管理员(`self_lockout`、`last_admin`)。
+- **可选的模型和推理强度**:管理员可以给每个用户设两份列表(`allowed_models`、`allowed_efforts`,值或名称都行,不分大小写);空列表是不限制。用户的 `GET /api/me` 带着它们,改动后平台向该用户在线的设备推送 `me.changed`,客户端重新读取。客户端据此隐藏选择器里不允许的项,并把当前不允许的选择自动换成第一个允许的。这是应用里的限制,平台不检查智能体会话里的内容,所以不是安全边界。
+- 停用账号:删除它所有的登录令牌、切断在线设备,之后不能再登录(403)。
+- 预设连接改动后,平台向所有在线设备推送 `presets.changed`,客户端重新读取。
+
+**客户端的两类连接**:自己添加的(地址、令牌自己填,可编辑)和平台预设的(「连接」页下方「平台提供」列表里选择添加)。预设连接不显示地址和端口,不能编辑,只能测试和移除;平台改了地址、令牌、名称或智能体,客户端自动跟着更新;平台删除或停用后,客户端里的这条连接也会被移除。**令牌不出平台**:客户端不知道预设连接的地址和令牌。它连的是 `wss://平台/ws/preset/{id}`(用自己的平台令牌,可放在 `Authorization` 头或 `?token=`),平台再用保存的令牌连到真正的代理,逐帧原样双向转发。客户端的 `agent`、`depth`、`stats` 参数会转给代理;管理员给预设指定了智能体时以管理员的为准。代理拒绝时:不认识该智能体 404,没有空位 503,令牌或地址有问题则 502(这是平台配置的问题,不是用户的)。每个用户同时最多 32 条这类连接。
+
 ## 配置
 
 全部用环境变量(见 [deploy/env.example](deploy/env.example)),也读当前目录的 `.env`。
@@ -118,6 +142,7 @@ POST   /api/auth/logout            退出(并切断本设备)
 | `V9P_GOOGLE_CLIENT_ID/SECRET` | Google OAuth 客户端;回调 `{PUBLIC_URL}/auth/google/callback` |
 | `V9P_GITHUB_PROXY` / `V9P_GOOGLE_PROXY` | 平台调用该服务商 API 时走的出站代理(`http://` `socks5://`)。**Google 在国内服务器上不可达,必须配** |
 | `V9P_SESSION_DAYS` | 令牌有效期,默认 90 |
+| `V9P_ADMINS` | 逗号分隔的邮箱;这些(已验证邮箱的)账号登录时成为系统管理员 |
 | `V9P_ALLOW_REGISTRATION` | `false` 关闭注册(第一次登录也不再新建账号) |
 | `V9P_PASSWORD_AUTH` | 默认 `false`。`true` 才开放邮箱密码注册/登录接口 |
 

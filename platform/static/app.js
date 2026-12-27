@@ -126,7 +126,13 @@ function connectSocket() {
   if (!token || sock) return;
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
   sock = new WebSocket(scheme + "//" + location.host + "/ws/device?token=" + encodeURIComponent(token));
-  sock.onmessage = () => loadDevices().catch(() => {});
+  sock.onmessage = (m) => {
+    let kind = "";
+    try { kind = JSON.parse(m.data).type; } catch (_) {}
+    // an administrator changed this account (the role, say): read it again
+    if (kind === "me.changed") showApp().catch(() => {});
+    else loadDevices().catch(() => {});
+  };
   sock.onclose = () => {
     sock = null;
     if (localStorage.getItem(KEY)) setTimeout(connectSocket, 3000);
@@ -160,6 +166,7 @@ async function showApp() {
   u.append(box);
   renderSecurity();
   await loadDevices();
+  $("admin-link").classList.toggle("hidden", me.user.role !== "admin");
 }
 
 // ------------------------------------------------------------ security settings

@@ -153,7 +153,7 @@ impl App {
                 choice_menu(ui, id, ChoiceKind::Mode, c, actions, p);
             }
             if let Some(e) = t.choices.effort.as_ref() {
-                effort_menu(ui, id, e, actions, p);
+                effort_menu(ui, id, &self.limited(ChoiceKind::Effort, e), actions, p);
             }
             if let Some(c) = t.choices.get(ChoiceKind::Model) {
                 choice_menu(ui, id, ChoiceKind::Model, c, actions, p);

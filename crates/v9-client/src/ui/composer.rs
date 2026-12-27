@@ -21,9 +21,9 @@ fn plugin_range(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
     let end = text.char_indices().nth(cursor).map_or(text.len(), |(i, _)| i);
     let start = text[..end].rfind('@')?;
     if start > 0 && !text[..start].ends_with(char::is_whitespace) { return None; }
-    if !text[start + 1..end].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) { return None; }
+    if !text[start + 1..end].chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) { return None; }
     let tail = text[end..].find(char::is_whitespace).unwrap_or(text.len() - end);
-    if !text[end..end + tail].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) { return None; }
+    if !text[end..end + tail].chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) { return None; }
     Some(start..end + tail)
 }
 
@@ -149,7 +149,11 @@ impl App {
             // the user's skills after the tools
             let skills = self.skills.mention.iter().filter(|s| s.name.to_ascii_lowercase().starts_with(&query) && !plugin_tools().any(|(name, ..)| name == s.name))
                 .map(|s| (s.name.clone(), s.description.clone()));
-            tools.chain(skills).collect()
+            // the bots, who take what is said to them with the conversation so far
+            let own = self.state.thread_bot(id).map(|b| b.id.clone());
+            let bots = self.state.bot.profiles.iter().filter(|b| !b.mention().is_empty() && Some(&b.id) != own.as_ref() && b.mention().to_lowercase().starts_with(&query))
+                .map(|b| (b.mention(), b.instructions.clone()));
+            tools.chain(bots).chain(skills).collect()
         } else {
             self.slash_matches(id, focused)
         };
@@ -159,10 +163,17 @@ impl App {
         let stroke = egui::Stroke::new(1.0, if focused { p.weak.gamma_multiply(0.45) } else { p.line });
         // an agent that does not take images (known once it is connected) gets none
         let no_images = self.state.thread(id).is_some_and(|t| t.takes_images == Some(false));
+        let remote = self.state.thread(id).is_some_and(|t| t.remote.is_some());
+        if remote {
+            let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+            if !dropped.is_empty() {
+                self.add_paths(ui.ctx(), id, dropped.iter().map(|f| f.path().to_path_buf()).collect());
+            }
+        }
         let dictated = self.take_box_inputs(ui, focused, no_images);
         let dragging = !no_images && ui.input(|i| !i.raw.hovered_files.is_empty());
         let stroke = if dragging { egui::Stroke::new(2.0, p.accent) } else { stroke };
-        let hint = if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter or Ctrl+Enter for a new line.") };
+        let hint = if dragging && remote { tr("Drop files or pictures to attach them") } else if dragging { tr("Drop pictures to attach them") } else if busy { tr("Enter to queue the next message") } else { tr("Ask anything. Shift+Enter or Ctrl+Enter for a new line.") };
         let hint = match &keys.suggestion {
             Some(sug) if !dragging => format!("{sug}   Tab"),
             _ => hint.to_string(),
@@ -178,6 +189,9 @@ impl App {
         self.connection_lost_notice(ui, id, p);
         self.alert_lines(ui, id, p);
         self.problem_lines(ui, p);
+        if let Some((sent,total)) = self.remote.progress(id) {
+            ui.add(egui::ProgressBar::new(sent as f32 / total.max(1) as f32).text(format!("{}  {:.1} / {:.1} MiB", tr("Sending files"), sent as f64 / 1048576., total as f64 / 1048576.)));
+        }
         let mut bf = BoxFrame { start, busy, box_id, stroke, hint, go: keys.enter || dictated, pick_files: keys.pick_files, pick_folder: false, insert: None };
         // the file open in the editor, offered as a dashed chip above the text (as VS Code does)
         let open_file: Option<std::path::PathBuf> = if self.state.code_mode {
@@ -213,7 +227,9 @@ impl App {
             self.add_paths(ui.ctx(), id, paths);
         }
         if bf.go {
-            if busy {
+            if busy && self.state.thread(id).is_some_and(|t| t.remote.is_some()) && !(self.draft.files.is_empty() && self.draft.images.is_empty()) {
+                actions.push(Action::Send(id.to_string()));
+            } else if busy {
                 // a turn is running: keep the message for when it ends
                 let mut text = std::mem::take(&mut self.draft.text).trim().to_string();
                 let images = std::mem::take(&mut self.draft.images);
@@ -427,7 +443,7 @@ impl App {
     /// What went wrong with voice input or a pasted image, in a line above the box, with how to fix
     /// a missing microphone permission.
     fn problem_lines(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let problem = self.voice_error.as_ref().map(|e| trf("Voice input failed: {}", &[tr(e)])).or_else(|| self.paste_error.as_ref().map(|e| trf("Could not use the pasted image: {}", &[tr(e)])));
+        let problem = self.voice_error.as_ref().map(|e| trf("Voice input failed: {}", &[tr(e)])).or_else(|| self.paste_error.as_ref().map(|e| trf("Attachment error: {}", &[tr(e)])));
         if let Some(text) = problem {
             let perm = self.voice_error.as_deref().is_some_and(crate::voice::is_permission_problem);
             ui.horizontal_wrapped(|ui| {
@@ -813,9 +829,17 @@ impl App {
                         let mut left = row.left() + 12.0;
                         if prefix == '@' {
                             // a tool has its own mark; anything else after an @ is a skill
-                            let icon = plugin_tools().find(|(tool, ..)| tool == name).map_or(Icon::Sparkle, |(_, _, _, icon)| icon);
+                            let bot = self.state.bot.profiles.iter().find(|b| b.mention() == *name && !plugin_tools().any(|(tool, ..)| tool == name));
                             let center = egui::pos2(left + 9.0, row.center().y);
-                            icons::paint(ui.painter(), icon, egui::Rect::from_center_size(center, egui::Vec2::splat(18.0)), p.weak);
+                            if let Some(bot) = bot {
+                                // a bot shows its own face
+                                let face = egui::Rect::from_center_size(center, egui::Vec2::splat(22.0));
+                                super::sidebar::bot_image(ui, bot.avatar, 22.0).corner_radius(6.0).paint_at(ui, face);
+                                left += 4.0;
+                            } else {
+                                let icon = plugin_tools().find(|(tool, ..)| tool == name).map_or(Icon::Sparkle, |(_, _, _, icon)| icon);
+                                icons::paint(ui.painter(), icon, egui::Rect::from_center_size(center, egui::Vec2::splat(18.0)), p.weak);
+                            }
                             left += 26.0;
                         }
                         let right = left + title.size().x;

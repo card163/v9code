@@ -167,6 +167,7 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
     let offer = collab.filter(|_| cfg.collab && depth < cfg.max_depth);
     // the files the agent named, which the client may fetch (`v9/fetch_file`)
     let seen = crate::files::Seen::default();
+    let mut uploads = crate::files::blocks::Uploads::default();
     use futures_util::{stream::FuturesUnordered, StreamExt};
     // Dropping the session cancels its queued and in-progress downloads.
     let mut downloads = FuturesUnordered::new();
@@ -200,6 +201,10 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                     continue;
                 }
                 if local {
+                    if let Some(reply) = uploads.handle(&text).await {
+                        if client.tx.forward(reply).await.is_err() { return stalled.into(); }
+                        continue;
+                    }
                     if let Some(reply) = crate::files::upload(&text).await {
                         if client.tx.forward(reply).await.is_err() { return stalled.into(); }
                         continue;
@@ -304,6 +309,10 @@ async fn relay(mut client: Lines, agent: idle::Running, cfg: &Config, collab: Op
                 };
                 running.take().unwrap().stop().await;
                 log!("{}: released idle agent after {}s", target.name, cfg.idle_secs);
+                continue;
+            }
+            _ = tokio::time::sleep_until(uploads.deadline()), if uploads.active() => {
+                uploads = Default::default();
                 continue;
             }
             _ = watch.tick(), if turn.is_some() => {

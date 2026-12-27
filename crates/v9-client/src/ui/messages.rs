@@ -204,13 +204,14 @@ impl MessageList<'_> {
             // the selection is cleared by the next press: take it now
             ui.input_mut(|i| i.events.push(egui::Event::Copy));
         }
-        self.opened = self.press.map(|pos| CtxMenu { pos, thread: self.id.to_string(), index: n, user: matches!(item, Item::User(_)), plain, markdown, selection });
+        self.opened = self.press.map(|pos| CtxMenu { pos, thread: self.id.to_string(), index: n, user: matches!(item, Item::User(s) if crate::runtime::attachments::bot_of(s).is_none()), plain, markdown, selection });
     }
 
     /// What can be done with a message while the pointer is over it: copy, edit, rewind, fork.
     fn hover_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, n: usize, shown: egui::Rect) {
         let (t, id, p) = (self.thread, self.id, self.p);
-        let user = matches!(t.items[n], Item::User(_));
+        // a message a bot wrote is not the user's to edit or rewind to: copy and fork only, as under a reply
+        let user = matches!(&t.items[n], Item::User(s) if crate::runtime::attachments::bot_of(s).is_none());
         let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
         let hot = ui.rect_contains_pointer(shown.union(row));
         if !hot {

@@ -54,7 +54,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 fn thread_on(backend: &Backend, state: &mut State, addr: std::net::SocketAddr) -> String {
     if state.connections.is_empty() {
-        state.connections.push(Connection { id: "c".into(), name: "mock".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Mock".into() });
+        state.connections.push(Connection { id: "c".into(), name: "mock".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Mock".into(), preset: None });
     }
     let thread = state.new_start_thread("c", None);
     let link = state.connection("c").unwrap().link();

@@ -1,0 +1,1 @@
+ALTER TABLE devices ADD COLUMN device_icon VARCHAR(16) NOT NULL DEFAULT '';

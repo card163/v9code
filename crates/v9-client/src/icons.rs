@@ -15,6 +15,7 @@ pub enum Icon {
     ChevronDown,
     Plus,
     Search,
+    Key,
     Gear,
     Copy,
     Check,
@@ -90,8 +91,10 @@ pub enum Icon {
     /// A speech bubble holding a character: language.
     Translate,
     /// A head and shoulders: the account.
+    Team,
     User,
     /// A desktop screen on a stand: another computer.
+    Bot,
     Monitor,
     /// An open laptop: a Mac.
     Laptop,
@@ -209,13 +212,22 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
             line(p, &pts, s);
             p.circle_filled(at(5.5, -5.5), 1.0, color);
         }
+        Icon::Bot => {
+            line(p, &[at(0.0, -7.0), at(0.0, -4.0)], s);
+            p.circle_filled(at(0.0, -7.0), 1.3 * scale, color);
+            p.rect_stroke(Rect::from_center_size(at(0.0, 1.5), vec2(14.0, 11.0) * scale), 3.0 * scale, s, StrokeKind::Middle);
+            for x in [-1.0, 1.0] {
+                p.circle_filled(at(x * 3.0, 1.0), 1.25 * scale, color);
+                line(p, &[at(x * 9.0, 0.0), at(x * 9.0, 3.0)], s);
+            }
+        }
         Icon::Monitor => {
-            p.rect_stroke(Rect::from_center_size(at(0.0, -1.5), vec2(16.0, 10.5)), 2.0, s, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(at(0.0, -1.5), vec2(16.0, 10.5) * scale), 2.0 * scale, s, StrokeKind::Middle);
             line(p, &[at(0.0, 3.8), at(0.0, 7.0)], s);
             line(p, &[at(-4.0, 7.2), at(4.0, 7.2)], s);
         }
         Icon::Laptop => {
-            p.rect_stroke(Rect::from_center_size(at(0.0, -1.8), vec2(13.0, 9.0)), 1.8, s, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(at(0.0, -1.8), vec2(13.0, 9.0) * scale), 1.8 * scale, s, StrokeKind::Middle);
             line(p, &[at(-8.0, 5.0), at(8.0, 5.0)], s);
             line(p, &[at(-8.0, 5.0), at(-6.5, 2.9)], s);
             line(p, &[at(8.0, 5.0), at(6.5, 2.9)], s);
@@ -238,6 +250,17 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
             line(p, &pts, s);
             line(p, &[at(0.0, -5.8), at(0.0, -7.0)], s);
             line(p, &[at(-1.8, 7.4), at(-0.9, 8.4), at(0.9, 8.4), at(1.8, 7.4)], s);
+        }
+        Icon::Team => {
+            p.circle_stroke(at(-3.0, -4.0), 3.2, s);
+            let pts: Vec<_> = (0..=12).map(|k| {
+                let a = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+                at(-3.0 + a.cos() * 6.7, 7.5 + a.sin() * 5.7)
+            }).collect();
+            line(p, &pts, s);
+            for (y, x) in [(-5.0, 9.0), (-1.0, 9.0), (3.0, 7.5)] {
+                line(p, &[at(4.5, y), at(x, y)], s);
+            }
         }
         Icon::User => {
             p.circle_stroke(at(0.0, -3.2), 3.4, s);
@@ -267,6 +290,11 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
         Icon::Plus => {
             line(p, &[at(-6.0, 0.0), at(6.0, 0.0)], s);
             line(p, &[at(0.0, -6.0), at(0.0, 6.0)], s);
+        }
+        Icon::Key => {
+            p.circle_stroke(at(3., -3.), 4. * scale, s);
+            p.circle_filled(at(4., -4.), scale, color);
+            line(p, &[at(0., -1.), at(-7., 6.), at(-7., 7.), at(-4., 7.), at(-4., 5.), at(-2., 5.), at(-2., 3.), at(2., 0.)], s);
         }
         Icon::Search => {
             p.circle_stroke(at(-1.5, -1.5), 5.0, s);
@@ -307,8 +335,10 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
             line(p, &[at(-7.0, 0.0), at(7.0, 0.0)], s);
         }
         Icon::Phone => {
-            p.rect_stroke(Rect::from_center_size(c, vec2(9.5, 15.0)), 2.5, s, StrokeKind::Inside);
-            line(p, &[at(-1.5, 5.0), at(1.5, 5.0)], s);
+            let stroke = Stroke::new(1.2 * scale, color);
+            let frame = Rect::from_center_size(c, vec2(9.6, 14.5) * scale);
+            p.rect_stroke(frame, 2.3 * scale, stroke, StrokeKind::Middle);
+            line(p, &[at(-1.5, 4.8), at(1.5, 4.8)], stroke);
         }
         Icon::Diff => {
             p.rect_stroke(Rect::from_center_size(c, vec2(15.0, 13.0)), 3.5, s, StrokeKind::Inside);
@@ -632,7 +662,7 @@ pub fn button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -
 /// An icon button with a larger glyph for the activity bar.
 pub fn activity_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -> Response {
     let scale = match icon {
-        Icon::Plus | Icon::Chat | Icon::ModeCode | Icon::Branch | Icon::Gear | Icon::User | Icon::Monitor => ACTIVITY_ICON_SCALE,
+        Icon::Plus | Icon::Chat | Icon::ModeCode | Icon::Branch | Icon::Gear | Icon::Team | Icon::User | Icon::Bot | Icon::Monitor | Icon::Phone => ACTIVITY_ICON_SCALE,
         _ => 1.0,
     };
     button_with_scale(ui, icon, tip, selected, p, scale)

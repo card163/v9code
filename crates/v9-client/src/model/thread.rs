@@ -63,6 +63,7 @@ pub struct RemoteRef {
 /// What the footer of the box shows for a copy: the other device's agent, project and branch.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteView {
+    pub can_edit: bool,
     pub project_id: Option<String>,
     pub project: Option<String>,
     pub branch: Option<String>,
@@ -73,6 +74,8 @@ pub struct RemoteView {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Thread {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     /// The mode, model and effort the user picked for this thread.
     #[serde(default)]
     pub chosen: Chosen,
@@ -80,6 +83,9 @@ pub struct Thread {
     /// listed, and it is dropped when left without a message. The first message makes it an ordinary thread.
     #[serde(default)]
     pub start: bool,
+    /// A controlling device asked for this start thread: it is listed to that device, which can write in it.
+    #[serde(skip)]
+    pub offered: bool,
     pub title: String,
     /// The title was given (by the agent that opened this thread) and stays: the title the agent's
     /// side session makes up after a turn does not replace it.
@@ -92,6 +98,10 @@ pub struct Thread {
     pub parent: Option<String>,
     pub connection: String,
     pub items: Vec<Item>,
+    #[serde(default)]
+    pub last_message_at: u64,
+    #[serde(default)]
+    pub unread_replies: usize,
     /// Set for a copy of a thread of another device (see [`RemoteRef`]); such a thread is not saved.
     #[serde(skip)]
     pub remote: Option<RemoteRef>,
@@ -176,6 +186,11 @@ pub struct Thread {
 pub(super) struct Saved(std::sync::Mutex<Option<std::sync::Arc<Box<serde_json::value::RawValue>>>>);
 
 impl Thread {
+    pub fn record_message_time(&mut self) {
+        self.last_message_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    }
+
     /// The copy of a thread of another device.
     pub fn copy_of(id: String, device: &str, thread: &str) -> Thread {
         Thread { id, remote: Some(RemoteRef { device: device.into(), thread: thread.into(), view: RemoteView::default() }), ..Default::default() }
@@ -196,7 +211,7 @@ impl Thread {
 
     /// The last problem noted in the last turn (a failed start, a closed connection), if any.
     pub fn last_failure(&self) -> Option<&str> {
-        self.since_last_user().iter().rev().find_map(|i| if let Item::Notice(t) = i { Some(t.as_str()) } else { None })
+        self.since_last_user().iter().rev().find_map(|i| if let Item::Notice(t) = i { Some(t.as_str()).filter(|t| !t.starts_with("ℹ ")) } else { None })
     }
 
     /// Records a passing problem; the same one again only raises its count and restarts its timer.

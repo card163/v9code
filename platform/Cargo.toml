@@ -31,15 +31,16 @@ hmac = "0.12"
 sha1 = "0.10"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks", "http2"] }
+jsonwebtoken = "9"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
+# the platform opens the connections to the proxies it provides (wss:// too)
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 
-[dev-dependencies]
-tokio-tungstenite = "0.28"
 
 [profile.release]
 opt-level = 3

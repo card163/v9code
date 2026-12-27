@@ -45,10 +45,26 @@ pub struct AuthCtx {
     pub user_id: u64,
     /// The device the token was issued to, if any.
     pub device_id: Option<String>,
+    /// `user` or `admin`.
+    pub role: String,
+}
+
+impl AuthCtx {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
 }
 
 /// Issues a token for the user (and device). Only its SHA-256 is stored.
 pub async fn create_session(st: &AppState, user_id: u64, device_id: Option<&str>) -> ApiResult<(String, chrono::NaiveDateTime)> {
+    let user = db::user_by_id(&st.db, user_id).await?.ok_or_else(ApiError::unauthorized)?;
+    if user.disabled {
+        return Err(ApiError::forbidden("this account is disabled"));
+    }
+    // accounts named in V9P_ADMINS become administrators the first time they sign in
+    if user.role != "admin" && user.email.as_deref().is_some_and(|e| user.email_verified && st.cfg.admins.contains(&e.to_lowercase())) {
+        sqlx::query("UPDATE users SET role = 'admin' WHERE id = ?").bind(user_id).execute(&st.db).await?;
+    }
     let token = random_token(TOKEN_PREFIX);
     let expires = now() + Duration::days(st.cfg.session_days);
     db::insert_session(&st.db, &sha256(&token), user_id, device_id, expires).await?;
@@ -60,10 +76,10 @@ pub async fn authenticate(st: &AppState, token: &str) -> ApiResult<AuthCtx> {
         return Err(ApiError::unauthorized());
     }
     let row = db::session_by_hash(&st.db, &sha256(token)).await?.ok_or_else(ApiError::unauthorized)?;
-    if row.expires_at <= now() {
+    if row.expires_at <= now() || row.disabled {
         return Err(ApiError::unauthorized());
     }
-    Ok(AuthCtx { session_id: row.id, user_id: row.user_id, device_id: row.device_id })
+    Ok(AuthCtx { session_id: row.id, user_id: row.user_id, device_id: row.device_id, role: row.role })
 }
 
 fn bearer(parts: &Parts) -> Option<String> {
@@ -96,5 +112,19 @@ impl FromRequestParts<AppState> for WsAuth {
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, ApiError> {
         let token = bearer(parts).or_else(|| query_token(parts)).ok_or_else(ApiError::unauthorized)?;
         Ok(WsAuth(authenticate(st, &token).await?))
+    }
+}
+
+/// A signed-in administrator; anyone else is refused with 403.
+pub struct Admin(pub AuthCtx);
+
+impl FromRequestParts<AppState> for Admin {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, ApiError> {
+        let Auth(ctx) = Auth::from_request_parts(parts, st).await?;
+        if !ctx.is_admin() {
+            return Err(ApiError::forbidden("administrators only"));
+        }
+        Ok(Admin(ctx))
     }
 }

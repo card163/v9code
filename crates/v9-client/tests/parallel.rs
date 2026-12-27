@@ -65,7 +65,7 @@ fn eight_agents_streaming_at_once_do_not_flood_the_window() {
     }));
 
     let mut state = State::default();
-    state.connections.push(Connection { id: "c".into(), name: "mock".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Mock".into() });
+    state.connections.push(Connection { id: "c".into(), name: "mock".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Mock".into(), preset: None });
     let threads: Vec<String> = (0..AGENTS).map(|_| state.new_thread("c", None)).collect();
     // the first thread is the one on screen
     backend.set_focus(Some(&threads[0]));

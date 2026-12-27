@@ -6,7 +6,7 @@ use v9_core::acp::{PlanEntry, ToolCall};
 
 fn state() -> (State, String) {
     let mut s = State::default();
-    s.connections.push(Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: "A".into() });
+    s.connections.push(Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: "A".into(), preset: None });
     let id = s.new_thread("c", None);
     (s, id)
 }
@@ -408,4 +408,38 @@ fn thread_tabs_follow_what_was_opened_and_closing_one_keeps_the_thread() {
     let start = s.new_start_thread("c", None);
     s.tend_thread_tabs();
     assert!(!s.thread_tabs.contains(&a) && !s.thread_tabs.contains(&start));
+}
+
+#[test]
+fn failed_restore_only_alerts_when_there_is_history() {
+    let (mut s, id) = state();
+    let opened = |restored| Event::Opened { thread: id.clone(), session: "s".into(), restored: Some(restored) };
+    s.apply(opened(false));
+    assert!(s.thread(&id).unwrap().alerts.is_empty());
+    s.push_user(&id, "first");
+    s.apply(opened(true));
+    assert!(s.thread(&id).unwrap().alerts.is_empty());
+    s.apply(opened(false));
+    s.apply(opened(false));
+    let t = s.thread(&id).unwrap();
+    assert!(matches!(t.items.as_slice(), [Item::User(_)]));
+    assert_eq!(t.alerts.len(), 1);
+    assert_eq!(t.alerts[0].count, 2);
+}
+
+#[test]
+fn bot_unread_counts_completed_replies_once() {
+    let (mut s, id) = state();
+    s.thread_mut(&id).unwrap().bot_id = Some("helper".into());
+    s.push_user(&id, "你好");
+    for text in ["你", "好"] {
+        s.apply(Event::Update { thread: id.clone(), update: Update::AgentText(text.into()) });
+    }
+    assert_eq!(s.thread(&id).unwrap().unread_replies, 0);
+    for _ in 0..2 {
+        s.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
+    }
+    let saved = serde_json::to_string(&s).unwrap();
+    let restored: State = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.thread(&id).unwrap().unread_replies, 1);
 }

@@ -12,7 +12,10 @@ pub(super) async fn dispatch(mut rx: tmpsc::UnboundedReceiver<Cmd>, emit: Emit) 
                 threads.insert(thread.clone(), tx);
                 tokio::spawn(run_thread(thread, link, cwd, prompt.map(|t| (t, images)), resume, trx, emit.clone()));
             }
-            Cmd::Prompt { thread, text, images } => forward(&threads, &thread, ThreadCmd::Prompt(text, images), &emit),
+            Cmd::Prompt { thread, text, images } => forward(&threads, &thread, ThreadCmd::Prompt(text, images, None), &emit),
+            Cmd::BotPrompt { thread, text, images, via, model, previous } => {
+                forward(&threads, &thread, ThreadCmd::Prompt(text, images, Some((via, model, previous))), &emit)
+            }
             Cmd::Cancel { thread } => forward(&threads, &thread, ThreadCmd::Cancel, &emit),
             Cmd::Answer { thread, req, option } => forward(&threads, &thread, ThreadCmd::Answer(req, option), &emit),
             // a missing helper is no error worth showing: the title stays as it is

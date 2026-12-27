@@ -48,9 +48,8 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
     let heal = restored != Some(false);
     emit.event(Event::TakesImages { thread: thread.clone(), yes: images });
     emit.event(Event::Plugins { thread: thread.clone(), list: plugins });
-    if !choices.is_empty() {
-        emit.event(Event::Choices { thread: thread.clone(), choices });
-    }
+    // An empty list also completes initialization and clears stale choices after reconnect.
+    emit.event(Event::Choices { thread: thread.clone(), choices });
     let (done_tx, mut done_rx) = tmpsc::unbounded_channel::<(Result<String, String>, Option<String>)>();
     let side: Arc<tokio::sync::Mutex<Option<String>>> = Arc::new(tokio::sync::Mutex::new(None));
     let side_text: Arc<std::sync::Mutex<HashMap<String, String>>> = Arc::default();
@@ -62,7 +61,7 @@ pub(super) async fn run_thread(thread: String, link: ProxyLink, cwd: String, fir
     let agent_term = Arc::new(crate::agentterm::AgentTerm::new(shells.clone(), thread.clone(), root.clone(), emit.clone()));
     let mut task = ThreadTask { thread, cwd, session, root, client, emit, done_tx, side, side_text, comp, shells, agent_http, agent_terms, agent_term, asking: HashMap::new(), agent, usage_method: usage_caps.method };
     if let Some((text, images)) = first {
-        task.prompt(text, images);
+        task.prompt(text, images, None);
     }
 
     let polling = usage::poll(task.thread.clone(), link, task.client.clone(), task.emit.clone(), usage_caps);
@@ -109,10 +108,27 @@ pub(super) fn session_lost(error: &str) -> bool {
     error.ends_with("(code -32002)")
 }
 
+async fn switch_model(client: &AcpClient, session: &str, via: &acp::Via, value: &str, emit: &Emit, thread: &str) -> Result<(), String> {
+    let kind = acp::ChoiceKind::Model;
+    let (method, params) = acp::set_choice_request(session, kind, via, value);
+    let answer = client.request(method, params).await.map_err(|e| format!("Could not switch to {value}: {}", e.message))?;
+    let choices = acp::parse_choices(&answer);
+    if choices.is_empty() {
+        emit.event(Event::ChoiceSet { thread: thread.into(), kind, value: value.into() });
+    } else {
+        let applied = choices.get(kind).is_some_and(|c| c.current == value);
+        emit.event(Event::Choices { thread: thread.into(), choices });
+        if !applied {
+            return Err(format!("The agent did not select model {value}."));
+        }
+    }
+    Ok(())
+}
+
 impl ThreadTask {
     /// Starts a turn: a checkpoint of the project first, so what the agent changes can be seen
     /// and undone; the turn's result goes to `done_tx`.
-    fn prompt(&self, text: String, images: Vec<acp::Image>) {
+    fn prompt(&self, text: String, images: Vec<acp::Image>, model: Option<(acp::Via, String, String)>) {
         let (client, done_tx, session, root, emit, thread) = (self.client.clone(), self.done_tx.clone(), self.session.clone(), self.root.clone(), self.emit.clone(), self.thread.clone());
         tokio::spawn(async move {
             // a checkpoint of the project before every prompt, so what the agent changes can be seen and undone
@@ -120,15 +136,30 @@ impl ThreadTask {
             if let Some(root) = &root {
                 if let Ok(checkpoint) = git::create(root, &session, &format!("Before: {}", attachments::strip(&text))).await {
                     before = Some(checkpoint.id.clone());
-                    emit.event(Event::CheckpointCreated { thread, checkpoint: checkpoint_row(&checkpoint) });
+                    emit.event(Event::CheckpointCreated { thread: thread.clone(), checkpoint: checkpoint_row(&checkpoint) });
                 }
             }
-            let text = attachments::resolve(&client, text).await;
+            let text = match attachments::resolve(&client, text).await {
+                Ok(text) => text,
+                Err(e) => { let _ = done_tx.send((Err(e), before)); return; }
+            };
+            // A bot overrides the session model for this turn only.
+            if let Some((via, value, _)) = &model {
+                if let Err(error) = switch_model(&client, &session, via, value, &emit, &thread).await {
+                    let _ = done_tx.send((Err(error), before));
+                    return;
+                }
+            }
             let result = client
                 .request("session/prompt", acp::prompt_params_with(&session, &text, &images))
                 .await
                 .map(|r| r["stopReason"].as_str().unwrap_or("end_turn").to_string())
                 .map_err(|e| e.to_string());
+            if let Some((via, _, previous)) = model {
+                if let Err(error) = switch_model(&client, &session, &via, &previous, &emit, &thread).await {
+                    emit.event(Event::ChoiceFailed { thread, error });
+                }
+            }
             let _ = done_tx.send((result, before));
         });
     }
@@ -149,7 +180,7 @@ impl ThreadTask {
     fn on_command(&mut self, cmd: ThreadCmd) {
         match cmd {
             ThreadCmd::Forget => {} // handled in the task loop, which ends after it
-            ThreadCmd::Prompt(text, images) => self.prompt(text, images),
+            ThreadCmd::Prompt(text, images, model) => self.prompt(text, images, model),
             ThreadCmd::Ext(Cmd::RedeemUsage { claim, .. }) => {
                 let (client, emit, method) = (self.client.clone(), self.emit.clone(), self.usage_method);
                 tokio::spawn(async move {

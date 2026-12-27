@@ -29,6 +29,8 @@ pub struct Config {
     pub trust_proxy: bool,
     pub session_days: i64,
     pub allow_registration: bool,
+    /// Emails (lower case) that are made administrators when they sign in (`V9P_ADMINS`, comma separated).
+    pub admins: Vec<String>,
     /// Email and password sign-in and registration. Off: accounts come from GitHub / Google only.
     pub password_auth: bool,
     /// Sign-in by phone number and SMS code; None leaves it off.
@@ -134,6 +136,7 @@ impl Config {
             trust_proxy: flag("V9P_TRUST_PROXY", false),
             session_days,
             allow_registration: flag("V9P_ALLOW_REGISTRATION", true),
+            admins: var("V9P_ADMINS").map(|v| v.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
             password_auth: flag("V9P_PASSWORD_AUTH", false),
             sms: sms()?,
             sms_endpoint: var("V9P_ALIYUN_ENDPOINT"),

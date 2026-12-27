@@ -74,6 +74,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 22A33860136320BC056C61F2 /* Build configuration list for PBXNativeTarget "V9Mobile" */;
 			buildPhases = (
+				B1A00000000000000000AA10 /* Build the Rust core */,
 				8E16BE5B048B076C41C737A2 /* Sources */,
 				D39C3A4F89C91F87D38DBA84 /* Frameworks */,
 				EDF53AB01811650C50E5C7FD /* Resources */,
@@ -94,7 +95,7 @@
 			isa = PBXProject;
 			attributes = {
 				LastSwiftUpdateCheck = 1600;
-				LastUpgradeCheck = 1600;
+				LastUpgradeCheck = 2710;
 				TargetAttributes = {
 					9A945638F5A3BCB4C863262E = {
 						DevelopmentTeam = RLX9B345NQ;
@@ -129,6 +130,28 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		B1A00000000000000000AA10 /* Build the Rust core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build the Rust core";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n# The Rust core is linked into the app: build it for the SDK being built before the app is linked.\n# cargo only rebuilds what changed, so this is quick when the core did not.\ncase \"$PLATFORM_NAME\" in\n  iphoneos) TARGET=aarch64-apple-ios ;;\n  iphonesimulator) TARGET=aarch64-apple-ios-sim ;;\n  *) echo \"warning: no Rust core for $PLATFORM_NAME\"; exit 0 ;;\nesac\nexport PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\nif ! command -v rustup >/dev/null 2>&1; then\n  echo \"error: rustup was not found. Install Rust (https://rustup.rs) so the core can be built (see mobile/README.md).\"\n  exit 1\nfi\n# a clean environment: the one Xcode builds with (SDKROOT, CC, ...) would mislead cargo's C compiler\nenv -i HOME=\"$HOME\" PATH=\"$PATH\" bash \"$SRCROOT/../build.sh\" \"$TARGET\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		8E16BE5B048B076C41C737A2 /* Sources */ = {
@@ -286,9 +309,11 @@
 					SystemConfiguration,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = hk.v8.v9.mobile;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = Bridge.h;
 				SWIFT_VERSION = 5.0;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				V9_PUSH_ENV = development;
 			};
@@ -324,9 +349,11 @@
 					SystemConfiguration,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = hk.v8.v9.mobile;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = Bridge.h;
 				SWIFT_VERSION = 5.0;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				V9_PUSH_ENV = production;
 				VALIDATE_PRODUCT = YES;

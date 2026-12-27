@@ -136,18 +136,21 @@ pub(super) fn field(ui: &mut egui::Ui, p: &theme::Palette, label: &str, input: i
 }
 
 /// A folding sidebar section and its add button. Returns the fold state and whether add was clicked.
-pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, title: &str, add_tip: &str) -> (egui::collapsing_header::CollapsingState, bool) {
+pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, title: &str, add_tip: Option<&str>) -> (egui::collapsing_header::CollapsingState, bool) {
     let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(("section", id)), true);
     let (row, row_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
-    let fold_rect = egui::Rect::from_min_max(row.min, row.max - egui::vec2(28.0, 0.0));
+    let fold_rect = if add_tip.is_some() { egui::Rect::from_min_max(row.min, row.max - egui::vec2(28.0, 0.0)) } else { row };
     let resp = ui.interact(fold_rect, row_resp.id.with("fold"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let add = egui::Rect::from_center_size(row.right_center() - egui::vec2(14.0, 0.0), egui::vec2(22.0, 22.0));
-    let add_resp = ui.interact(add, row_resp.id.with("add"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(add_tip);
-    add_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, add_tip));
-    if add_resp.hovered() || add_resp.has_focus() {
-        ui.painter().rect_filled(add, 6.0, p.bubble);
-    }
-    icons::paint(ui.painter(), Icon::Plus, add.shrink(4.0), if add_resp.hovered() { p.text } else { p.weak });
+    let clicked = add_tip.is_some_and(|add_tip| {
+        let add = egui::Rect::from_center_size(row.right_center() - egui::vec2(14.0, 0.0), egui::vec2(22.0, 22.0));
+        let add_resp = ui.interact(add, row_resp.id.with("add"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(add_tip);
+        add_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, add_tip));
+        if add_resp.hovered() || add_resp.has_focus() {
+            ui.painter().rect_filled(add, 6.0, p.bubble);
+        }
+        icons::paint(ui.painter(), Icon::Plus, add.shrink(4.0), if add_resp.hovered() { p.text } else { p.weak });
+        add_resp.clicked()
+    });
     let galley = ui.painter().layout_no_wrap(title.to_string(), egui::FontId::proportional(13.5), p.weak);
     let w = galley.size().x;
     ui.painter().galley(egui::pos2(row.left() + 6.0, row.center().y - galley.size().y / 2.0), galley, p.weak);
@@ -157,7 +160,7 @@ pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, titl
     let chev = egui::Rect::from_center_size(egui::pos2(row.left() + 6.0 + w + 12.0, row.center().y), egui::vec2(14.0, 14.0));
     icons::chevron_icon(ui, fold.openness(ui.ctx()) , &resp.clone().with_new_rect(chev));
     fold.store(ui.ctx());
-    (fold, add_resp.clicked())
+    (fold, clicked)
 }
 
 /// What a sidebar thread row shows besides its title.

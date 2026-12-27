@@ -17,7 +17,7 @@ use crate::model::Event;
 use crate::runtime::Emit;
 
 /// Bumped when an operation changes its meaning; `list` reports it.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Risk {
@@ -36,8 +36,9 @@ pub struct Op {
     pub risk: Risk,
 }
 
-pub const OPS: [Op; 9] = [
+pub const OPS: [Op; 22] = [
     Op { name: "list", about: "The operations this app offers an agent", args: "{}", risk: Risk::Read },
+    Op { name: "read_quota", about: "Read account quota windows shown in Settings for all agent connections; used is a fraction, resets_at is Unix seconds; source distinguishes snapshot, last_reported and unavailable", args: "{}", risk: Risk::Read },
     Op { name: "state", about: "The thread on screen, the open panes, the project folder, the threads and the open files", args: "{}", risk: Risk::Read },
     Op { name: "open_pane", about: "Show a side pane and bring it to the front", args: "{pane: changes | terminal | browser | simulator}", risk: Risk::Ui },
     Op { name: "close_pane", about: "Close a side pane", args: "{pane: changes | terminal | browser | simulator}", risk: Risk::Ui },
@@ -45,12 +46,47 @@ pub const OPS: [Op; 9] = [
     Op { name: "open_file", about: "Open a file of the project in the code editor", args: "{path: absolute or relative to the project folder}", risk: Risk::Ui },
     Op { name: "prefill_prompt", about: "Put text into the message box without sending it; the user decides whether to send", args: "{text, append?: bool}", risk: Risk::Ui },
     Op { name: "spawn_thread", about: "Open a sub-thread for part of a big task: a new thread in the same project, listed under this one, that works on the prompt by itself. Returns its id at once; open several to work in parallel, then read each with thread_status. A sub-thread cannot open sub-threads, and at most 5 can run at a time", args: "{prompt: what the sub-thread must do, with all the context it needs (it does not see this conversation), title?: short name, agent?: the name of another agent (see \"agents\" in op state) to run it on; default: the same agent as this thread}", risk: Risk::Act },
+    Op { name: "transcribe_audio", about: "Turn a local audio file (m4a, mp3, wav, ogg, flac; at most 20 MB) into text with the app's offline speech recognition. Nothing leaves the computer. Voice messages from the phone are saved under ~/.v9/voice-messages/. Can take a while for long audio", args: "{path: absolute path of the audio file}", risk: Risk::Read },
+    Op { name: "list_projects", about: "The projects of this app: id, name and folder", args: "{}", risk: Risk::Read },
+    Op { name: "list_threads", about: "The conversations, newest first. For each: id, title, what it started with, the last message, whether it is busy answering. Give a project (id or name) to see only that project's: pick the one whose topic fits your task", args: "{project?: project id or name, limit?: at most 100}", risk: Risk::Read },
+    Op { name: "read_thread", about: "The latest messages of a conversation (yours or a project's), oldest first", args: "{id, limit?: how many messages, default 20, at most 100}", risk: Risk::Read },
+    Op { name: "send_message", about: "Say something in another conversation, e.g. a project's: sends the text there as if the user typed it, and the agent of that conversation (which works in the project's folder) acts on it. With \"project\" (id or name) and no \"id\", a project that has conversations answers with the list so that you choose the best fit; one without any gets a new conversation. Cannot be used on the conversation you are in. The agent needs time: poll read_thread until busy is false, then read its answer", args: "{text: the prompt, with all the context needed, id?: conversation id, project?: project id or name, new?: true to open a new conversation in the project, agent?: connection name for a new one}", risk: Risk::Act },
+    Op { name: "team_overview", about: "The user's teams, their projects and the latest issues (id, title, author, number of comments)", args: "{}", risk: Risk::Read },
+    Op { name: "read_issue", about: "One team issue with its text and all its comments", args: "{id: issue id}", risk: Risk::Read },
+    Op { name: "comment_issue", about: "Write a comment on a team issue, in the name of the signed-in user; the team members see it", args: "{id: issue id, body: the comment (markdown)}", risk: Risk::Act },
+    Op { name: "dm_contacts", about: "The team members one can write to privately, with unread counts", args: "{}", risk: Risk::Read },
+    Op { name: "dm_read", about: "The latest private messages with a team member", args: "{peer: user id, limit?: default 20, at most 100}", risk: Risk::Read },
+    Op { name: "dm_send", about: "Send a private message to a team member, in the name of the signed-in user (end-to-end, device to device; kept here until the direct link is up)", args: "{peer: user id, text}", risk: Risk::Act },
+    Op { name: "post_reply", about: "Put your answer into a conversation as a message from you, e.g. the one where the user mentioned you with an @ (its id is in the message you got). It is shown under your name; the agent of that conversation is not started", args: "{id: conversation id, text}", risk: Risk::Act },
     Op { name: "thread_status", about: "How a sub-thread you opened is doing: busy while it works, then its reply. Poll until busy is false", args: "{id}", risk: Risk::Read },
 ];
 
 pub fn list() -> Value {
     let ops: Vec<Value> = OPS.iter().map(|o| json!({"op": o.name, "about": o.about, "args": o.args, "risk": format!("{:?}", o.risk).to_lowercase()})).collect();
     json!({"version": VERSION, "ops": ops})
+}
+
+const MAX_AUDIO: u64 = 20 << 20;
+
+/// Reads one local audio file and returns what is said in it. Only decodes and recognizes; the file is not changed.
+fn transcribe_file(path: &str) -> Result<Value, String> {
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return Err("\"path\" must be an absolute path".into());
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !["m4a", "mp4", "aac", "mp3", "wav", "ogg", "oga", "flac"].contains(&ext.as_str()) {
+        return Err(format!("{path} is not a supported audio file (m4a, mp3, wav, ogg, flac)"));
+    }
+    let meta = std::fs::metadata(p).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a file"));
+    }
+    if meta.len() > MAX_AUDIO {
+        return Err("the audio file is larger than 20 MB".into());
+    }
+    let text = crate::voice_note::transcript(p)?;
+    Ok(json!({"path": path, "text": text}))
 }
 
 type Reply = oneshot::Sender<Result<Value, String>>;
@@ -84,6 +120,15 @@ pub(crate) async fn call_if(allowed: bool, emit: &Emit, thread: &str, params: &V
     if !OPS.iter().any(|o| o.name == op) {
         return Err(RpcError::internal(format!("unknown operation {op:?}: call op \"list\" to see them")));
     }
+    if op == "transcribe_audio" {
+        let path = params["args"]["path"].as_str().ok_or_else(|| RpcError::internal("\"path\" is required"))?.to_string();
+        let done = tokio::task::spawn_blocking(move || transcribe_file(&path)).await;
+        return match done {
+            Ok(Ok(v)) => Ok(text(&v)),
+            Ok(Err(e)) => Err(RpcError::internal(e)),
+            Err(_) => Err(RpcError::internal("speech recognition stopped unexpectedly")),
+        };
+    }
     let args = if params["args"].is_object() { params["args"].clone() } else { json!({}) };
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
@@ -114,5 +159,17 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len());
+    }
+
+    #[test]
+    fn transcribe_audio_rejects_bad_files() {
+        assert!(transcribe_file("relative.m4a").is_err());
+        assert!(transcribe_file("/etc/passwd").unwrap_err().contains("not a supported audio"));
+        assert!(transcribe_file("/nonexistent/none.m4a").is_err());
+        let big = std::env::temp_dir().join(format!("v9-big-{}.wav", std::process::id()));
+        std::fs::File::create(&big).unwrap().set_len(MAX_AUDIO + 1).unwrap();
+        let e = transcribe_file(big.to_str().unwrap()).unwrap_err();
+        let _ = std::fs::remove_file(&big);
+        assert!(e.contains("20 MB"));
     }
 }

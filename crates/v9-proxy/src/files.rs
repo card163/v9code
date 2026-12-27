@@ -3,6 +3,8 @@
 //! it with `v9/fetch_file`; the proxy only hands out a file whose path the agent itself wrote in
 //! this connection, of a kind that is a document or a picture, up to `MAX_FILE` bytes.
 
+pub(crate) mod blocks;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};

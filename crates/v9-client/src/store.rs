@@ -13,8 +13,11 @@ pub fn load(path: &Path) -> State {
     let mut state: State = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(State::fresh);
     // a start page's thread that was left empty (the app quit on it) is not a conversation
     state.threads.retain(|t| !(t.start && t.items.is_empty()));
-    if state.selected.as_ref().is_some_and(|s| state.thread(s).is_none()) {
-        state.selected = state.threads.last().map(|t| t.id.clone());
+    if state.selected.as_ref().is_some_and(|s| state.thread(s).is_none_or(|t| !state.visible_thread(t))) {
+        if state.active_bot_id().is_some() && state.selected.as_deref().and_then(|id| state.thread(id)).is_some_and(|t| t.bot_id.is_none()) {
+            state.last_plain_thread = state.selected.clone();
+        }
+        state.selected = state.history_selection();
     }
     state
 }
@@ -95,7 +98,7 @@ mod tests {
         let path = dir.join("state.json");
         assert_eq!(load(&path), State::fresh());
         let mut s = State::default();
-        s.connections.push(Connection { id: "c".into(), name: "n".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+        s.connections.push(Connection { id: "c".into(), name: "n".into(), address: "h:1".into(), token: "t".into(), agent: String::new(), preset: None });
         let id = s.new_thread("c", None);
         s.push_user(&id, "hi");
         s.thread_mut(&id).unwrap().live = true;
@@ -126,7 +129,7 @@ mod tests {
     #[ignore]
     fn saving_cost() {
         let mut s = State::default();
-        s.connections.push(Connection { id: "c".into(), name: "n".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+        s.connections.push(Connection { id: "c".into(), name: "n".into(), address: "h:1".into(), token: "t".into(), agent: String::new(), preset: None });
         let ids: Vec<String> = (0..20).map(|_| s.new_thread("c", None)).collect();
         for id in &ids {
             for n in 0..250 {

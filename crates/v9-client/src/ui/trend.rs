@@ -1,4 +1,4 @@
-//! Server memory trends for the connections settings and status bar.
+//! Server memory trends for the connections settings.
 
 use super::*;
 
@@ -10,14 +10,9 @@ pub(super) struct ServerStats {
     pub result: Option<Result<Vec<[u64; 5]>, String>>,
 }
 
-const STATUS_REFRESH: Duration = Duration::from_secs(10);
 const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
 const ERROR_RETRY: Duration = Duration::from_secs(5 * 60);
 const SHORT_WINDOW: u64 = 30 * 60;
-const STATUS_CHART_SIZE: egui::Vec2 = egui::vec2(84.0, 18.0);
-/// The snow shown for a chart without data: how many dots, and how long each picture stays.
-const SNOW_DOTS: usize = 26;
-const SNOW_FRAME: Duration = Duration::from_millis(130);
 
 /// `47.84.90.121` for `47.84.90.121:9765`, `ws://host:1/x` and `host`.
 pub(super) fn host_of(address: &str) -> String {
@@ -179,48 +174,6 @@ fn chart(ui: &mut egui::Ui, p: &theme::Palette, range: Range, lines: [Series; 2]
     }
 }
 
-/// Draws the recent service-memory samples and returns the latest value in MiB.
-fn status_memory_line(painter: &egui::Painter, plot: egui::Rect, samples: &[[u64; 5]], now: u64, color: Color32) -> Option<f64> {
-    let start = now.saturating_sub(SHORT_WINDOW);
-    let recent = samples.iter().rev().take_while(|sample| sample[0] >= start)
-        .filter(|sample| sample[0] <= now);
-    let latest = recent.clone().next()?[2] as f64;
-    let (low, high) = recent.clone().fold((latest, latest), |(low, high), sample| {
-        let value = sample[2] as f64;
-        (low.min(value), high.max(value))
-    });
-    // Leave room for small fluctuations without stretching each one to fill the chart.
-    let span = (high - low).max(high * 0.1).max(1.0);
-    let mid = (low + high) / 2.0;
-    let mut points: Vec<_> = recent.map(|sample| {
-        let x = plot.right() - plot.width() * (now - sample[0]) as f32 / SHORT_WINDOW as f32;
-        let y = plot.center().y - plot.height() * ((sample[2] as f64 - mid) / span) as f32;
-        egui::pos2(x, y)
-    }).collect();
-    let last = points.first().copied()?;
-    if points.len() > 1 {
-        points.reverse();
-        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, color)));
-    }
-    painter.circle_filled(last, 1.6, color);
-    Some(latest)
-}
-
-/// The dots of one picture of snow: `(x, y, strength)`, each in 0..1, scattered differently for every
-/// `picture` number and the same for the same one.
-fn snow_dots(picture: u64, count: usize) -> Vec<(f32, f32, f32)> {
-    // splitmix64: a few good-looking random numbers from a counter
-    let mut state = picture.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
-    let mut next = move || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
-    };
-    (0..count).map(|_| (next(), next(), next())).collect()
-}
-
 impl App {
     fn refresh_server_stats(&mut self, ctx: &egui::Context, host: &str, connection_id: &str, refresh: Duration) {
         if let Some(stats) = self.server_stats.get(host) {
@@ -245,48 +198,10 @@ impl App {
         self.backend.send(Cmd::Stats { host: host.to_owned(), link });
     }
 
-    pub(super) fn status_server_memory(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let (rect, response) = ui.allocate_exact_size(STATUS_CHART_SIZE, egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        let plot = rect.shrink(2.0);
-        let connection = self.state.selected.as_deref().and_then(|id| self.target_connection(id))
-            .or_else(|| self.connection_for_new());
-        let server = connection.as_ref().and_then(|id| self.state.connection(id).map(|c| (id, host_of(&c.address))))
-            .filter(|(_, host)| !host.is_empty());
-        let status = if let Some((id, host)) = server {
-            self.refresh_server_stats(ui.ctx(), &host, id, STATUS_REFRESH);
-            match self.server_stats.get(&host).and_then(|stats| stats.result.as_ref()) {
-                Some(Ok(samples)) => {
-                    if let Some(latest) = status_memory_line(&painter, plot, samples, now_secs(), p.ok) {
-                        if response.hovered() {
-                            response.tip(format!("{}\n{} · {}", tr("Server memory · Last 30 min"), host, mib(latest)));
-                        }
-                        return;
-                    }
-                    "No recent memory samples"
-                }
-                Some(Err(_)) => "Server memory unavailable",
-                None => "Loading…",
-            }
-        } else {
-            "not connected"
-        };
-        // no data to draw: snow, as on a TV without a signal
-        let picture = (ui.ctx().input(|i| i.time) / SNOW_FRAME.as_secs_f64()) as u64;
-        for (x, y, strength) in snow_dots(picture, SNOW_DOTS) {
-            let at = egui::pos2(plot.left() + x * plot.width(), plot.top() + y * plot.height());
-            painter.circle_filled(at, 0.7 + 0.5 * strength, p.weak.gamma_multiply(0.2 + 0.8 * strength));
-        }
-        ui.ctx().request_repaint_after(SNOW_FRAME);
-        if response.hovered() {
-            response.tip(format!("{}\n{}", tr("Server memory · Last 30 min"), tr(status)));
-        }
-    }
-
     /// One card per server host: the proxy's own memory, and the whole service's with its agents.
     pub(super) fn server_trends(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let mut hosts: Vec<(String, Connection)> = Vec::new();
-        for c in &self.state.connections {
+        for c in self.state.connections.iter().filter(|c| !c.is_preset()) {
             let host = host_of(&c.address);
             if !host.is_empty() && !hosts.iter().any(|(h, _)| *h == host) {
                 hosts.push((host, c.clone()));
@@ -338,19 +253,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{axis, host_of, nice_top, snow_dots, SNOW_DOTS};
-
-    #[test]
-    fn snow_changes_from_picture_to_picture_and_stays_in_the_chart() {
-        let (a, b) = (snow_dots(1, SNOW_DOTS), snow_dots(2, SNOW_DOTS));
-        assert_eq!(a.len(), SNOW_DOTS);
-        assert_eq!(a, snow_dots(1, SNOW_DOTS), "one picture is always the same");
-        assert_ne!(a, b, "the next picture is another one");
-        assert!(a.iter().chain(&b).all(|(x, y, s)| [x, y, s].iter().all(|v| (0.0..1.0).contains(*v))));
-        // spread over the chart, not piled in one corner
-        assert!(a.iter().any(|d| d.0 < 0.3) && a.iter().any(|d| d.0 > 0.7) && a.iter().any(|d| d.1 < 0.3) && a.iter().any(|d| d.1 > 0.7));
-    }
-
+    use super::{axis, host_of, nice_top};
 
     #[test]
     fn scale_marks_read_cleanly() {

@@ -1,0 +1,14 @@
+CREATE TABLE team_issue_prs (
+ issue_id BIGINT UNSIGNED NOT NULL,
+ pr_id BIGINT UNSIGNED NOT NULL,
+ PRIMARY KEY(issue_id,pr_id),
+ FOREIGN KEY(issue_id) REFERENCES team_posts(id) ON DELETE CASCADE,
+ FOREIGN KEY(pr_id) REFERENCES team_posts(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+CREATE TABLE team_issue_subscriptions (
+ issue_id BIGINT UNSIGNED NOT NULL,
+ user_id BIGINT UNSIGNED NOT NULL,
+ PRIMARY KEY(issue_id,user_id),
+ FOREIGN KEY(issue_id) REFERENCES team_posts(id) ON DELETE CASCADE,
+ FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

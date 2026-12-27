@@ -54,7 +54,7 @@ impl App {
 }
 
 /// "2026-12-25 15:59" on the local clock.
-fn local_stamp(at: u64) -> String {
+pub(super) fn local_stamp(at: u64) -> String {
     let local = (at as i64 + crate::model::local_offset()).max(0) as u64;
     let (days, secs) = ((local / 86_400) as i64, local % 86_400);
     // the civil date of a day count (days since 1970-01-01)

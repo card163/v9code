@@ -31,12 +31,22 @@ pub(super) struct Prompt {
 
 /// What the thread that asked the platform for a tunnel found.
 pub(super) struct Started {
+    resume: Option<String>,
     pub(super) device: Device,
     pub(super) key: [u8; 32],
     pub(super) result: Result<Created, String>,
 }
 
+struct ThreadEdit {
+    mirror: String,
+    title: String,
+    delete: bool,
+    focus: bool,
+}
+
 pub(super) struct RemoteUi {
+    incoming_dirs: Vec<Arc<crate::remote::attachments::Staged>>,
+    edit: Option<ThreadEdit>,
     pub(super) prompts: Vec<Prompt>,
     pub(super) pairing: Vec<Pairing>,
     started: (Sender<Started>, Receiver<Started>),
@@ -47,11 +57,14 @@ pub(super) struct RemoteUi {
     pub(super) typing: Option<(String, String)>,
     /// The last state seen of each session (`host:<device>`, `view:<device>`), to tell what changed.
     seen: std::collections::HashMap<String, &'static str>,
+    /// Devices whose ended session was seen while they were offline: when one comes back online, the ended card
+    /// gives way to a ready one.
+    lost: std::collections::HashSet<String>,
 }
 
 impl Default for RemoteUi {
     fn default() -> Self {
-        RemoteUi { prompts: Vec::new(), pairing: Vec::new(), started: channel(), error: None, typing: None, seen: Default::default() }
+        RemoteUi { incoming_dirs: vec![], edit: None, prompts: Vec::new(), pairing: Vec::new(), started: channel(), error: None, typing: None, seen: Default::default(), lost: Default::default() }
     }
 }
 
@@ -116,6 +129,20 @@ impl App {
             self.on_started(started);
         }
         self.remote.tick_viewers(&mut self.state);
+        for (peer, id) in self.remote.retry_uploads() {
+            let Some(device) = self.account.devices().iter().find(|d| d.id == peer.id).cloned() else { continue };
+            let Some(public) = device.public_key.as_deref() else { continue };
+            if parse_public(public) != Some(peer.key) || !matches!(self.account.trust(&device.id, public), Trust::Pinned { .. }) {
+                self.remote.close_viewer(&device.id, &mut self.state);
+                self.remote_ui.error = Some(tr("File transfer interrupted").into());
+                continue;
+            }
+            if !device.online || !device.allow_remote || self.remote.hosts().iter().any(|h| h.device == device.id && !matches!(h.status, Status::Closed(_))) { continue; }
+            if self.remote.retry_pending(&device.id, &id, true) {
+                self.request_tunnel(device, peer.key, Some(id));
+            }
+        }
+        if let Some(e) = self.remote.upload_error() { self.paste_error = Some(e); }
         let selected = self.state.selected.clone();
         if self.remote.viewer_typing(selected.as_deref(), &self.draft.text) {
             ctx.request_repaint_after(Duration::from_millis(60));
@@ -124,7 +151,7 @@ impl App {
             self.end_remote_typing();
         }
         let branch = self.scm.branch();
-        let commands = self.remote.tick_hosts(&self.state, branch.as_deref());
+        let commands = self.remote.tick_hosts_with_queue(&self.state, branch.as_deref(), |id| self.queue.get(id).map_or(0, Vec::len), |id| self.live_questions.get(id).map_or_else(Vec::new, |qs| qs.iter().map(|q| crate::remote::proto::QuestionMeta { title: q.title.clone(), options: q.options.clone() }).collect()));
         for command in commands {
             self.carry_out(command);
         }
@@ -196,26 +223,38 @@ impl App {
     }
 
     fn begin_tunnel(&mut self, device: Device, key: [u8; 32]) {
+        self.request_tunnel(device, key, None);
+    }
+
+    fn request_tunnel(&mut self, device: Device, key: [u8; 32], resume: Option<String>) {
         let Some(session) = self.account.session() else { return };
         let tx = self.remote_ui.started.0.clone();
         std::thread::spawn(move || {
             let result = create_tunnel(&session.base, &session.token, &device.id, "acp");
-            let _ = tx.send(Started { device, key, result });
+            let _ = tx.send(Started { device, key, result, resume });
             (session.repaint)();
         });
     }
 
     fn on_started(&mut self, started: Started) {
-        let Started { device, key, result } = started;
+        let Started { device, key, result, resume } = started;
+        if let Some(id) = &resume {
+            if !self.remote.retry_pending(&device.id, id, false) { return; }
+            if !self.account.devices().iter().any(|d| d.id == device.id && d.allow_remote && d.public_key.as_deref().is_some_and(|s| parse_public(s) == Some(key) && matches!(self.account.trust(&d.id, s), Trust::Pinned { .. }))) {
+                self.remote.close_viewer(&device.id, &mut self.state);
+                return;
+            }
+        }
         let created = match result {
             Ok(created) => created,
             Err(e) => {
-                self.remote_ui.error = Some(e);
+                if resume.is_none() { self.remote_ui.error = Some(e); }
                 return;
             }
         };
         // the platform must still list the key that was compared
         if parse_public(&created.peer_public_key) != Some(key) {
+            if resume.is_some() { self.remote.close_viewer(&device.id, &mut self.state); }
             self.remote_ui.error = Some(tr("The encryption key of that device changed. Connect again to compare the safety code.").to_string());
             return;
         }
@@ -223,9 +262,11 @@ impl App {
         let peer = Peer { id: device.id.clone(), name: device.name.clone(), key };
         match self.remote.open_viewer(&link, peer, &created.tunnel, &mut self.state) {
             Ok(()) => {
+                if resume.is_some() { return; }
                 // the new session is in the devices sidebar
                 self.settings_open = false;
                 self.source_sidebar = false;
+                self.teams.open = false;
                 self.devices_sidebar = true;
                 self.state.code_mode = false;
                 self.show_sidebar();
@@ -248,7 +289,7 @@ impl App {
         }
         let compared = matches!(trust, Trust::Pinned { .. });
         let code = (!compared).then(|| safety_code(&self.account.identity().public_bytes(), &key));
-        self.remote_ui.prompts.push(Prompt { incoming, key, code, changed: trust == Trust::Changed, always: false });
+        self.remote_ui.prompts.push(Prompt { incoming, key, code, changed: trust == Trust::Changed, always: true });
     }
 
     fn accept_incoming(&mut self, incoming: &Incoming, key: [u8; 32], always: bool) {
@@ -317,32 +358,111 @@ impl App {
                     self.apply(Action::SetChoice { thread, kind, via, value });
                 }
             }
+            HostCmd::Attached { thread, text, items } => {
+                let incoming = match crate::remote::attachments::receive(items) {
+                    Ok(r) => r,
+                    Err(e) => { self.remote_ui.error = Some(e); return; }
+                };
+                self.carry_out(HostCmd::Staged { thread, text, incoming: Arc::new(crate::remote::attachments::Staged(incoming)) });
+            }
+            HostCmd::Staged { thread, text, incoming } => {
+                let mut body = String::new();
+                let t = self.state.thread(&thread);
+                let mut images = vec![];
+                let mut files = incoming.0.files.clone();
+                if t.is_some_and(|t| t.takes_images == Some(false)) {
+                    files.extend(incoming.0.images.iter().cloned());
+                } else {
+                    images.extend(incoming.0.images.iter().cloned().map(Pasted::from_file));
+                }
+                for path in files {
+                    let path=crate::voice_note::archive(&thread,&path).unwrap_or(path);
+                    body.push_str(&crate::runtime::attachments::mark(&path));
+                    body.push('\n');
+                }
+                body.push_str(&text.replace(crate::runtime::attachments::MARK, ""));
+                self.remote_ui.incoming_dirs.push(incoming);
+                let busy = t.is_some_and(|t| t.busy);
+                self.end_remote_typing();
+                if busy {
+                    self.queue.entry(thread).or_default().push((body, images));
+                    return;
+                }
+                let saved = std::mem::take(&mut self.draft);
+                self.draft.text = body;
+                self.draft.images = images;
+                self.send(&thread);
+                self.draft = saved;
+            }
             HostCmd::Send { thread, text } => {
                 self.end_remote_typing();
                 // the box is borrowed for the message and given back, like for a queued one
                 let files = std::mem::take(&mut self.draft.files);
                 let images = std::mem::take(&mut self.draft.images);
                 let snippets = std::mem::take(&mut self.draft.snippets);
-                let saved = std::mem::replace(&mut self.draft.text, text);
+                let saved = std::mem::replace(&mut self.draft.text, text.replace(crate::runtime::attachments::MARK, ""));
                 self.send(&thread);
                 self.draft.text = saved;
                 self.draft.files = files;
                 self.draft.images = images;
                 self.draft.snippets = snippets;
             }
+            HostCmd::RenameThread { thread, title } => {
+                if let Some(t) = self.state.thread_mut(&thread).filter(|t| t.remote.is_none()) {
+                    t.title = title;
+                    t.title_given = true;
+                    self.dirty = true;
+                }
+            }
+            HostCmd::DeleteThread { thread } => {
+                if self.state.thread(&thread).is_some_and(|t| t.remote.is_none()) {
+                    if self.remote_ui.typing.as_ref().is_some_and(|(id, _)| id == &thread || self.state.thread(id).is_some_and(|t| t.parent.as_ref() == Some(&thread))) {
+                        self.end_remote_typing();
+                    }
+                    self.apply(Action::DeleteThread(thread));
+                }
+            }
+            HostCmd::AnswerQuestion { thread, title, text } => {
+                // The title names the question being answered: a reply that races a local answer finds nothing.
+                let queue = self.live_questions.get_mut(&thread);
+                if let Some(q) = queue.and_then(|qs| qs.iter().position(|q| q.title == title).and_then(|i| qs.remove(i))) {
+                    if let Some(text) = text {
+                        let _ = q.reply.send(text);
+                    }
+                }
+            }
+            HostCmd::SwitchAgent { thread, connection } => {
+                if self.state.thread(&thread).is_some_and(|t| t.remote.is_none() && !t.busy) {
+                    self.apply(Action::SwitchAgent { thread, connection });
+                }
+            }
+            HostCmd::NewThread { project_id, agent } => {
+                let before = self.state.threads.len();
+                self.apply(Action::NewThreadIn(project_id));
+                if let (Some(agent), Some(id)) = (agent, self.state.threads.last().filter(|_| self.state.threads.len() > before).map(|t| t.id.clone())) {
+                    self.apply(Action::SwitchAgent { thread: id, connection: agent });
+                }
+                // listed to the controlling device although it has no message yet
+                if self.state.threads.len() > before {
+                    if let Some(t) = self.state.threads.last_mut().filter(|t| t.start) {
+                        t.offered = true;
+                    }
+                }
+            }
             HostCmd::Cancel { thread } => self.apply(Action::Stop(thread)),
             HostCmd::Answer { thread, req, option } => {
-                let label = self
-                    .state
-                    .thread(&thread)
-                    .and_then(|t| {
-                        t.items.iter().find_map(|i| match i {
-                            Item::Permission { req: r, options, .. } if *r == req => Some(options.iter().find(|o| Some(&o.id) == option.as_ref()).map(|o| o.name.clone())),
-                            _ => None,
-                        })
-                    })
-                    .flatten()
-                    .unwrap_or_else(|| tr("Declined").to_string());
+                // A reply may race a local decision or another controller.
+                let Some(t) = self.state.thread(&thread).filter(|t| t.live && t.busy && t.remote.is_none()) else { return };
+                let Some(Item::Permission { options, answer: None, .. }) = t.items.iter().rev()
+                    .take_while(|i| !matches!(i, Item::User(_)))
+                    .find(|i| matches!(i, Item::Permission { req: r, .. } if r == &req)) else { return };
+                let label = match &option {
+                    Some(id) => {
+                        let Some(choice) = options.iter().find(|o| &o.id == id) else { return };
+                        choice.name.clone()
+                    }
+                    None => tr("Declined").to_string(),
+                };
                 self.apply(Action::Answer { thread, req, option, label });
             }
         }
@@ -350,9 +470,44 @@ impl App {
 
     // ----------------------------------------------------------- dialogs
 
-    /// The dialogs: comparing the safety code before controlling, and the question before being controlled.
+    pub(super) fn edit_remote_thread(&mut self, mirror: String, delete: bool) {
+        if let Some(t) = self.state.thread(&mirror).filter(|t| t.remote.as_ref().is_some_and(|r| r.view.can_edit)) {
+            self.remote_ui.edit = Some(ThreadEdit { mirror, title: t.title.clone(), delete, focus: true });
+        }
+    }
+
     pub(super) fn remote_dialogs(&mut self, ctx: &egui::Context) {
         let p = palette_of(ctx);
+        if let Some(mut edit) = self.remote_ui.edit.take() {
+            let Some(remote) = self.state.thread(&edit.mirror).and_then(|t| t.remote.as_ref()).filter(|r| r.view.can_edit) else { return };
+            let Some(peer) = self.remote.viewers().into_iter().find(|v| v.device == remote.device && v.status == Status::Live) else { return };
+            let mut answer = None;
+            let heading = if edit.delete { tr("Delete thread") } else { tr("Rename") };
+            let closed = remote_window(ctx, "remote_thread_edit", &p, heading, |ui| {
+                if edit.delete {
+                    let title = if edit.title.is_empty() { tr("New thread") } else { &edit.title };
+                    ui.label(trf("Delete “{}” and its sub-threads from {}? This cannot be undone.", &[title, &peer.name]));
+                } else {
+                    let response = theme::input(ui, egui::TextEdit::singleline(&mut edit.title).desired_width(f32::INFINITY).char_limit(100));
+                    if edit.focus {
+                        response.request_focus();
+                        edit.focus = false;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !edit.title.trim().is_empty() {
+                        answer = Some(true);
+                    }
+                }
+                ui.add_space(18.0);
+                dialog_buttons(ui, &p, if edit.delete { tr("Delete") } else { tr("Save") }, edit.delete || !edit.title.trim().is_empty(), tr("Cancel"), &mut answer);
+            });
+            if !closed && answer == Some(true) {
+                let what = if edit.delete { OpKind::Delete } else { OpKind::Rename(edit.title.trim().to_owned()) };
+                let _ = self.remote.routes().1.send(Op { mirror: edit.mirror, what });
+            } else if !closed && answer.is_none() {
+                self.remote_ui.edit = Some(edit);
+            }
+            return;
+        }
         if let Some(pairing) = self.remote_ui.pairing.first() {
             let (name, code, changed) = (pairing.device.name.clone(), pairing.code.clone(), pairing.changed);
             let mut answer = None;
@@ -386,7 +541,7 @@ impl App {
         let mut always = prompt.always;
         let mut answer = None;
         let closed = remote_window(ctx, "remote_prompt", &p, &trf("{} wants to control this computer", &[&name]), |ui| {
-            ui.label(RichText::new(tr("It will be able to read and send your conversations, and to answer what your agents ask permission for. Allow only if this is you.")).size(13.0).color(p.weak));
+            ui.label(RichText::new(tr("It will be able to read, send, rename and delete conversations, and to answer what your agents ask permission for. Allow only if this is you.")).size(13.0).color(p.weak));
             ui.add_space(14.0);
             if changed {
                 warning_box(ui, tr("The encryption key of this device is not the one you compared before. Someone may be interfering, or the app was reinstalled there."));
@@ -425,12 +580,13 @@ impl App {
     /// The sidebar of the devices mode: the search box, a card for each of the user's other computers, and under
     /// the card of the one that is being controlled, its threads.
     pub(super) fn devices_body(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
-        self.search_box(ui, p);
+        self.search_box(ui, p, tr("Search devices"));
         ui.add_space(8.0);
         let needle = self.draft.search.trim().to_lowercase();
         let selected_id = self.state.selected.clone();
         let mut start: Option<Device> = None;
         let mut end: Option<String> = None;
+        let mut new_thread: Option<(String, Option<String>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
             if !self.account.is_signed_in() {
                 ui.label(RichText::new(tr("Sign in to see and control your other computers.")).color(p.weak));
@@ -446,9 +602,25 @@ impl App {
             }
             // only the desktop app can be controlled: not a browser page, and not this computer
             let devices: Vec<Device> = self.account.devices().iter().filter(|d| d.kind == "client" && d.id != self.account.device_id()).cloned().collect();
-            if devices.is_empty() {
+            let all_empty = devices.is_empty();
+            // a device stays when its name matches, or one of its threads does
+            let threads_hit = |id: &str| self.state.threads.iter().any(|t| t.remote.as_ref().is_some_and(|r| r.device == id) && t.title.to_lowercase().contains(&needle));
+            let devices: Vec<Device> = devices.into_iter().filter(|d| needle.is_empty() || d.name.to_lowercase().contains(&needle) || threads_hit(&d.id)).collect();
+            if all_empty {
                 ui.label(RichText::new(tr("No other computers yet. Sign in with this account in V9 Code on another computer.")).color(p.weak));
                 return;
+            }
+            // a session that ended because the other computer went away is forgotten once that computer is back online
+            for device in &devices {
+                let ended = self.remote.viewers().iter().any(|s| s.device == device.id && matches!(s.status, Status::Closed(_)));
+                if !ended {
+                    self.remote_ui.lost.remove(&device.id);
+                } else if !device.online {
+                    self.remote_ui.lost.insert(device.id.clone());
+                } else if self.remote_ui.lost.remove(&device.id) && self.remote.pending_upload(&device.id).is_none() {
+                    self.remote.close_viewer(&device.id, &mut self.state);
+                    self.remote.dismiss(&device.id);
+                }
             }
             let sessions = self.remote.viewers();
             let controllers: Vec<String> = self.remote.hosts().into_iter().filter(|h| !matches!(h.status, Status::Closed(_))).map(|h| h.device).collect();
@@ -458,6 +630,7 @@ impl App {
                 let state = match session.map(|s| &s.status) {
                     Some(Status::Live) => CardState::Live,
                     Some(Status::Connecting) => CardState::Connecting,
+                    Some(Status::Closed(_)) if self.remote.pending_upload(&device.id).is_some() => CardState::Closed(tr("Waiting to resume file transfer").into()),
                     Some(Status::Closed(reason)) => CardState::Closed(reason.clone()),
                     None if controllers.contains(&device.id) => CardState::ControlsMe,
                     None if !device.online => CardState::Offline,
@@ -471,32 +644,61 @@ impl App {
                 }
                 if state == CardState::Live {
                     // top-level threads only: the sub-threads are listed under their parent, as on the device
-                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.parent.is_none() && t.remote.as_ref().is_some_and(|r| r.device == device.id) && (needle.is_empty() || t.title.to_lowercase().contains(&needle))).rev().collect();
-                    if threads.is_empty() {
-                        ui.label(RichText::new(tr("No threads on that device")).small().color(p.weak));
-                    } else {
-                        // the device's projects as its own sidebar has them (pinned first), a folder row each; the rest below
-                        let mut projects = self.remote.remote_projects(&device.id);
-                        projects.sort_by_key(|p| !p.pinned);
-                        let mut groups: Vec<(Option<String>, Vec<&crate::model::Thread>)> = projects.iter().map(|pr| (Some(pr.name.clone()), threads.iter().copied().filter(|t| t.remote.as_ref().and_then(|r| r.view.project_id.as_deref()) == Some(pr.id.as_str())).collect())).collect();
-                        groups.push((None, threads.iter().copied().filter(|t| t.remote.as_ref().is_none_or(|r| r.view.project_id.as_deref().is_none_or(|id| !projects.iter().any(|pr| pr.id == id)))).collect()));
-                        for (name, group) in groups.into_iter().filter(|(_, g)| !g.is_empty()) {
+                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.parent.is_none() && t.remote.as_ref().is_some_and(|r| r.device == device.id) && (needle.is_empty() || device.name.to_lowercase().contains(&needle) || t.title.to_lowercase().contains(&needle))).rev().collect();
+                    let mut projects = self.remote.remote_projects(&device.id);
+                    projects.sort_by_key(|p| !p.pinned);
+                    let can_start = self.remote.can_start_thread(&device.id);
+                    let chats: Vec<_> = threads.iter().copied().filter(|t| {
+                        t.remote.as_ref().and_then(|r| r.view.project_id.as_deref()).is_none_or(|id| !projects.iter().any(|pr| pr.id == id))
+                    }).collect();
+                    let (mut chat_fold, add) = super::widgets::section_head(ui, p, &format!("remote-chats-{}", device.id), tr("Chats"), can_start.then(|| tr("New thread")));
+                    if add {
+                        new_thread = Some((device.id.clone(), None));
+                        chat_fold.set_open(true);
+                    }
+                    chat_fold.show_body_unindented(ui, |ui| {
+                        super::sidebar::thread_rows(ui, &chats, &self.state, &needle, actions, selected_id.as_deref(), p);
+                    });
+                    ui.add_space(6.0);
+                    let (mut project_fold, _) = super::widgets::section_head(ui, p, &format!("remote-projects-{}", device.id), tr("Projects"), None);
+                    project_fold.show_body_unindented(ui, |ui| {
+                        for project in projects {
+                            let group: Vec<_> = threads.iter().copied().filter(|t| t.remote.as_ref().and_then(|r| r.view.project_id.as_deref()) == Some(project.id.as_str())).collect();
                             ui.add_space(4.0);
-                            let label = name.unwrap_or_else(|| tr("No project").to_string());
-                            ui.horizontal(|ui| {
+                            let label = project.name;
+                            let project_id = Some(project.id);
+                            let head = ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                                 icons::paint(ui.painter(), Icon::Folder, r, p.weak);
                                 ui.label(RichText::new(label).small().color(p.weak));
                             });
+                            // hovering the project's row reveals the button that starts a thread in it
+                            let row = egui::Rect::from_min_max(head.response.rect.left_top(), egui::pos2(ui.max_rect().right(), head.response.rect.bottom()));
+                            if can_start && ui.rect_contains_pointer(row.expand2(egui::vec2(0.0, 2.0))) {
+                                let b = egui::Rect::from_center_size(egui::pos2(row.right() - 14.0, row.center().y), egui::vec2(22.0, 22.0));
+                                let r = ui.interact(b, ui.make_persistent_id(("remote_group_add", &device.id, &project_id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("New thread"));
+                                if r.hovered() {
+                                    ui.painter().rect_filled(b, 6.0, p.bubble);
+                                }
+                                icons::paint(ui.painter(), Icon::Plus, egui::Rect::from_center_size(b.center(), egui::vec2(14.0, 14.0)), if r.hovered() { p.text } else { p.weak });
+                                if r.clicked() {
+                                    new_thread = Some((device.id.clone(), project_id.clone()));
+                                }
+                            }
                             super::sidebar::thread_rows(ui, &group, &self.state, &needle, actions, selected_id.as_deref(), p);
                         }
-                    }
+                    });
                 }
             }
         });
         if let Some(device) = start {
             self.start_control(&device);
+        }
+        if let Some((device, project_id)) = new_thread {
+            self.remote.start_thread(&device, project_id);
+            self.state.code_mode = false;
+            self.focus_box = true;
         }
         if let Some(id) = end {
             self.remote.close_viewer(&id, &mut self.state);
@@ -525,13 +727,14 @@ impl App {
                 Status::Live if info.direct => trf("Controlling {} · direct", &[&info.name]),
                 Status::Live => trf("Controlling {}", &[&info.name]),
                 Status::Connecting => trf("Connecting to {}…", &[&info.name]),
+                Status::Closed(_) if self.remote.pending_upload(&info.device).is_some() => trf("Waiting to resume transfer to {}", &[&info.name]),
                 // the device's card says why it ended
                 Status::Closed(_) => continue,
             };
             rows.push((info.device, text, false));
         }
         for (device, text, hosted) in rows {
-            let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(ui.text_style_height(&egui::TextStyle::Small)), p.weak);
+            let galley = ui.painter().layout_no_wrap(text, egui::TextStyle::Small.resolve(ui.style()), p.weak);
             let (rect, r) = ui.allocate_exact_size(egui::vec2(galley.size().x + 13.0, 20.0), egui::Sense::click());
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Click to disconnect"));
             ui.painter().circle_filled(egui::pos2(rect.left() + 3.0, rect.center().y), 3.0, p.ok);
@@ -656,20 +859,41 @@ fn platform_name(platform: &str) -> String {
     }
 }
 
-/// One computer: its system's mark, name and version, and what can be done with it.
+/// One computer: its chosen avatar or system icon, name and version, and what can be done with it.
 fn device_card(ui: &mut egui::Ui, p: &theme::Palette, device: &Device, state: &CardState, direct: bool) -> CardHit {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 66.0), egui::Sense::click());
     let clickable = matches!(state, CardState::Ready | CardState::Closed(_));
     let response = if clickable { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response };
     let hovered = clickable && response.hovered();
     let live = matches!(state, CardState::Live | CardState::Connecting);
-    ui.painter().rect(rect, 10.0, if hovered { p.bubble } else { p.card }, egui::Stroke::new(if live { 1.5 } else { 1.0 }, if live { p.accent } else { p.line }), egui::StrokeKind::Inside);
-    let dim = matches!(state, CardState::Offline | CardState::Locked | CardState::ControlsMe);
-    let ink = if dim { p.weak } else { p.text };
-    let mark = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::vec2(22.0, 22.0));
-    icons::paint(ui.painter(), platform_icon(&device.platform), mark, ink);
-    let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right() - 76.0, rect.bottom())));
-    painter.text(egui::pos2(rect.left() + 52.0, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, &device.name, egui::FontId::proportional(14.5), ink);
+    let dim = matches!(state, CardState::Offline | CardState::Locked);
+    let painter = ui.painter();
+    let dark = ui.visuals().dark_mode;
+    let surface = if hovered { p.bubble } else { p.card };
+    let edge = if live { p.accent } else if hovered { p.weak } else { p.line };
+    painter.rect_filled(rect.translate(egui::vec2(0., 2.)), 12., egui::Color32::from_black_alpha(if dark { 26 } else { 8 }));
+    painter.rect(rect, 12., surface, egui::Stroke::new(if live { 1.5 } else { 1. }, edge), egui::StrokeKind::Inside);
+    let glint = egui::Color32::from_white_alpha(if dark { 24 } else { 145 });
+    let tint = if dim { p.weak } else { p.accent };
+    // Keep the fading dot matrix in the lower margin, clear of both text rows.
+    let strength = if live { 0.38 } else if hovered { 0.30 } else if dark { 0.23 } else { 0.18 };
+    for row in 0..2 {
+        let count = 9 - row * 3;
+        for col in 0..count {
+            let x = rect.right() - 15.0 - col as f32 * 6.0;
+            if x < rect.left() + 62.0 { break; }
+            let y = rect.bottom() - 6.0 - row as f32 * 5.0;
+            let fade = 1.0 - col as f32 / count as f32;
+            painter.circle_filled(egui::pos2(x, y), 0.95, tint.gamma_multiply(strength * fade));
+        }
+    }
+    let tile = egui::Rect::from_center_size(egui::pos2(rect.left()+31., rect.center().y), egui::vec2(44.,44.));
+    painter.rect_filled(tile.translate(egui::vec2(0., 1.5)), 11., egui::Color32::from_black_alpha(22));
+    painter.rect_filled(tile, 11., surface);
+    painter.rect(tile, 11., tint.gamma_multiply(if dark { 0.13 } else { 0.07 }), egui::Stroke::new(1., tint.gamma_multiply(0.22)), egui::StrokeKind::Inside);
+    painter.hline(tile.left()+10.0..=tile.right()-10.0, tile.top()+1.0, egui::Stroke::new(1., glint));
+    device_icon::paint(ui, &device.device_icon, &device.platform, tile.shrink(3.), tint);
+    let name_color = p.text;
     let version = if device.app_version.is_empty() { String::new() } else { format!(" · {}", device.app_version) };
     let sub = match state {
         CardState::Closed(reason) => reason.clone(),
@@ -678,7 +902,7 @@ fn device_card(ui: &mut egui::Ui, p: &theme::Palette, device: &Device, state: &C
         CardState::Live => format!("{}{version} · {}", platform_name(&device.platform), if direct { tr("Direct connection") } else { tr("Through the platform") }),
         _ => format!("{}{version}", platform_name(&device.platform)),
     };
-    painter.text(egui::pos2(rect.left() + 52.0, rect.center().y + 9.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), if matches!(state, CardState::Closed(_)) { ERROR_RED } else { p.weak });
+    let sub_color = if matches!(state, CardState::Closed(_)) { ERROR_RED } else { p.weak };
 
     // the state on the right
     let (word, color) = match state {
@@ -689,19 +913,35 @@ fn device_card(ui: &mut egui::Ui, p: &theme::Palette, device: &Device, state: &C
         CardState::Live => (tr("Connected"), p.accent),
         CardState::Closed(_) => (tr("Ended"), p.weak),
     };
-    let right = rect.right() - 12.0;
+    let color = if dark && matches!(state, CardState::Ready) { egui::Color32::from_rgb(104, 218, 151) } else { color };
+    let right = rect.right() - 9.;
+    let left = tile.right() + 10.;
+    let has_cross = live || matches!(state, CardState::Closed(_));
+    let controls = if has_cross { 25. } else { 8. };
+    let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.), color).size().x;
+    let width = (measure(word) + 21. + controls).min((right - left - 42.).max(21. + controls));
+    let room = (right - width - 8. - left).max(0.);
+    // Move the badge up when the second line needs the full card width.
+    let compact = measure(&sub) > room;
+    let y = rect.center().y;
+    let badge_y = if compact { y - 11. } else { y };
+    let badge = egui::Rect::from_center_size(egui::pos2(right-width/2., badge_y), egui::vec2(width, 22.));
+    painter.rect(badge, 11., color.gamma_multiply(0.12), egui::Stroke::new(1., color.gamma_multiply(0.26)), egui::StrokeKind::Inside);
+    painter.circle_filled(egui::pos2(badge.left()+10., badge_y), 3., color);
+    card_text(ui, egui::pos2(badge.left()+17., badge_y), width-17.-controls, word, 12., color);
+    card_text(ui, egui::pos2(left, y-10.), room, &device.name, 14.5, name_color);
+    card_text(ui, egui::pos2(left, y+11.), if compact { right-left } else { room }, &sub, 12., sub_color);
     let mut hit = CardHit::None;
-    if live || matches!(state, CardState::Closed(_)) {
-        let cross = egui::Rect::from_center_size(egui::pos2(right - 8.0, rect.center().y), egui::vec2(22.0, 22.0));
+    if has_cross {
+        let cross = egui::Rect::from_center_size(egui::pos2(right-12., badge_y), egui::vec2(22., 22.));
         let r = ui.interact(cross, ui.make_persistent_id(("device_end", &device.id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tr("Disconnect"));
-        icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(cross.center(), egui::vec2(12.0, 12.0)), if r.hovered() { p.text } else { p.weak });
+        if r.hovered() {
+            painter.circle_filled(cross.center(), 9., color.gamma_multiply(0.2));
+        }
+        icons::paint_scaled(painter, Icon::Close, cross.center(), if r.hovered() { p.text } else { color }, 0.8);
         if r.clicked() {
             hit = CardHit::End;
         }
-        ui.painter().text(egui::pos2(cross.left() - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, word, egui::FontId::proportional(12.0), color);
-    } else {
-        ui.painter().circle_filled(egui::pos2(right - 2.0, rect.center().y), 3.5, color);
-        ui.painter().text(egui::pos2(right - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER, word, egui::FontId::proportional(12.0), color);
     }
     if matches!(hit, CardHit::None) && response.clicked() && matches!(state, CardState::Ready) {
         hit = CardHit::Open;
@@ -710,6 +950,14 @@ fn device_card(ui: &mut egui::Ui, p: &theme::Palette, device: &Device, state: &C
         hit = CardHit::End;
     }
     hit
+}
+
+/// One line of a card, cut with an ellipsis where it would run past `room`.
+fn card_text(ui: &egui::Ui, at: egui::Pos2, room: f32, text: &str, size: f32, color: egui::Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), egui::FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
 }
 
 const ONLINE_GREEN: egui::Color32 = egui::Color32::from_rgb(52, 168, 83);

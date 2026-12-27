@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>系统管理 · V9 Platform</title>
+<style>
+  :root { --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --bg:#f6f8fa; --blue:#0969da; --green:#1a7f37; --red:#cf222e; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC",sans-serif; color:var(--fg); background:var(--bg); }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:12px 24px; display:flex; align-items:center; gap:12px; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  main { max-width:980px; margin:32px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:24px; margin-bottom:20px; }
+  .card h2 { margin:0 0 4px; font-size:17px; }
+  button.small, a.small { padding:4px 10px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; font:inherit; font-size:13px; color:inherit; text-decoration:none; display:inline-block; }
+  button.small:disabled { opacity:.45; cursor:default; }
+  button.danger { color:var(--red); }
+  .msg { margin-top:12px; font-size:14px; color:var(--red); min-height:20px; }
+  .dev { display:flex; align-items:center; gap:12px; padding:12px 0; border-top:1px solid var(--line); }
+  .dev .info { flex:1; min-width:0; }
+  .dev .name { font-weight:600; }
+  .dev .sub { color:var(--muted); font-size:13px; }
+  .tag { font-size:12px; padding:1px 8px; border-radius:10px; background:var(--bg); border:1px solid var(--line); color:var(--muted); margin-left:6px; }
+  .hidden { display:none; }
+  .bar { display:flex; align-items:center; gap:8px; margin:12px 0 4px; flex-wrap:wrap; }
+  .bar input[type=search] { flex:1; min-width:200px; max-width:360px; height:34px; padding:0 12px; border:1px solid var(--line); border-radius:8px; font:inherit; font-size:14px; }
+  .bar select { height:30px; border:1px solid var(--line); border-radius:6px; background:#fff; font:inherit; font-size:13px; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; }
+  .chip { padding:5px 14px; border:1px solid var(--line); background:#fff; border-radius:999px; cursor:pointer; font:inherit; font-size:13px; color:var(--fg); }
+  .chip:hover { border-color:var(--blue); }
+  .chip.on { background:var(--blue); border-color:var(--blue); color:#fff; }
+  .aform .name { margin-top:6px; }
+  .pager { display:flex; align-items:center; gap:8px; justify-content:flex-end; padding-top:14px; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }
+  .pager .grow { flex:1; }
+  .card h3 { margin:20px 0 4px; font-size:15px; }
+  .card h3:first-of-type { margin-top:0; }
+  .hint { color:var(--muted); font-size:13px; margin:0 0 8px; }
+  .dev .btns { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+  .aform { display:grid; gap:8px; max-width:520px; padding:12px 0 8px; }
+  .aform input { width:100%; height:38px; padding:0 12px; border:1px solid var(--line); border-radius:8px; font:inherit; font-size:14px; background:#fff; }
+  .aform .row { display:flex; gap:8px; }
+  .aform button { height:36px; padding:0 16px; }
+  .tag.admin { color:var(--blue); border-color:var(--blue); }
+</style>
+</head>
+<body>
+<header>
+  <h1>系统管理</h1>
+  <span id="who"></span>
+  <a class="small" href="/">返回账号</a>
+</header>
+<main>
+  <div class="card hidden" id="denied"><h2>没有权限</h2><p class="hint">只有系统管理员可以打开这个页面。</p></div>
+  <div id="admin" class="hidden">
+    <div class="card">
+      <h2>用户</h2>
+      <p class="hint">管理用户的角色、停用,以及每个用户可用的平台连接和推理强度。</p>
+      <form class="bar" id="search-form">
+        <input type="search" id="search" placeholder="按昵称、邮箱、手机号或编号搜索">
+        <button class="small" type="submit">搜索</button>
+        <button class="small hidden" type="button" id="clear">清除</button>
+      </form>
+      <div id="admin-users"></div>
+      <div class="pager">
+        <span id="count"></span>
+        <span class="grow"></span>
+        <label>每页 <select id="size"><option>10</option><option selected>20</option><option>50</option><option>100</option></select></label>
+        <button class="small" id="prev" type="button">上一页</button>
+        <span id="pageno"></span>
+        <button class="small" id="next" type="button">下一页</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>平台连接</h2>
+      <p class="hint">用户在客户端的「连接」页添加这些连接,看不到地址和令牌;连接由平台转发。</p>
+      <div id="admin-presets"></div>
+      <div id="admin-form"></div>
+    </div>
+    <div class="msg" id="amsg"></div>
+  </div>
+</main>
+<script src="/admin.js"></script>
+</body>
+</html>

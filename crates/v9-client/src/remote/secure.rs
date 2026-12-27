@@ -222,4 +222,6 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    include!("secure/tests.rs");
+}

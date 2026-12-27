@@ -62,10 +62,416 @@ fn paint_source_count(ui: &egui::Ui, button: egui::Rect, count: usize, p: &theme
     ui.painter().galley(badge.center() - text.size() / 2.0, text, egui::Color32::WHITE);
 }
 
+fn paint_unread(ui: &egui::Ui, rect: egui::Rect, count: usize) {
+    let anchor = rect.right_top() + egui::vec2(4., 4.);
+    let badge = egui::Rect::from_center_size(anchor, egui::vec2(if count > 99 { 26. } else if count > 9 { 20. } else { 16. }, 16.));
+    ui.painter().rect_filled(badge, 8., egui::Color32::from_rgb(241, 68, 75));
+    ui.painter().text(anchor, egui::Align2::CENTER_CENTER, if count > 99 { "99+".into() } else { count.to_string() },
+        egui::FontId::proportional(10.), egui::Color32::WHITE);
+}
+
 /// The space between the icons of the left rail.
 const ACTIVITY_GAP: f32 = 14.0;
 
+pub(super) fn bot_image(ui: &egui::Ui, index: u8, size: f32) -> egui::Image<'static> {
+    let key = egui::Id::unique("bot_avatar_atlas");
+    let atlas = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(key)).unwrap_or_else(|| {
+        let image = attach::decode_bytes(include_bytes!("../../../../assets/bot-avatars.webp")).expect("embedded bot avatars");
+        let texture = ui.ctx().load_texture("bot-avatars", image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(key, texture.clone()));
+        texture
+    });
+    let index = index.min(19);
+    let origin = egui::pos2(f32::from(index % 5) / 5.0, f32::from(index / 5) / 4.0);
+    let uv = egui::Rect::from_min_size(origin, egui::vec2(0.2, 0.25)).shrink(0.003);
+    egui::Image::new((atlas.id(), egui::Vec2::splat(size))).uv(uv)
+}
+
+fn bot_avatar(ui: &mut egui::Ui, index: u8, size: f32, selected: Option<bool>) -> egui::Response {
+    let image = bot_image(ui, index, size).corner_radius(size / 2.0);
+    let Some(chosen) = selected else { return ui.add(image) };
+    let response = ui.add(image.sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if chosen || response.hovered() || response.has_focus() {
+        let p = theme::pal(ui);
+        ui.painter().circle_stroke(response.rect.center(), size / 2.0 + 2.5,
+            egui::Stroke::new(2.0, if chosen { p.accent } else { p.weak }));
+    }
+    response.tip(format!("{} {}", tr("Avatar"), index + 1))
+}
+
+// Shared presentation for bot and member conversations. The caller owns navigation.
+struct ConversationRow<'a> {
+    avatar: Option<egui::Image<'a>>,
+    unread: usize,
+    name: &'a str,
+    preview: &'a str,
+    timestamp: u64,
+    selected: bool,
+}
+
+fn conversation_row(ui: &mut egui::Ui, row: ConversationRow<'_>) -> egui::Response {
+    use egui::{pos2, vec2, Color32, FontId};
+    let p = theme::pal(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 65.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hover = response.contains_pointer() || response.has_focus();
+    let painter = ui.painter().clone();
+    let x = rect.left() + 58.0;
+    let right = rect.right() - 10.0;
+    let y = rect.center().y;
+    if row.selected || hover {
+        painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
+    } else {
+        painter.hline(x..=right, rect.bottom(), egui::Stroke::new(0.5, p.line));
+    }
+    let avatar = egui::Rect::from_min_size(pos2(rect.left()+10.0, y-19.0), vec2(38.0,38.0));
+    if let Some(image) = &row.avatar {
+        image.clone().corner_radius(7.0).paint_at(ui, avatar);
+    } else {
+        painter.rect_filled(avatar, 7.0, Color32::from_rgb(68,108,173));
+        painter.text(avatar.center(), egui::Align2::CENTER_CENTER, row.name.chars().next().unwrap_or('?'), FontId::proportional(18.), Color32::WHITE);
+    }
+    if row.unread > 0 { paint_unread(ui, avatar, row.unread); }
+    let ink = p.text;
+    let muted = p.weak;
+    let line = |text: &str, cy: f32, end: f32, size, color| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.chars().take(160).collect(), FontId::proportional(size), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((end-x).max(1.0));
+        let galley = painter.layout_job(job);
+        painter.galley(pos2(x, cy-galley.size().y/2.0), galley, color);
+    };
+    let mut end = right;
+    if row.timestamp > 0 && right-x > 75.0 {
+        let stamp = usage_resets::local_stamp(row.timestamp);
+        let today = usage_resets::local_stamp(usage::now_secs());
+        let label = if stamp[..10] == today[..10] { &stamp[11..] } else { &stamp[5..10] };
+        end = painter.text(pos2(right,y-10.0), egui::Align2::RIGHT_CENTER, label, FontId::proportional(11.0), muted).left()-6.0;
+    }
+    line(row.name, y-10.0, end, 14.5, ink);
+    line(row.preview, y+11.0, right, 12.5, muted);
+    response
+}
+
 impl App {
+    /// Shows a bot's conversation (the given one, else what it last had). False when the bot has no
+    /// name or instructions yet, and so cannot be opened.
+    pub(super) fn open_bot(&mut self, index: usize, thread: Option<String>) -> bool {
+        self.direct.select(None);
+        let mut bots = self.state.bot.clone();
+        bots.selected = index;
+        bots.enabled = true;
+        if bots.active().is_none() {
+            return false;
+        }
+        self.bot_editor = None;
+        self.switch_bots(bots);
+        if let Some(id) = thread {
+            self.apply(Action::Select(id));
+        }
+        self.focus_box = true;
+        true
+    }
+
+    pub(super) fn switch_bots(&mut self, bots: crate::model::Bots) {
+        let old = self.state.active_bot_id().map(str::to_owned);
+        let next = bots.active().map(|b| b.id.clone());
+        let agent_changed = self.state.bot.active().and_then(|b| b.connection.as_ref())
+            != bots.active().and_then(|b| b.connection.as_ref());
+        self.state.replace_bots(bots);
+        if agent_changed && self.state.selected.as_deref().and_then(|id| self.state.thread(id)).is_some_and(|t| t.start) {
+            self.state.selected = None;
+        }
+        if old != next {
+            self.bot_sidebar = next.is_some();
+            self.bot_drafts.insert(old, std::mem::take(&mut self.draft));
+            self.draft = self.bot_drafts.remove(&next).unwrap_or_default();
+            self.editing = None;
+            self.focus_box = true;
+            self.settings_open = false;
+            self.source_sidebar = false;
+            self.teams.open = false;
+            self.devices_sidebar = false;
+            self.state.code_mode = false;
+            self.code.file_front = false;
+            self.pane_max = false;
+            self.show_sidebar();
+        }
+        self.bot_drafts.retain(|id, _| id.as_ref().is_none_or(|id| self.state.bot.profiles.iter().any(|b| b.id == *id)));
+        self.dirty = true;
+    }
+
+    fn save_bot_profiles(&mut self, mut bots: crate::model::Bots) {
+        // Editing a profile should leave the current conversation in place.
+        let current = self.state.active_bot_id()
+            .and_then(|id| bots.profiles.iter().position(|b| b.id == id));
+        bots.enabled = current.is_some();
+        if let Some(index) = current {
+            bots.selected = index;
+        }
+        self.switch_bots(bots);
+        self.bot_sidebar = true;
+        self.show_sidebar();
+    }
+
+    fn edit_bot(&mut self, index: Option<usize>) {
+        let mut bots = self.state.bot.clone();
+        bots.selected = index.unwrap_or_else(|| {
+            bots.profiles.push(crate::model::Bot::default());
+            bots.profiles.len() - 1
+        });
+        self.bot_editor = Some(bots);
+    }
+
+    fn bot_list(&mut self, ui: &mut egui::Ui) {
+        self.teams.sync_contact_pictures(ui.ctx(), &self.direct.contacts);
+        let mut member = None;
+        let mut open = None;
+        let mut edit = None;
+        let mut delete = None;
+        ui.horizontal(|ui| {
+            ui.strong(tr("Bot"));
+            if ui.button(format!("＋ {}", tr("Add"))).clicked() {
+                self.edit_bot(None);
+            }
+        });
+        if let Some(error) = &self.direct.error {
+            ui.colored_label(theme::pal(ui).bad, error);
+            if ui.button("重新同步").clicked() {
+                self.direct.refresh();
+                ui.ctx().request_repaint();
+            }
+        }
+        egui::ScrollArea::vertical().id_salt("bot_list")
+            .auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut rows = Vec::new();
+                for (index, bot) in self.state.bot.profiles.iter().enumerate() {
+                    let selected = self.state.active_bot_id() == Some(bot.id.as_str());
+                    let id = if selected { self.state.selected.as_ref() } else { bot.last_thread.as_ref() };
+                    let eligible = |t: &&crate::model::Thread| !t.start && t.remote.is_none()
+                        && t.parent.is_none() && t.bot_id.as_deref() == Some(bot.id.as_str());
+                    let unread = self.state.threads.iter().filter(eligible).filter(|t| t.unread_replies>0)
+                        .max_by_key(|t| t.last_message_at);
+                    let thread = unread.or_else(|| id.and_then(|id| self.state.thread(id)).filter(eligible))
+                        .or_else(|| self.state.threads.iter().rev().find(eligible));
+                    let preview = thread.and_then(|t| t.items.iter().rev().find_map(|item| match item {
+                        Item::Agent(s) | Item::User(s) => crate::runtime::attachments::bot_of(s).map_or(s.as_str(), |(_, rest)| rest).trim_start().lines().next(),
+                        _ => None,
+                    })).unwrap_or_else(|| tr("No messages yet"));
+                    let row = ConversationRow {
+                        avatar: Some(bot_image(ui, bot.avatar, 38.0)),
+                        unread: self.state.threads.iter().filter(eligible).map(|t|t.unread_replies).sum(),
+                        name: if bot.name.trim().is_empty() { tr("New bot") } else { bot.name.trim() },
+                        preview,
+                        timestamp: thread.map_or(0, |t| t.last_message_at),
+                        selected: selected && self.direct.peer.is_none(),
+                    };
+                    rows.push((row, Some(index), unread.map(|t| t.id.clone()), None));
+                }
+                for c in &self.direct.contacts {
+                    let row = ConversationRow {
+                        avatar: c.picture.as_deref().and_then(|url| self.teams.contact_picture(url)),
+                        name: &c.name, timestamp: c.at, unread: c.unread,
+                        preview: c.preview.lines().next().unwrap_or("团队成员"),
+                        selected: self.direct.peer == Some(c.id),
+                    };
+                    rows.push((row, None, None, Some(c.id)));
+                }
+                rows.sort_by_key(|r| std::cmp::Reverse(r.0.timestamp));
+                for (row, bot, thread, peer) in rows {
+                    let name = row.name;
+                    let response = ui.push_id((bot.map(|i| &self.state.bot.profiles[i].id), peer), |ui| {
+                        conversation_row(ui, row)
+                    }).inner;
+                    if let Some(index) = bot {
+                        response.context_menu(|ui| {
+                            if ui.button(tr("Edit")).clicked() {
+                                edit = Some(index);
+                                ui.close();
+                            }
+                            ui.menu_button(tr("Delete bot"), |ui| {
+                                ui.label(name);
+                                if ui.button(tr("Confirm deletion")).clicked() {
+                                    delete = Some(index);
+                                    ui.close();
+                                }
+                            });
+                        });
+                    }
+                    if response.clicked() {
+                        member = peer;
+                        open = bot.map(|i| (i, thread));
+                    }
+                }
+            });
+        if let Some(id) = member {
+            self.bot_sidebar = true;
+            self.direct.select(Some(id));
+            ui.ctx().request_repaint();
+        }
+        if let Some((index, thread)) = open {
+            if !self.open_bot(index, thread) {
+                edit = Some(index);
+            }
+        }
+        if let Some(index) = delete {
+            let mut bots = self.state.bot.clone();
+            bots.selected = index;
+            bots.remove_selected();
+            self.save_bot_profiles(bots);
+        } else if let Some(index) = edit {
+            self.edit_bot(Some(index));
+        }
+    }
+
+    pub(super) fn bot_panel(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(theme::pal(ui).bg).inner_margin(20);
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("bot_editor").show(ui, |ui| {
+                ui.set_max_width(ui.available_width().min(680.0));
+                self.bot_form(ui);
+            });
+        });
+    }
+
+    fn bot_form(&mut self, ui: &mut egui::Ui) {
+        let Some(bots) = self.bot_editor.as_mut() else { return };
+        let state = &self.state;
+        let mut missing = false;
+        let mut save = false;
+        let mut cancel = false;
+        ui.push_id("bot_form", |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().interact_size.y = 30.0;
+            ui.heading(tr("Bot"));
+            ui.weak(tr("When enabled, this client sends the name and instructions to the model with each chat message."));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let label = bots.profiles.get(bots.selected).map_or("", |bot| bot.name.trim());
+                egui::ComboBox::from_id_salt("bot_picker").width((ui.available_width() - 140.0).max(100.0))
+                    .selected_text(if label.is_empty() { tr("New bot") } else { label })
+                    .show_ui(ui, |ui| {
+                        for (index, bot) in bots.profiles.iter().enumerate() {
+                            let name = bot.name.trim();
+                            let label = if name.is_empty() { tr("New bot") } else { name };
+                            ui.selectable_value(&mut bots.selected, index, format!("{}. {label}", index + 1));
+                        }
+                    });
+                let can_add = bots.profiles.iter().all(|b| !b.name.trim().is_empty());
+                if ui.add_enabled(can_add, egui::Button::new(tr("Add"))).clicked() {
+                    bots.selected = bots.profiles.len();
+                    bots.profiles.push(crate::model::Bot::default());
+                }
+                if ui.add_enabled(!bots.profiles.is_empty(), egui::Button::new(tr("Delete"))).clicked() {
+                    bots.remove_selected();
+                }
+            });
+            if let Some(bot) = bots.profiles.get_mut(bots.selected) {
+                ui.push_id(("bot", bots.selected), |ui| {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        bot_avatar(ui, bot.avatar, 68.0, None);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.strong(tr("Bot name"));
+                            ui.add(egui::TextEdit::singleline(&mut bot.name).hint_text(tr("New bot"))
+                                .desired_width(f32::INFINITY).char_limit(64));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let cols = if ui.available_width() >= 440.0 { 10 } else { 5 };
+                    let size = ((ui.available_width() + 10.0) / cols as f32 - 10.0).floor().clamp(24.0, 54.0);
+                    for row in 0..20 / cols {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for i in row * cols..(row + 1) * cols {
+                                if bot_avatar(ui, i, size, Some(bot.avatar == i)).clicked() {
+                                    bot.avatar = i;
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.columns(2, |columns| {
+                        let ui = &mut columns[0];
+                        ui.strong(tr("Default agent"));
+                        let title = |c: &Connection| if c.agent.is_empty() || c.agent == c.name {
+                            c.name.clone()
+                        } else { format!("{} · {}", c.name, c.agent) };
+                        let previous = bot.connection.clone();
+                        let current = previous.as_deref().and_then(|id| state.connection(id));
+                        let default = tr("Use app default");
+                        egui::ComboBox::from_id_salt("bot_agent").width(ui.available_width())
+                            .selected_text(current.map(title).unwrap_or_else(|| previous.clone().unwrap_or_else(|| default.into())))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut bot.connection, None, default);
+                                for c in &state.connections {
+                                    ui.selectable_value(&mut bot.connection, Some(c.id.clone()), title(c));
+                                }
+                            });
+                        if bot.connection != previous {
+                            bot.model = None;
+                        }
+                        missing = bot.connection.as_deref().is_some_and(|id| state.connection(id).is_none());
+                        let selected = state.selected.as_deref().and_then(|id| state.thread(id));
+                        let models = selected.into_iter().chain(state.threads.iter().rev())
+                            .filter(|t| bot.connection.as_ref().map_or(Some(&t.id) == state.selected.as_ref(),
+                                |id| t.remote.is_none() && *id == t.connection))
+                            .find_map(|t| t.choices.get(ChoiceKind::Model));
+                        let ui = &mut columns[1];
+                        ui.strong(tr("Model"));
+                        let follow = tr("Use conversation model");
+                        let label = bot.model.as_deref().map(|id| {
+                            models.and_then(|c| c.options.iter().find(|o| o.value == id))
+                                .map_or(id, |o| o.name.as_str())
+                        }).unwrap_or(follow);
+                        egui::ComboBox::from_id_salt("bot_model").width(ui.available_width())
+                            .selected_text(label).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut bot.model, None, follow);
+                                if let Some(c) = models {
+                                    for o in &c.options {
+                                        ui.selectable_value(&mut bot.model, Some(o.value.clone()), &o.name);
+                                    }
+                                }
+                            });
+                        if models.is_none_or(|c| c.options.is_empty()) {
+                            ui.weak(tr("Connect to a conversation to load available models."));
+                        } else if bot.model.as_ref().is_some_and(|id| !models.unwrap().options.iter().any(|o| &o.value == id)) {
+                            ui.weak(tr("Bot model unavailable in this conversation."));
+                        }
+                    });
+                    ui.weak(if missing { tr("Select another agent. This connection was removed.") }
+                        else { tr("Applies to new chats. Existing chats keep their agent.") });
+                    ui.strong(tr("Role instructions"));
+                    ui.add(egui::TextEdit::multiline(&mut bot.instructions).desired_width(f32::INFINITY).desired_rows(6));
+                });
+
+            }
+            if self.state.bot.profiles.iter().any(|old| !bots.profiles.iter().any(|b| b.id == old.id)) {
+                ui.weak(tr("Chats of deleted bots will move to regular chat."));
+            }
+            let valid = bots.profiles.iter().all(|b| {
+                b.name.trim().is_empty() == b.instructions.trim().is_empty()
+            });
+            if !valid {
+                ui.label(tr("Enter a name and instructions to enable the bot."));
+            }
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save_button = egui::Button::new(RichText::new(tr("Save")).color(egui::Color32::WHITE))
+                    .fill(theme::pal(ui).accent).min_size(egui::vec2(86.0, 32.0));
+                save = ui.add_enabled(valid && !missing, save_button).clicked();
+                cancel = ui.button(tr("Cancel")).clicked();
+            });
+        });
+        if save {
+            let bots = self.bot_editor.take().unwrap().without_empty_drafts();
+            self.save_bot_profiles(bots);
+        } else if cancel || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.bot_editor = None;
+        }
+    }
+
     /// The fixed icon rail switches the left sidebar.
     pub(super) fn activity_bar(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
@@ -75,14 +481,24 @@ impl App {
                 // roomy, so that each icon is easy to hit
                 ui.spacing_mut().item_spacing.y = ACTIVITY_GAP;
                 for (code, icon, label) in [(false, Icon::Chat, "Chat"), (true, Icon::ModeCode, "Code")] {
-                    let active = !self.settings_open && !self.source_sidebar && !self.devices_sidebar && self.state.code_mode == code;
+                    let active = self.bot_editor.is_none() && !self.settings_open && !self.source_sidebar && !self.teams.open && !self.devices_sidebar && self.state.code_mode == code && (code || !self.bot_sidebar && self.state.bot.active().is_none());
                     let response = icons::activity_button(ui, icon, tr(label), active, &p);
                     if response.clicked() {
+                        self.bot_editor = None;
                         self.settings_open = false;
+                        if !code {
+                            if self.state.bot.active().is_some() {
+                                let mut bots = self.state.bot.clone();
+                                bots.enabled = false;
+                                self.switch_bots(bots);
+                            }
+                            self.bot_sidebar = false;
+                        }
                         if active {
                             self.toggle_sidebar();
                         } else {
                             self.source_sidebar = false;
+                            self.teams.open = false;
                             self.devices_sidebar = false;
                             self.state.code_mode = code;
                             if !code {
@@ -102,17 +518,19 @@ impl App {
                     tip.push('\n');
                     tip.push_str(&trf(label, &[&count.to_string()]));
                 }
-                let source_active = !self.settings_open && self.source_sidebar;
+                let source_active = self.bot_editor.is_none() && !self.settings_open && self.source_sidebar;
                 let source = icons::activity_button(ui, Icon::Branch, &tip, source_active, &p);
                 if count > 0 {
                     paint_source_count(ui, source.rect, count, &p);
                 }
                 if source.clicked() {
+                    self.bot_editor = None;
                     self.settings_open = false;
                     if source_active {
                         self.toggle_sidebar();
                     } else {
                         self.source_sidebar = true;
+                        self.teams.open = false;
                         self.devices_sidebar = false;
                         self.show_sidebar();
                         if self.source_open {
@@ -125,13 +543,41 @@ impl App {
                     }
                     ui.ctx().request_repaint();
                 }
+                let bot_view = (self.bot_sidebar || self.state.bot.active().is_some())
+                    && !self.state.code_mode && !self.settings_open && !self.source_sidebar
+                    && !self.teams.open && !self.devices_sidebar;
+                let conversations = icons::activity_button(ui, Icon::Bot, tr("Bot"), bot_view, &p);
+                let unread = self.direct.contacts.iter().map(|c| c.unread).sum::<usize>()
+                    + self.state.threads.iter().filter(|t| t.bot_id.is_some()).map(|t| t.unread_replies).sum::<usize>();
+                if unread > 0 { paint_unread(ui, conversations.rect.shrink(9.), unread); }
+                if conversations.clicked() {
+                    if bot_view && self.bot_editor.is_none() {
+                        self.toggle_sidebar();
+                    } else {
+                        self.bot_editor = None;
+                        self.settings_open = false;
+                        self.source_sidebar = false;
+                        self.teams.open = false;
+                        self.devices_sidebar = false;
+                        self.state.code_mode = false;
+                        self.pane_max = false;
+                        self.code.file_front = false;
+                        self.bot_sidebar = true;
+                        self.show_sidebar();
+                        if self.state.bot.profiles.is_empty() && self.account.session().is_none() {
+                            self.edit_bot(None);
+                        }
+                    }
+                }
                 // the user's other computers
-                let devices_active = !self.settings_open && self.devices_sidebar;
+                let devices_active = self.bot_editor.is_none() && !self.settings_open && self.devices_sidebar;
                 if icons::activity_button(ui, Icon::Monitor, tr("Remote devices"), devices_active, &p).clicked() {
+                    self.bot_editor = None;
                     self.settings_open = false;
                     if devices_active {
                         self.toggle_sidebar();
                     } else {
+                        self.teams.open = false;
                         self.devices_sidebar = true;
                         self.source_sidebar = false;
                         // the conversations of another computer are read as a chat
@@ -140,6 +586,19 @@ impl App {
                         self.dirty = true;
                     }
                     ui.ctx().request_repaint();
+                }
+                let active = self.bot_editor.is_none() && !self.settings_open && self.teams.open;
+                if icons::activity_button(ui, Icon::Team, "团队", active, &p).clicked() {
+                    self.bot_editor = None;
+                    self.settings_open = false;
+                    if active {
+                        self.toggle_sidebar();
+                    } else {
+                        self.devices_sidebar = false;
+                        self.source_sidebar = false;
+                        self.teams.open = true;
+                        self.show_sidebar();
+                    }
                 }
             });
             // from the bottom up: the gear, then the account above it, spaced like the icons above
@@ -156,8 +615,15 @@ impl App {
                         self.open_settings_page("Account");
                     }
                 }
+                if icons::activity_button(ui, Icon::Phone, "手机端", self.mobile.visible, &p).clicked() {
+                    self.mobile.start(self.account.session());
+                }
             });
         });
+        if self.mobile.visible {
+            if !self.remote_ui.prompts.is_empty() { self.mobile = Default::default(); }
+            else { self.mobile.show(ui.ctx(), self.account.session()); }
+        }
     }
 
     pub(super) fn show_sidebar(&mut self) {
@@ -181,7 +647,9 @@ impl App {
         let width = if code { self.code_w } else { self.side_w };
         let min_w = if code { EXPLORER_MIN } else { SIDE_MIN };
         let max_w = (ui.available_width() - CENTER_MIN - pane_w).clamp(min_w + 10.0, 520.0);
-        let panel_id = if self.source_sidebar {
+        let panel_id = if self.teams.open {
+            "team_sidebar"
+        } else if self.source_sidebar {
             "source_sidebar"
         } else if self.devices_sidebar {
             "devices_sidebar"
@@ -202,6 +670,10 @@ impl App {
                     self.source_body(ui);
                     return;
                 }
+                if self.teams.open {
+                    self.teams.show(ui, self.account.session(), &self.state.projects, &self.avatar_tex);
+                    return;
+                }
                 if self.devices_sidebar && !code {
                     self.devices_body(ui, actions, &p);
                     return;
@@ -210,11 +682,15 @@ impl App {
                     self.code_sidebar(ui, &p);
                     return;
                 }
+                if self.bot_sidebar || self.state.bot.active().is_some() {
+                    ui.add_enabled_ui(self.bot_editor.is_none(), |ui| self.bot_list(ui));
+                    return;
+                }
                 let has_connection = self.connection_for_new().is_some();
                 if !has_connection && ui.link(tr("Add a connection to begin")).clicked() {
                     self.open_settings_page("Connections");
                 }
-                self.search_box(ui, &p);
+                self.search_box(ui, &p, tr("Search threads"));
                 ui.add_space(8.0);
                 self.thread_list(ui, actions, &p, has_connection);
             });
@@ -230,8 +706,8 @@ impl App {
     }
 
     /// The thread search box, with a cross that clears it.
-    pub(super) fn search_box(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let search = crate::theme::input_with(ui, egui::TextEdit::singleline(&mut self.draft.search).hint_text(tr("Search threads")).desired_width(f32::INFINITY), Margin { left: 32, right: 28, top: 8, bottom: 8 });
+    pub(super) fn search_box(&mut self, ui: &mut egui::Ui, p: &theme::Palette, hint: &str) {
+        let search = crate::theme::input_with(ui, egui::TextEdit::singleline(&mut self.draft.search).hint_text(hint).desired_width(f32::INFINITY), Margin { left: 32, right: 28, top: 8, bottom: 8 });
         icons::paint(ui.painter(), Icon::Search, egui::Rect::from_center_size(egui::pos2(search.rect.left() + 17.0, search.rect.center().y), egui::vec2(16.0, 16.0)), p.weak);
         if !self.draft.search.is_empty() {
             let x = egui::Rect::from_center_size(egui::pos2(search.rect.right() - 16.0, search.rect.center().y), egui::vec2(20.0, 20.0));
@@ -249,7 +725,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
             let selected_id = self.state.selected.clone();
             // loose chats
-            let (mut fold, add) = section_head(ui, p, "chats", tr("Chats"), tr("New thread"));
+            let (mut fold, add) = section_head(ui, p, "chats", tr("Chats"), Some(tr("New thread")));
             if add {
                 if has_connection {
                     actions.push(Action::NewThreadIn(None));
@@ -258,7 +734,7 @@ impl App {
                     self.open_settings_page("Connections");
                 }
             }
-            let chats: Vec<_> = self.state.threads.iter().filter(|t| thread_matches(&self.state.threads, t, &None, &needle)).rev().collect();
+            let chats: Vec<_> = self.state.threads.iter().filter(|t| self.state.visible_thread(t) && thread_matches(&self.state.threads, t, &None, &needle)).rev().collect();
             fold.show_body_unindented(ui, |ui| {
                 thread_rows(ui, &chats, &self.state, &needle, actions, selected_id.as_deref(), p);
             });
@@ -270,7 +746,7 @@ impl App {
     /// The "Projects" section: a folder row each, its threads underneath.
     fn projects_section(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, needle: &str, selected_id: Option<&str>, has_connection: bool) {
         // projects: a folder row each, its threads underneath
-        let (mut fold, add) = section_head(ui, p, "projects", tr("Projects"), tr("Create project"));
+        let (mut fold, add) = section_head(ui, p, "projects", tr("Projects"), Some(tr("Create project")));
         if add {
             self.adding_project = true;
         }
@@ -279,7 +755,7 @@ impl App {
         fold.show_body_unindented(ui, |ui| {
             for (id, name, pinned) in projects {
                 let pid = Some(id.clone());
-                let threads: Vec<_> = self.state.threads.iter().filter(|t| thread_matches(&self.state.threads, t, &pid, needle)).rev().collect();
+                let threads: Vec<_> = self.state.threads.iter().filter(|t| self.state.visible_thread(t) && thread_matches(&self.state.threads, t, &pid, needle)).rev().collect();
                 if threads.is_empty() && !needle.is_empty() {
                     continue;
                 }
@@ -291,7 +767,7 @@ impl App {
                 }
                 if resp.clicked() {
                     // a project with no conversation has nothing to unfold: it opens the start page instead
-                    if self.state.threads.iter().any(|t| t.project.as_deref() == Some(id.as_str())) {
+                    if self.state.threads.iter().any(|t| self.state.visible_thread(t) && t.project.as_deref() == Some(id.as_str())) {
                         open.toggle(ui);
                     } else {
                         actions.push(Action::StartIn(id.clone()));
@@ -594,12 +1070,22 @@ fn paint_branch(painter: &egui::Painter, x: f32, top: f32, rows: &[egui::Rect], 
     }
 }
 
+/// The mark of the agent a thread talks to. A copy of another device's thread has no connection here: the
+/// device said what the agent is.
+pub(super) fn thread_brand(state: &crate::model::State, t: &crate::model::Thread) -> Option<icons::Brand> {
+    match &t.remote {
+        Some(r) => Some(icons::Brand::detect(&[r.view.agent_kind.as_str(), r.view.agent.as_str()])),
+        None => state.connection(&t.connection).map(|c| icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()])),
+    }
+}
+
 /// One thread's row; `fold` is whether its sub-threads are shown, when it has some. Returns whether the
 /// pointer is over it, where the row is, and whether the fold arrow was clicked.
 fn thread_row(ui: &mut egui::Ui, t: &crate::model::Thread, fold: Option<bool>, state: &crate::model::State, actions: &mut Vec<Action>, selected_id: Option<&str>, p: &theme::Palette) -> (bool, egui::Rect, bool) {
     let selected = selected_id == Some(t.id.as_str());
-    let brand = state.connection(&t.connection).map(|c| icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()]));
-    let (resp, hit) = list_row(ui, selected, &t.title, brand, RowOpts { busy: t.busy || t.connecting, deletable: t.remote.is_none(), fold }, p);
+    let brand = thread_brand(state, t);
+    let title = if t.title.is_empty() { tr("New thread").to_string() } else { t.title.clone() };
+    let (resp, hit) = list_row(ui, selected, &title, brand, RowOpts { busy: t.busy || t.connecting, deletable: t.remote.as_ref().is_none_or(|r| r.view.can_edit), fold }, p);
     // egui keeps the last interaction position for the frame the pointer leaves
     let (hovered, rect) = (resp.hovered() && ui.input(|i| i.pointer.has_pointer()), resp.rect);
     match hit {
@@ -613,10 +1099,35 @@ fn thread_row(ui: &mut egui::Ui, t: &crate::model::Thread, fold: Option<bool>, s
             ui.ctx().copy_text(thread_markdown(t));
             ui.close();
         }
-        if t.remote.is_none() && ui.button(tr("Delete thread")).clicked() {
+        if t.remote.as_ref().is_some_and(|r| r.view.can_edit) && ui.button(tr("Rename")).clicked() {
+            actions.push(Action::RenameRemoteThread(t.id.clone()));
+            ui.close();
+        }
+        if t.remote.as_ref().is_none_or(|r| r.view.can_edit) && ui.button(tr("Delete thread")).clicked() {
             actions.push(Action::DeleteThread(t.id.clone()));
             ui.close();
         }
     });
+    // the bots that took part: a small line each under the thread, with the face, the name and what it did
+    let bots = state.bot_participants(&t.id);
+    if t.bot_id.is_none() && !bots.is_empty() {
+        for (name, avatar, working, id) in bots {
+            let brief = if working { tr("Working…").to_string() } else { state.bot_brief(&t.id, &id) };
+            let line = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.add_space(30.0);
+                ui.add(bot_image(ui, avatar, 14.0).corner_radius(4.0));
+                let ink = if working { p.accent } else { p.text };
+                ui.label(egui::RichText::new(&name).size(11.0).bold().color(ink));
+                if !brief.is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new(brief).size(11.0).color(p.weak.gamma_multiply(0.85))).truncate());
+                }
+            });
+            if working {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            let _ = line;
+        }
+    }
     (hovered, rect, hit == Some(RowHit::Fold))
 }

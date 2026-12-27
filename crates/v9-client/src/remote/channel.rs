@@ -74,12 +74,16 @@ pub struct Channel {
     stage: Stage,
     upgrade: Option<Upgrade>,
     direct: Option<Direct>,
+    pub(crate) direct_peer: Option<std::net::SocketAddr>,
     /// This end sends straight (its last relay frame is out).
     out_direct: bool,
     /// The other end does (its last relay frame has come).
     in_direct: bool,
     held: Vec<Vec<u8>>,
     role: Role,
+    /// When the last direct attempt failed, and how many times it was tried again since.
+    failed_at: Option<std::time::Instant>,
+    retries: u8,
 }
 
 impl Channel {
@@ -96,7 +100,7 @@ impl Channel {
     }
 
     fn new(pipe: Pipe, me: Identity, bound: Bound, stage: Stage, role: Role) -> Channel {
-        Channel { pipe, me, bound, stage, upgrade: None, direct: None, out_direct: false, in_direct: false, held: Vec::new(), role }
+        Channel { pipe, me, bound, stage, upgrade: None, direct: None, direct_peer: None, out_direct: false, in_direct: false, held: Vec::new(), role, failed_at: None, retries: 0 }
     }
 
     /// Lets the two ends try to find a way around the platform once they are connected.
@@ -171,6 +175,7 @@ impl Channel {
             }
         }
         self.poll_direct(&mut events);
+        self.retry_direct();
         events
     }
 
@@ -194,7 +199,8 @@ impl Channel {
                         self.send(&text);
                     }
                 }
-                direct::Event::Up => {
+                direct::Event::Up(peer) => {
+                    self.direct_peer = Some(peer);
                     if !self.out_direct && self.is_ready() {
                         // everything before this goes through the platform, everything after it straight
                         self.pipe.send(SWITCH.to_vec());
@@ -224,9 +230,25 @@ impl Channel {
                 direct::Event::Down(_) | direct::Event::Failed(_) => {
                     if !self.out_direct && !self.in_direct {
                         self.direct = None;
+                        self.failed_at = Some(std::time::Instant::now());
                     }
                 }
             }
+        }
+    }
+
+    /// A first try can fail for a passing reason (the other device was busy, a network permission was
+    /// still being asked, the NAT was not open yet): the controlling end tries again after 10, 20, 40
+    /// and 80 seconds, so the link does not stay on the platform until someone reconnects by hand.
+    fn retry_direct(&mut self) {
+        let Some(failed) = self.failed_at else { return };
+        if self.direct.is_some() || self.out_direct || self.in_direct || !self.is_ready() || self.role != Role::Controller || self.retries >= 4 {
+            return;
+        }
+        if failed.elapsed() >= std::time::Duration::from_secs(10 << self.retries) {
+            self.retries += 1;
+            self.failed_at = None;
+            self.start_direct();
         }
     }
 

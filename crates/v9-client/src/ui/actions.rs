@@ -13,7 +13,7 @@ impl App {
             Action::StartIn(project) => {
                 // the start page, its box ready, the project chosen; its agent is started behind it
                 self.draft.new_project = Some(project.clone());
-                match self.state.threads.iter().find(|t| t.start).map(|t| t.id.clone()) {
+                match self.state.threads.iter().find(|t| t.start && self.state.visible_thread(t)).map(|t| t.id.clone()) {
                     Some(id) => {
                         self.state.selected = Some(id.clone());
                         self.set_target(&id, Some(Some(project)), None);
@@ -39,6 +39,19 @@ impl App {
             }
             Action::RemoveProject(id) => self.on_remove_project(&id),
             Action::Select(id) => {
+                self.direct.select(None);
+                if let Some(t) = self.state.thread(&id).filter(|t| !self.state.visible_thread(t)) {
+                    let mut bots = self.state.bot.clone();
+                    if let Some(owner) = &t.bot_id {
+                        let Some(index) = bots.profiles.iter().position(|b| &b.id == owner) else { return };
+                        bots.selected = index;
+                        bots.enabled = true;
+                        if bots.active().is_none() { return; }
+                    } else {
+                        bots.enabled = false;
+                    }
+                    self.switch_bots(bots);
+                }
                 if self.source_sidebar {
                     self.scm.clear_selection();
                 }
@@ -50,7 +63,14 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Action::DeleteThread(id) => self.on_delete_thread(id),
+            Action::RenameRemoteThread(id) => self.edit_remote_thread(id, false),
+            Action::DeleteThread(id) => {
+                if self.state.thread(&id).is_some_and(|t| t.remote.is_some()) {
+                    self.edit_remote_thread(id, true);
+                } else {
+                    self.on_delete_thread(id);
+                }
+            }
             Action::Stop(thread) => {
                 self.backend.send(Cmd::Cancel { thread: thread.clone() });
                 self.live_questions.remove(&thread);
@@ -157,6 +177,7 @@ impl App {
             self.draft.images.clear();
             self.settings_open = false;
             self.source_sidebar = false;
+            self.teams.open = false;
             self.devices_sidebar = false;
             self.state.code_mode = false;
             self.code.file_front = false;
@@ -246,15 +267,11 @@ impl App {
         if let Some(ids) = self.permission_notices.get_mut(&thread) {
             ids.retain(|id| id != &req);
         }
-        if let Some(t) = self.state.thread_mut(&thread) {
-            for i in &mut t.items {
-                if let Item::Permission { req: r, answer, .. } = i {
-                    if *r == req {
-                        *answer = Some(label.clone());
-                    }
-                }
-            }
-        }
+        let Some(t) = self.state.thread_mut(&thread) else { return };
+        let Some(Item::Permission { answer, .. }) = t.items.iter_mut().rev()
+            .find(|i| matches!(i, Item::Permission { req: r, .. } if r == &req)) else { return };
+        if answer.is_some() { return; }
+        *answer = Some(label);
         self.backend.send(Cmd::Answer { thread, req, option });
     }
 
@@ -313,8 +330,22 @@ impl App {
                     "view": if self.state.code_mode { "code" } else { "chat" },
                     "message_box": self.draft.text,
                     "agents": self.state.connections.iter().map(|c| json!({"name": c.name, "agent": c.agent})).collect::<Vec<_>>(),
-                    "threads": self.state.threads.iter().take(40).map(|t| json!({"id": t.id, "title": t.title, "project": t.project})).collect::<Vec<_>>(),
+                    "threads": self.state.threads.iter().filter(|t| self.state.visible_thread(t)).take(40).map(|t| json!({"id": t.id, "title": t.title, "project": t.project})).collect::<Vec<_>>(),
                 }))
+            }
+            "read_quota" => {
+                let connections = self.state.connections.iter().map(|connection| {
+                    let usage = self.agent_usage.entry(connection.id.clone()).or_default();
+                    usage.use_link(&connection.link());
+                    let live = usage.windows();
+                    let windows = live.unwrap_or_else(|| self.state.limits.iter()
+                        .find(|(id, _)| id == &connection.id)
+                        .map_or(&[], |(_, windows)| windows.as_slice()));
+                    json!({"id": connection.id, "name": connection.name,
+                        "source": if live.is_some() { "snapshot" } else if windows.is_empty() { "unavailable" } else { "last_reported" },
+                        "windows": windows})
+                }).collect::<Vec<_>>();
+                Ok(json!({"connections": connections}))
             }
             "open_pane" => {
                 self.show_tab(pane(args)?);
@@ -329,7 +360,7 @@ impl App {
             }
             "select_thread" => {
                 let id = args["id"].as_str().ok_or("\"id\" is required")?.to_string();
-                if self.state.thread(&id).is_none() {
+                if self.state.thread(&id).is_none_or(|t| !self.state.visible_thread(t)) {
                     return Err(format!("no thread {id}: see op \"state\" for the ids"));
                 }
                 if let Some(pr) = self.state.thread(&id).and_then(|t| t.project.clone()).filter(|p| self.state.project(p).is_some()) {
@@ -402,6 +433,119 @@ impl App {
                 self.save_soon(true);
                 Ok(json!({"id": id, "busy": true, "note": "working; read it with thread_status"}))
             }
+            "list_projects" => Ok(json!(self.state.projects.iter().map(|p| json!({"id": p.id, "name": p.name, "path": p.path})).collect::<Vec<_>>())),
+            "list_threads" => {
+                let project = args["project"].as_str().map(str::trim).filter(|p| !p.is_empty());
+                // a project by id or by name
+                let project = match project {
+                    Some(want) => Some(self.state.projects.iter().find(|p| p.id == want).or_else(|| self.state.projects.iter().find(|p| p.name.eq_ignore_ascii_case(want))).map(|p| p.id.clone()).ok_or_else(|| format!("no project {want:?}: see list_projects"))?),
+                    None => None,
+                };
+                let limit = args["limit"].as_u64().unwrap_or(40).min(100) as usize;
+                Ok(json!(self.state.threads.iter().rev().filter(|t| !t.start && t.parent.is_none() && project.as_deref().is_none_or(|p| t.project.as_deref() == Some(p))).take(limit)
+                    .map(|t| thread_summary(t)).collect::<Vec<_>>()))
+            }
+            "read_thread" => {
+                let id = args["id"].as_str().ok_or("\"id\" is required")?;
+                let limit = args["limit"].as_u64().unwrap_or(20).min(100) as usize;
+                let t = self.state.thread(id).ok_or_else(|| format!("no thread {id}: see list_threads"))?;
+                let mut rows: Vec<serde_json::Value> = t.items.iter().filter_map(|i| match i {
+                    crate::model::Item::User(x) => Some(match crate::runtime::attachments::bot_of(x) { Some((bot, said)) => json!({"from": "bot", "bot": bot, "text": said}), None => json!({"from": "user", "text": x}) }),
+                    crate::model::Item::Agent(x) => Some(json!({"from": "agent", "text": x})),
+                    _ => None,
+                }).collect();
+                let skip = rows.len().saturating_sub(limit);
+                rows.drain(..skip);
+                for r in &mut rows {
+                    if let Some(x) = r["text"].as_str().filter(|x| x.chars().count() > MAX_REPLY_CHARS) {
+                        r["text"] = json!(x.chars().take(MAX_REPLY_CHARS).collect::<String>() + "… (cut)");
+                    }
+                }
+                Ok(json!({"id": t.id, "title": t.title, "project": t.project, "busy": t.busy || t.connecting, "messages": rows}))
+            }
+            "send_message" => {
+                let text = args["text"].as_str().map(str::trim).filter(|p| !p.is_empty()).ok_or("\"text\" is required")?;
+                let id = match args["id"].as_str().map(str::trim).filter(|i| !i.is_empty()) {
+                    Some(id) => {
+                        if id == thread {
+                            return Err("this is the conversation you are in: just answer here".into());
+                        }
+                        let t = self.state.thread(id).ok_or_else(|| format!("no thread {id}: see list_threads"))?;
+                        if t.busy || t.connecting {
+                            return Err("that conversation is busy: try again when it has answered".into());
+                        }
+                        id.to_string()
+                    }
+                    None => {
+                        let want = args["project"].as_str().map(str::trim).filter(|p| !p.is_empty()).ok_or("give \"id\" of a conversation, or \"project\" (its id or name) to write in that project")?;
+                        // by id, else by name
+                        let project = self.state.projects.iter().find(|p| p.id == want).or_else(|| self.state.projects.iter().find(|p| p.name.eq_ignore_ascii_case(want)))
+                            .map(|p| p.id.clone()).ok_or_else(|| format!("no project {want:?}: see list_projects"))?;
+                        // a project with conversations: the sender picks the one that fits the task (or asks for a new one)
+                        let existing: Vec<serde_json::Value> = if args["new"].as_bool().unwrap_or(false) { Vec::new() } else {
+                            self.state.threads.iter().rev().filter(|t| t.project.as_deref() == Some(project.as_str()) && t.bot_id.is_none() && t.parent.is_none()
+                                && !t.start && t.remote.is_none() && t.id != thread).take(30).map(|t| thread_summary(t)).collect()
+                        };
+                        if !existing.is_empty() {
+                            return Err(format!("this project already has conversations. Choose the one whose topic fits the task best and send again with its \"id\" (a \"busy\" one is answering: wait for it, or choose another); if none fits, send again with \"new\": true. Conversations, newest first: {}", serde_json::Value::Array(existing)));
+                        }
+                        {
+                            {
+                                let connection = match args["agent"].as_str().map(str::trim).filter(|a| !a.is_empty()) {
+                                    Some(want) => self.state.connections.iter().find(|c| c.id == want || c.name.eq_ignore_ascii_case(want)).map(|c| c.id.clone()).ok_or_else(|| format!("no agent {want:?}"))?,
+                                    None => self.state.thread(thread).map(|t| t.connection.clone()).ok_or("this thread does not exist")?,
+                                };
+                                let keep = self.state.selected.clone();
+                                let id = self.state.new_thread(&connection, Some(&project));
+                                if let Some(t) = self.state.thread_mut(&id) {
+                                    t.bot_id = None;
+                                }
+                                self.state.selected = keep;
+                                id
+                            }
+                        }
+                    }
+                };
+                let (d_text, images, files, snippets) = (std::mem::take(&mut self.draft.text), std::mem::take(&mut self.draft.images), std::mem::take(&mut self.draft.files), std::mem::take(&mut self.draft.snippets));
+                self.draft.text = text.to_string();
+                // the conversation records who wrote it
+                self.speaking_bot = self.state.thread_bot(thread).map(|b| b.name.trim().to_string());
+                self.send(&id);
+                self.speaking_bot = None;
+                (self.draft.text, self.draft.images, self.draft.files, self.draft.snippets) = (d_text, images, files, snippets);
+                self.dirty = true;
+                self.save_soon(true);
+                Ok(json!({"id": id, "note": "sent; read the answer later with read_thread"}))
+            }
+            "team_overview" => Ok(self.teams.agent_overview()),
+            "read_issue" => self.teams.agent_issue(args["id"].as_u64().ok_or("\"id\" is required")?),
+            "comment_issue" => {
+                let id = args["id"].as_u64().ok_or("\"id\" is required")?;
+                let body = args["body"].as_str().ok_or("\"body\" is required")?;
+                let session = self.account.session();
+                self.teams.agent_comment(session, id, body)
+            }
+            "dm_contacts" => Ok(self.direct.agent_contacts()),
+            "dm_read" => self.direct.agent_read(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["limit"].as_u64().unwrap_or(20).min(100) as usize),
+            "dm_send" => self.direct.agent_send(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["text"].as_str().ok_or("\"text\" is required")?),
+            "post_reply" => {
+                let id = args["id"].as_str().ok_or("\"id\" is required")?;
+                let text = args["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("\"text\" is required")?;
+                if id == thread {
+                    return Err("this is your own conversation: just answer here".into());
+                }
+                let name = self.state.thread_bot(thread).map(|b| b.name.trim().to_string()).unwrap_or_else(|| "Agent".into());
+                let t = self.state.thread_mut(id).ok_or_else(|| format!("no thread {id}: see list_threads"))?;
+                if t.busy || t.connecting {
+                    return Err("that conversation is busy: try again when it has answered".into());
+                }
+                // the name is put in front; one the bot wrote itself is not said twice
+                let text = text.trim_start().strip_prefix(&format!("**{name}**")).map(str::trim_start).filter(|t| !t.is_empty()).unwrap_or(text);
+                t.items.push(crate::model::Item::Agent(format!("**{name}**\n\n{text}")));
+                self.dirty = true;
+                self.save_soon(true);
+                Ok(json!({"posted": id}))
+            }
             "thread_status" => {
                 let id = args["id"].as_str().ok_or("\"id\" is required")?;
                 let t = self.state.children_of(thread).find(|t| t.id == id).ok_or_else(|| format!("no sub-thread {id} of this thread"))?;
@@ -413,6 +557,20 @@ impl App {
             other => Err(format!("unknown operation {other:?}")),
         }
     }
+}
+
+/// A conversation as an agent chooses among them: what it is about (title, how it began, the last thing said)
+/// and whether it is answering now.
+fn thread_summary(t: &crate::model::Thread) -> serde_json::Value {
+    use crate::model::Item;
+    let line = |s: &str| -> String {
+        let plain = crate::runtime::attachments::display(s);
+        let first = plain.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        if first.chars().count() > 140 { first.chars().take(140).collect::<String>() + "…" } else { first.to_string() }
+    };
+    let first = t.items.iter().find_map(|i| if let Item::User(s) = i { Some(line(s)) } else { None });
+    let last = t.items.iter().rev().find_map(|i| match i { Item::User(s) | Item::Agent(s) => Some(line(s)), _ => None });
+    serde_json::json!({"id": t.id, "title": t.title, "project": t.project, "busy": t.busy || t.connecting, "started_with": first, "last_message": last, "updated": t.last_message_at})
 }
 
 /// How many sub-threads of one thread may work at the same time.

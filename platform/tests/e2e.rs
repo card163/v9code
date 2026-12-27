@@ -57,6 +57,7 @@ async fn start_test_numbers(github: bool, password: bool, sms: Option<(v9_platfo
         trust_proxy: false,
         session_days: 1,
         allow_registration: registration,
+        admins: vec![],
         password_auth: password,
         sms: sms.as_ref().map(|s| s.0.clone()),
         sms_endpoint: sms.map(|s| s.1),
@@ -485,6 +486,22 @@ async fn a_missing_picture_falls_back_to_the_gravatar_of_a_verified_address() {
     assert_eq!(hash.len(), 64);
     assert!(url.contains("d=404"), "an address without a Gravatar answers 404, not a stock picture: {url}");
     assert_eq!(url, v9_platform::util::gravatar_url(&format!("  {}  ", email.to_uppercase())), "case and spaces do not matter");
+
+    use base64::Engine;
+    let endpoint = "/api/me/gravatar";
+    let session = |uid| v9_platform::auth::create_session(&s.st, uid, None);
+    let (token, _) = session(id).await.unwrap();
+    let picture = json!({"url": url, "rgba": base64::engine::general_purpose::STANDARD.encode(vec![42u8; 96 * 96 * 4])});
+    assert_eq!(s.get(endpoint, "invalid").await.0, 401);
+    assert_eq!(s.get(endpoint, &token).await.0, 404);
+    assert_eq!(s.send(reqwest::Method::PUT, endpoint, &token, picture.clone()).await.0, 204);
+    assert_eq!(s.send(reqwest::Method::PUT, endpoint, &token, json!({"url":url,"rgba":"AAAA"})).await.0, 400);
+    let (other_device, _) = session(id).await.unwrap();
+    assert_eq!(s.get(endpoint, &other_device).await, (200, picture.clone()));
+    let other = v9_platform::db::insert_user(&s.st.db, Some(&format!("{}@example.com", uniq())), None, "Other", true, None).await.unwrap();
+    let (other_token, _) = session(other).await.unwrap();
+    assert_eq!(s.get(endpoint, &other_token).await.0, 404);
+    assert_eq!(s.send(reqwest::Method::PUT, endpoint, &other_token, picture).await.0, 400);
 
     // the provider's own picture wins
     let own = Profile { uid: format!("g-{}", uniq()), email: Some(format!("own{}@example.com", uniq())), email_verified: true, name: None, avatar: Some("https://avatars.example/me.png".into()) };
@@ -952,4 +969,469 @@ async fn signed_in_devices_are_told_which_stun_servers_to_use() {
     assert_eq!(r["servers"], json!(["stun.example.test:3478"]));
     let (code, _) = s.get("/api/stun", "v9p_nope").await;
     assert_eq!(code, 401);
+}
+
+#[tokio::test]
+async fn team_workflow() {
+    let Some(s) = start(false).await else { return };
+    let (_, owner, _, _) = signup(&s, "owner").await;
+    let (_, peer, _, _) = signup(&s, "peer").await;
+    let path = "/api/teams";
+    let create = json!({"op":"create","name":"研发","projects":[["p","应用"]]});
+    assert_eq!(s.post(path, Some(&owner), create).await.0, 200);
+    let (_, board) = s.get(path, &owner).await;
+    let team = &board["teams"][0];
+    let project = &board["projects"][0][1];
+    let mut owner_ws = s.ws("/ws/device", &owner).await.unwrap();
+    let mut peer_ws = s.ws("/ws/device", &peer).await.unwrap();
+    assert_eq!(next_json(&mut owner_ws).await["type"], "hello");
+    assert_eq!(next_json(&mut peer_ws).await["type"], "hello");
+    assert_eq!(team[3].as_str().unwrap().len(), 15);
+    let session=v9_platform::auth::authenticate(&s.st,&owner).await.unwrap().session_id;
+    let registration=json!({"provider":"fcm","token":public_key()});
+    assert_eq!(s.post("/api/mobile/push",Some(&owner),registration).await.0,200);
+    let join = json!({"op":"join","invite":team[3]});
+    assert_eq!(s.post(path, Some(&peer), join).await.0, 200, "{board}");
+    let event = next_json(&mut owner_ws).await;
+    assert_eq!(event["type"], "teams.changed");
+    assert_eq!(event["kind"], "join");
+    assert!(event["body"].as_str().unwrap().contains("研发"));
+    let (_, pending) = s.get(path, &peer).await;
+    assert_eq!(pending["teams"], json!([]));
+    let review = json!({"op":"review","team":team[0],"user":pending["me"],"accept":true});
+    assert_eq!(s.post(path, Some(&peer), review.clone()).await.0, 403);
+    let body = format!("@[{}] @[{}]", board["me"], board["me"]);
+    let mut issue = json!({"op":"publish","project":project,"kind":"Bug","title":"修复","body":body,"source":"fix","target":"main"});
+    assert_eq!(s.post(path, Some(&peer), issue.clone()).await.0, 403);
+    assert_eq!(s.post(path, Some(&owner), review).await.0, 200);
+    assert_eq!(next_json(&mut peer_ws).await["kind"], "review");
+    issue["request_id"]=json!(uuid::Uuid::new_v4().to_string());
+    let (first,second)=tokio::join!(s.post(path,Some(&peer),issue.clone()),s.post(path,Some(&peer),issue.clone()));
+    assert_eq!((first.0,second.0),(200,200));
+    assert_ne!(first.1["duplicate"]==true,second.1["duplicate"]==true);
+    let mut conflict=issue.clone();
+    conflict["title"]=json!("changed");
+    assert_eq!(s.post(path,Some(&peer),conflict).await.0,409);
+    issue.as_object_mut().unwrap().remove("request_id");
+    let queued:Vec<String>=sqlx::query_scalar("SELECT kind FROM mobile_outbox WHERE session_id=? ORDER BY id").bind(session).fetch_all(&s.st.db).await.unwrap();
+    assert_eq!(queued,vec!["join","mention"]);
+    issue["kind"] = json!("PR");
+    assert_eq!(s.post(path, Some(&peer), issue).await.0, 200);
+    let (_, result) = s.get(path, &owner).await;
+    assert_eq!(result["posts"][1][8], false, "{result}");
+    assert!(result["posts"][0][8].is_null());
+    let (_, other) = s.get(path, &peer).await;
+    assert!(other["teams"][0][3].is_null());
+    assert!(other["posts"][1][8].is_null());
+    let post = &result["posts"][1][1];
+    let pr = &result["posts"][0][1];
+    let subscribe = |enabled: bool| json!({"op":"subscribe","post":post,"enabled":enabled});
+    let link = |add: bool| json!({"op":"link_pr","post":post,"pr":pr,"add":add});
+    assert_eq!(s.post(path, Some(&peer), subscribe(true)).await.0, 200);
+    assert_eq!(s.post(path, Some(&owner), link(true)).await.0, 200);
+    assert_eq!(s.post(path, Some(&owner), json!({"op":"link_pr","post":post,"pr":post,"add":true})).await.0, 400);
+    let linked = s.get(path, &peer).await.1;
+    assert_eq!(linked["links"], json!([[post,pr]]));
+    assert_eq!(linked["subscriptions"], json!([post]));
+    assert_eq!(s.get(path, &owner).await.1["subscriptions"], json!([]));
+    assert_eq!(s.post(path, Some(&owner), link(false)).await.0, 200);
+    assert_eq!(s.post(path, Some(&peer), subscribe(false)).await.0, 200);
+    let cleared = s.get(path, &peer).await.1;
+    assert_eq!(cleared["links"], json!([]));
+    assert_eq!(cleared["subscriptions"], json!([]));
+    let mut comment = json!({"op":"comment","post":result["posts"][1][1],"body":"  "});
+    assert_eq!(s.post(path, Some(&owner), comment.clone()).await.0, 400);
+    comment["body"] = json!("**收到**");
+    assert_eq!(s.post(path, Some(&owner), comment).await.0, 200);
+    let thread = s.get(path, &peer).await.1;
+    assert_eq!(thread["comments"][0][0], result["posts"][1][1]);
+    assert_eq!(thread["comments"][0][3], "**收到**");
+    let done = json!({"op":"todo","post":result["posts"][1][1],"done":true});
+    assert_ne!(s.post(path, Some(&peer), done.clone()).await.0, 200);
+    assert_eq!(s.post(path, Some(&owner), done).await.0, 200);
+    assert_eq!(s.get(path, &owner).await.1["posts"][1][8], true);
+}
+
+#[tokio::test]
+async fn mobile_pair_is_single_use_and_bound_to_host() {
+    let Some(s) = start(false).await else { return };
+    let (_, token, host, _) = signup(&s, "Desktop").await;
+    let (status, first) = s.post("/api/mobile/pair", Some(&token), json!({})).await;
+    assert_eq!(status, 200);
+    let (_, second) = s.post("/api/mobile/pair", Some(&token), json!({})).await;
+    let scan = |t:&Value| json!({"ticket":t["ticket"]});
+    assert_eq!(s.post("/api/mobile/scan", None, scan(&first)).await.0, 400);
+    let (status, claim)=s.post("/api/mobile/scan",None,scan(&second)).await;
+    assert_eq!(status,200);
+    assert_eq!(s.post("/api/mobile/scan",None,scan(&second)).await.0,400);
+    let body=json!({"claim":claim["claim"],"device":device("phone","Phone")});
+    assert_eq!(s.post("/api/mobile/login",None,body.clone()).await.1["pending"],true);
+    let decision=|a:&str|json!({"action":a,"ticket":second["ticket"]});
+    let path="/api/mobile/decision";
+    assert_eq!(s.post(path,Some(&token),decision("status")).await.1["code"],claim["code"]);
+    let (_,other,_,_)=signup(&s,"Other").await;
+    assert_eq!(s.post(path,Some(&other),decision("approve")).await.0,400);
+    assert_eq!(s.post(path,Some(&token),decision("approve")).await.0,200);
+    let (status, result) = s.post("/api/mobile/login", None, body.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(result["host"], host);
+    assert_eq!(result["device"]["kind"], "web");
+    assert_ne!(result["token"], token);
+    let mobile=result["token"].as_str().unwrap();
+    let push=json!({"provider":"apns","token":"ab".repeat(32)});
+    assert_eq!(s.post("/api/mobile/push",Some(mobile),push.clone()).await.0,200);
+    assert_eq!(s.post("/api/mobile/push",Some(mobile),push).await.0,200);
+    let session=v9_platform::auth::authenticate(&s.st,mobile).await.unwrap().session_id;
+    s.post("/api/auth/logout",Some(mobile),json!({})).await;
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM mobile_push WHERE session_id=?").bind(session).fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(count,0);
+    assert_eq!(s.post("/api/mobile/login", None, body).await.0, 401);
+}
+
+#[tokio::test]
+async fn mobile_pair_cancel_expire_and_race() {
+    let Some(s) = start(false).await else { return };
+    let (_, token, _, _) = signup(&s, "Desktop").await;
+    let session = v9_platform::auth::authenticate(&s.st,&token).await.unwrap().session_id;
+    for mode in ["desktop","phone","expire","race"] {
+        let (_, ticket) = s.post("/api/mobile/pair",Some(&token),json!({})).await;
+        let (_, claim) = s.post("/api/mobile/scan",None,ticket.clone()).await;
+        let action=|a:&str|json!({"ticket":ticket["ticket"],"action":a});
+        let login=json!({"claim":claim["claim"],"device":device("phone","Phone")});
+        match mode {
+            "desktop"=>{s.post("/api/mobile/decision",Some(&token),action("cancel")).await;}
+            "phone"=>{s.post("/api/mobile/cancel",None,claim).await;}
+            "expire"=>{sqlx::query("UPDATE mobile_pairs SET expires_at='2001-01-01' WHERE session_id=?").bind(session).execute(&s.st.db).await.unwrap();}
+            _=>{
+                assert_eq!(s.post("/api/mobile/decision",Some(&token),action("approve")).await.0,200);
+                let (a,b)=tokio::join!(s.post("/api/mobile/login",None,login.clone()),s.post("/api/mobile/login",None,login.clone()));
+                let mut codes=[a.0,b.0];codes.sort();assert_eq!(codes,[200,401]);
+            }
+        }
+        assert_eq!(s.post("/api/mobile/login",None,login).await.0,401);
+    }
+}
+
+#[tokio::test]
+async fn mobile_installation_switches_provider_without_duplicate_delivery() {
+    let Some(s)=start(false).await else{return};
+    let (_,token,_,_)=signup(&s,"Phone").await;
+    let (_,other,_,_)=signup(&s,"Second login").await;
+    let sid=v9_platform::auth::authenticate(&s.st,&token).await.unwrap().session_id;
+    let install=uuid::Uuid::new_v4().to_string();
+    let registration=|provider:&str|json!({"installation":install,"provider":provider,"token":public_key()});
+    let path="/api/mobile/push";
+    assert_eq!(s.post(path,Some(&token),registration("fcm")).await.0,200);
+    sqlx::query("INSERT INTO mobile_outbox(session_id,kind,available,expires) VALUES(?,'mention',UTC_TIMESTAMP(),DATE_ADD(UTC_TIMESTAMP(),INTERVAL 15 MINUTE))")
+        .bind(sid).execute(&s.st.db).await.unwrap();
+    let emas=registration("emas");
+    for _ in 0..2 {assert_eq!(s.post(path,Some(&token),emas.clone()).await.0,200);}
+    let channels:Vec<String>=sqlx::query_scalar("SELECT p.provider FROM mobile_push p JOIN mobile_outbox q ON q.session_id=p.session_id WHERE p.session_id=?")
+        .bind(sid).fetch_all(&s.st.db).await.unwrap();
+    assert_eq!(channels,["emas"]);
+    let mut malformed=emas.clone();malformed["token"]=json!("a_device,another_device");
+    assert_eq!(s.post(path,Some(&token),malformed).await.0,400);
+    assert_eq!(s.post(path,Some(&other),registration("fcm")).await.0,200);
+    let old:i64=sqlx::query_scalar("SELECT COUNT(*) FROM mobile_push WHERE session_id=?").bind(sid).fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(old,0);
+    let queued:i64=sqlx::query_scalar("SELECT COUNT(*) FROM mobile_outbox WHERE session_id=?").bind(sid).fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(queued,0);
+}
+
+/// A proxy that echoes every text frame as `echo:<text>` and reports the query string it was opened with.
+async fn fake_proxy() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let cb = |req: &Request, resp: Response| {
+                    let _ = tx.send(req.uri().query().unwrap_or("").to_string());
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(sock, cb).await else { return };
+                while let Some(Ok(m)) = ws.next().await {
+                    if let Message::Text(t) = m {
+                        let _ = ws.send(Message::text(format!("echo:{t}"))).await;
+                    }
+                }
+            });
+        }
+    });
+    (addr, rx)
+}
+
+#[tokio::test]
+async fn users_reach_platform_connections_only_through_the_platform_and_never_see_the_token() {
+    let Some(s) = start(false).await else { return };
+    let (admin_email, admin, _, _) = signup(&s, "Admin Box").await;
+    let (_, user, _, _) = signup(&s, "User Box").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE email = ?").bind(&admin_email).execute(&s.st.db).await.unwrap();
+
+    // only administrators manage connections
+    let (proxy, mut seen) = fake_proxy().await;
+    let body = json!({ "name": "Shared", "address": proxy, "token": "proxy-secret-token", "agent": "" });
+    assert_eq!(s.post("/api/admin/presets", Some(&user), body.clone()).await.0, 403);
+    assert_eq!(s.get("/api/admin/users", &user).await.0, 403);
+    assert_eq!(s.post("/api/admin/presets", Some(&admin), json!({ "name": "x", "address": "http://nope", "token": "t" })).await.0, 400);
+    let (code, made) = s.post("/api/admin/presets", Some(&admin), body).await;
+    assert_eq!(code, 200, "{made}");
+    let id = made["id"].as_u64().unwrap();
+
+    // a connection nobody gave the user is neither listed nor reachable
+    let uid = s.get("/api/me", &user).await.1["user"]["id"].as_u64().unwrap();
+    assert_eq!(s.get("/api/presets", &user).await.1["presets"].as_array().unwrap().len(), 0);
+    assert!(s.ws(&format!("/ws/preset/{id}"), &user).await.is_err(), "not given: not reachable");
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{uid}"), &admin, json!({ "presets": [id] })).await.0, 200);
+
+    // what a user is told: a name, no address, no token
+    let (code, list) = s.get("/api/presets", &user).await;
+    assert_eq!(code, 200);
+    assert_eq!(list["presets"][0]["name"], "Shared");
+    assert!(!list.to_string().contains("proxy-secret-token") && !list.to_string().contains(&proxy), "{list}");
+    // not even the administrator is given the token back
+    let (_, admin_list) = s.get("/api/admin/presets", &admin).await;
+    assert!(!admin_list.to_string().contains("proxy-secret-token"), "{admin_list}");
+
+    // through the platform, with the user's own token as the client sends it (path with a slash, token in the query)
+    let url = format!("ws://{}/ws/preset/{id}/?token={user}&agent=Claude&depth=1", s.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    ws.send(Message::text("hi")).await.unwrap();
+    assert_eq!(next_json_text(&mut ws).await, "echo:hi");
+    let query = seen.recv().await.unwrap();
+    assert!(query.contains("token=proxy-secret-token"), "the platform adds the proxy's token: {query}");
+    assert!(!query.contains(&user), "the user's own token is not passed on: {query}");
+    assert!(query.contains("agent=Claude") && query.contains("depth=1"), "{query}");
+    drop(ws);
+
+    // an agent the administrator fixed wins over the client's
+    s.send(reqwest::Method::PATCH, &format!("/api/admin/presets/{id}"), &admin, json!({ "agent": "Fixed" })).await;
+    let mut ws = s.ws(&format!("/ws/preset/{id}?agent=Other"), &user).await.unwrap();
+    ws.send(Message::text("again")).await.unwrap();
+    assert_eq!(next_json_text(&mut ws).await, "echo:again");
+    assert!(seen.recv().await.unwrap().contains("agent=Fixed"));
+    drop(ws);
+
+    // nobody without a sign-in, nothing that is switched off
+    assert!(tokio_tungstenite::connect_async(format!("ws://{}/ws/preset/{id}/?token=v9p_nope", s.addr)).await.is_err());
+    s.send(reqwest::Method::PATCH, &format!("/api/admin/presets/{id}"), &admin, json!({ "enabled": false })).await;
+    assert!(s.ws(&format!("/ws/preset/{id}"), &user).await.is_err(), "a disabled connection is gone for users");
+    // (other tests share the database, so look only for this one)
+    let (_, list) = s.get("/api/presets", &user).await;
+    assert!(!list["presets"].as_array().unwrap().iter().any(|p| p["id"].as_u64() == Some(id)), "{list}");
+}
+
+#[tokio::test]
+async fn administrators_cannot_lock_the_platform_out_and_a_disabled_user_is_signed_out() {
+    let Some(s) = start(false).await else { return };
+    let (admin_email, admin, _, _) = signup(&s, "Admin Box").await;
+    let (_, user, _, _) = signup(&s, "User Box").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE email = ?").bind(&admin_email).execute(&s.st.db).await.unwrap();
+    let (_, me) = s.get("/api/me", &admin).await;
+    let my_id = me["user"]["id"].as_u64().unwrap();
+    assert_eq!(me["user"]["role"], "admin");
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{my_id}"), &admin, json!({ "role": "user" })).await.0, 409);
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{my_id}"), &admin, json!({ "disabled": true })).await.0, 409);
+
+    let (_, other) = s.get("/api/me", &user).await;
+    let other_id = other["user"]["id"].as_u64().unwrap();
+    assert_eq!(other["user"]["role"], "user");
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{other_id}"), &admin, json!({ "disabled": true })).await.0, 200);
+    assert_eq!(s.get("/api/me", &user).await.0, 401, "the sessions of a disabled user are gone");
+    let (code, _) = s.post("/api/auth/login", None, json!({ "email": other["user"]["email"], "password": "correct horse", "device": device("x", "again") })).await;
+    assert_eq!(code, 403);
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{other_id}"), &admin, json!({ "disabled": false, "role": "admin" })).await.0, 200);
+    assert_eq!(s.post("/api/auth/login", None, json!({ "email": other["user"]["email"], "password": "correct horse", "device": device("y", "back") })).await.0, 200);
+}
+
+async fn next_json_text(ws: &mut Ws) -> String {
+    match next_frame(ws).await {
+        Some(Message::Text(t)) => t.to_string(),
+        other => panic!("expected a text frame, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn disabling_a_user_cuts_the_connections_they_have_open_to_platform_proxies() {
+    let Some(s) = start(false).await else { return };
+    let (admin_email, admin, _, _) = signup(&s, "Admin Box").await;
+    let (_, user, _, _) = signup(&s, "User Box").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE email = ?").bind(&admin_email).execute(&s.st.db).await.unwrap();
+    let uid = s.get("/api/me", &user).await.1["user"]["id"].as_u64().unwrap();
+    let (proxy, _seen) = fake_proxy().await;
+    let (_, made) = s.post("/api/admin/presets", Some(&admin), json!({ "name": "Shared", "address": proxy, "token": "t0k" })).await;
+    let id = made["id"].as_u64().unwrap();
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{uid}"), &admin, json!({ "presets": [id] })).await.0, 200);
+
+    let mut ws = s.ws(&format!("/ws/preset/{id}"), &user).await.unwrap();
+    ws.send(Message::text("hi")).await.unwrap();
+    assert_eq!(next_json_text(&mut ws).await, "echo:hi");
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{uid}"), &admin, json!({ "disabled": true })).await.0, 200);
+    assert!(next_frame(&mut ws).await.is_none(), "the open connection is closed at once");
+}
+
+#[tokio::test]
+async fn an_administrator_sets_which_models_and_efforts_a_user_may_pick() {
+    let Some(s) = start(false).await else { return };
+    let (admin_email, admin, _, _) = signup(&s, "Admin Box").await;
+    let (_, user, _, _) = signup(&s, "User Box").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE email = ?").bind(&admin_email).execute(&s.st.db).await.unwrap();
+    let (_, me) = s.get("/api/me", &user).await;
+    let uid = me["user"]["id"].as_u64().unwrap();
+    assert_eq!(me["user"]["allowed_efforts"], json!([]), "no limit by default");
+    assert!(me["user"].get("allowed_models").is_none(), "models are not limited");
+
+    // the user's open client is told to read its profile again
+    let mut control = s.ws("/ws/device", &user).await.unwrap();
+    let _hello = next_json(&mut control).await;
+
+    let path = format!("/api/admin/users/{uid}");
+    assert_eq!(s.send(reqwest::Method::PATCH, &path, &user, json!({ "allowed_efforts": ["low"] })).await.0, 403, "users cannot set their own limits");
+    let body = json!({ "allowed_efforts": ["  low ", "Low", "", "medium"] });
+    assert_eq!(s.send(reqwest::Method::PATCH, &path, &admin, body).await.0, 200);
+    assert_eq!(next_json(&mut control).await["type"], "me.changed");
+
+    let (_, me) = s.get("/api/me", &user).await;
+    assert_eq!(me["user"]["allowed_efforts"], json!(["low", "medium"]), "trimmed, no duplicates, no blanks");
+    let (_, list) = s.get(&format!("/api/admin/users?q={uid}"), &admin).await;
+    let row = list["users"].as_array().unwrap().iter().find(|u| u["id"].as_u64() == Some(uid)).unwrap();
+    assert_eq!(row["allowed_efforts"], json!(["low", "medium"]));
+
+    // an empty list removes the limit
+    assert_eq!(s.send(reqwest::Method::PATCH, &path, &admin, json!({ "allowed_efforts": [] })).await.0, 200);
+    let (_, me) = s.get("/api/me", &user).await;
+    assert_eq!(me["user"]["allowed_efforts"], json!([]));
+}
+
+#[tokio::test]
+async fn the_user_list_is_paged_and_can_be_searched() {
+    let Some(s) = start(false).await else { return };
+    let (admin_email, admin, _, _) = signup(&s, "Admin Box").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE email = ?").bind(&admin_email).execute(&s.st.db).await.unwrap();
+    // five users whose names share a tag nobody else has
+    let tag = format!("pg{}", uniq());
+    for i in 0..5 {
+        let r = s.post("/api/auth/register", None, json!({ "email": format!("{tag}-{i}@example.com"), "password": "correct horse", "display_name": format!("{tag} user {i}"), "device": device("pg", "Box") })).await;
+        assert_eq!(r.0, 200);
+    }
+    let page = |n: u32, size: u32| format!("/api/admin/users?q={tag}&page={n}&page_size={size}");
+    let (_, p1) = s.get(&page(1, 2), &admin).await;
+    assert_eq!((p1["total"].as_u64(), p1["page"].as_u64(), p1["page_size"].as_u64()), (Some(5), Some(1), Some(2)));
+    assert_eq!(p1["users"].as_array().unwrap().len(), 2);
+    let (_, p3) = s.get(&page(3, 2), &admin).await;
+    assert_eq!(p3["users"].as_array().unwrap().len(), 1, "the last page holds the rest");
+    let (_, p4) = s.get(&page(4, 2), &admin).await;
+    assert_eq!(p4["users"].as_array().unwrap().len(), 0);
+    // no page repeats another, and in order
+    let ids = |v: &Value| v["users"].as_array().unwrap().iter().map(|u| u["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let (_, p2) = s.get(&page(2, 2), &admin).await;
+    let all: Vec<u64> = [ids(&p1), ids(&p2), ids(&p3)].concat();
+    assert_eq!(all.len(), 5);
+    assert!(all.windows(2).all(|w| w[0] < w[1]), "{all:?}");
+    // a search finds by email, by id, and wildcards typed in it are plain characters
+    let (_, one) = s.get(&format!("/api/admin/users?q={tag}-3@"), &admin).await;
+    assert_eq!(one["total"], 1);
+    let (_, by_id) = s.get(&format!("/api/admin/users?q={}", all[0]), &admin).await;
+    assert!(ids(&by_id).contains(&all[0]));
+    let (_, none) = s.get("/api/admin/users?q=%25", &admin).await;
+    assert_eq!(none["total"], 0, "a lone % is not a wildcard");
+    // the size is bounded, and a page below 1 is page 1
+    let (_, big) = s.get("/api/admin/users?page_size=1000&page=0", &admin).await;
+    assert_eq!((big["page"].as_u64(), big["page_size"].as_u64()), (Some(1), Some(100)));
+}
+
+#[tokio::test]
+async fn an_administrator_gives_each_user_the_platform_connections_they_may_use() {
+    let Some(s) = start(false).await else { return };
+    let (admin_email, admin, _, _) = signup(&s, "Admin Box").await;
+    let (_, ann, _, _) = signup(&s, "Ann Box").await;
+    let (_, bob, _, _) = signup(&s, "Bob Box").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE email = ?").bind(&admin_email).execute(&s.st.db).await.unwrap();
+    let ann_id = s.get("/api/me", &ann).await.1["user"]["id"].as_u64().unwrap();
+    let (proxy, _seen) = fake_proxy().await;
+    let mut ids = Vec::new();
+    for name in ["Alpha", "Beta"] {
+        let (_, made) = s.post("/api/admin/presets", Some(&admin), json!({ "name": name, "address": proxy, "token": "t0k" })).await;
+        ids.push(made["id"].as_u64().unwrap());
+    }
+    let (alpha, beta) = (ids[0], ids[1]);
+    let names = |v: &Value| v["presets"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    // nobody has any until the administrator gives them
+    assert!(names(&s.get("/api/presets", &ann).await.1).is_empty());
+    let patch = |id: u64, body: Value| { let (s, admin) = (&s, &admin); async move { s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{id}"), admin, body).await.0 } };
+    // an id that does not exist is refused and changes nothing
+    assert_eq!(patch(ann_id, json!({ "presets": [alpha, 999_999_999] })).await, 400);
+    assert!(names(&s.get("/api/presets", &ann).await.1).is_empty());
+
+    let mut control = s.ws("/ws/device", &ann).await.unwrap();
+    let _hello = next_json(&mut control).await;
+    assert_eq!(patch(ann_id, json!({ "presets": [alpha, beta, alpha] })).await, 200);
+    assert_eq!(next_json(&mut control).await["type"], "presets.changed", "the user's clients read the list again");
+    assert_eq!(names(&s.get("/api/presets", &ann).await.1), ["Alpha", "Beta"]);
+    assert!(names(&s.get("/api/presets", &bob).await.1).is_empty(), "what one user is given is not another's");
+    assert!(s.ws(&format!("/ws/preset/{alpha}"), &bob).await.is_err());
+
+    // the list the administrator reads says who has what
+    let (_, list) = s.get(&format!("/api/admin/users?q={ann_id}"), &admin).await;
+    let row = list["users"].as_array().unwrap().iter().find(|u| u["id"].as_u64() == Some(ann_id)).unwrap();
+    assert_eq!(row["presets"], json!([alpha, beta]));
+
+    // taking one away cuts that connection at once and leaves the other alone
+    let mut on_alpha = s.ws(&format!("/ws/preset/{alpha}"), &ann).await.unwrap();
+    let mut on_beta = s.ws(&format!("/ws/preset/{beta}"), &ann).await.unwrap();
+    on_beta.send(Message::text("x")).await.unwrap();
+    assert_eq!(next_json_text(&mut on_beta).await, "echo:x");
+    assert_eq!(patch(ann_id, json!({ "presets": [beta] })).await, 200);
+    assert!(next_frame(&mut on_alpha).await.is_none(), "the connection that was taken away is closed");
+    on_beta.send(Message::text("y")).await.unwrap();
+    assert_eq!(next_json_text(&mut on_beta).await, "echo:y");
+    assert_eq!(names(&s.get("/api/presets", &ann).await.1), ["Beta"]);
+    assert!(s.ws(&format!("/ws/preset/{alpha}"), &ann).await.is_err());
+
+    // switching a connection off cuts it for everybody who is on it
+    assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/presets/{beta}"), &admin, json!({ "enabled": false })).await.0, 200);
+    assert!(next_frame(&mut on_beta).await.is_none());
+}
+
+#[tokio::test]
+async fn direct_message_workflow() {
+    let Some(s) = start(false).await else {return};
+    let (_,a,aid,_)=signup(&s,"alice").await;
+    let (_,b,bid,dev)=signup(&s,"bob").await;
+    let (_,other,_,_)=signup(&s,"other").await;
+    let teams="/api/teams";
+    assert_eq!(s.post(teams,Some(&a),json!({"op":"create","name":"项目","projects":[["p","应用"]]})).await.0,200);
+    let team=&s.get(teams,&a).await.1["teams"][0];
+    s.post(teams,Some(&b),json!({"op":"join","invite":team[3]})).await;
+    let bob=&s.get(teams,&b).await.1["me"];
+    let path="/api/dm/signal";
+    let offer=json!({"to":bid,"call":uuid::Uuid::new_v4().to_string(),"answer":false,"addrs":["192.168.1.10:51000"],"fp":"a".repeat(64),"token":"b".repeat(64)});
+    assert_eq!(s.post(path,Some(&a),offer.clone()).await.0,403);
+    assert_eq!(s.post(teams,Some(&a),json!({"op":"review","team":team[0],"user":bob,"accept":true})).await.0,200);
+    assert_eq!(s.post(path,Some(&a),offer.clone()).await.0,404);
+    let mut recipient=s.ws("/ws/device",&b).await.unwrap();
+    assert_eq!(next_json(&mut recipient).await["type"],"hello");
+    let (code,roster)=s.get("/api/dm/devices",&a).await;
+    assert_eq!(code,200,"{roster}");
+    assert_eq!(roster["devices"][0],json!([bob,bid,dev["public_key"]]));
+    assert_eq!(s.get("/api/dm/devices",&other).await.1["devices"],json!([]));
+    assert_eq!(s.post(path,Some(&other),offer.clone()).await.0,403);
+    let mut invalid=offer.clone();
+    invalid["text"]=json!("private");
+    assert_ne!(s.post(path,Some(&a),invalid).await.0,200);
+    assert_eq!(s.post("/api/messages",Some(&a),json!({})).await.0,404);
+    assert_eq!(s.post(path,Some(&a),offer.clone()).await.0,200);
+    let signal=next_json(&mut recipient).await;
+    assert_eq!(signal["type"],"dm.signal");
+    assert_eq!(signal["from"],aid);
+    assert_eq!(signal["call"],offer["call"]);
+    assert_eq!(signal["offer"]["fp"],offer["fp"]);
+    assert!(signal.get("text").is_none());
+    assert_eq!(s.post("/api/dm/online",Some(&a),json!({})).await.0,200);
+    assert_eq!(next_json(&mut recipient).await["type"],"dm.sync");
 }

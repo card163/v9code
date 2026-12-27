@@ -164,7 +164,11 @@ pub(super) fn format_elapsed(secs: u64) -> String {
 /// One item of the conversation.
 pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mut Vec<Action>, p: &theme::Palette, col: f32, undone: &std::collections::HashSet<String>) {
     match item {
-        Item::User(t) => user_bubble(ui, t, p, col),
+        Item::User(t) => match crate::runtime::attachments::bot_of(t) {
+            // written by a bot: on the left with its face and name, as its own words are
+            Some((bot, said)) => bot_said(ui, thread, bot, said, p, col),
+            None => user_bubble(ui, thread, t, p, col),
+        },
         Item::Pics(pics) => {
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -207,7 +211,11 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
         }
         Item::Plan(rows) => plan_card(ui, rows, p),
         Item::Notice(t) => {
-            ui.label(RichText::new(tr(t)).small().color(p.bad));
+            // "ℹ " marks a plain note (already in the user's language); every other notice is a problem
+            match t.strip_prefix("ℹ ") {
+                Some(note) => ui.label(RichText::new(note).small().color(p.weak)),
+                None => ui.label(RichText::new(tr(t)).small().color(p.bad)),
+            };
         }
         Item::Changes { checkpoint, files } => changes_card(ui, thread, checkpoint, files, undone.contains(checkpoint), actions, p),
     }
@@ -215,7 +223,7 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
 
 /// The user's message: a bubble that hugs its text at the right edge. The pictures are shown
 /// above it, then a card for each attached file; the "[Image #n]" marks stay in the text but are not drawn.
-fn user_bubble(ui: &mut egui::Ui, text: &str, p: &theme::Palette, col: f32) {
+fn user_bubble(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, col: f32) {
     let files = crate::runtime::attachments::files(text);
     let pieces = crate::runtime::attachments::snippets(text);
     let shown = crate::runtime::attachments::strip(text).lines().filter(|l| !l.starts_with("[Image #")).collect::<Vec<_>>().join("\n");
@@ -226,6 +234,12 @@ fn user_bubble(ui: &mut egui::Ui, text: &str, p: &theme::Palette, col: f32) {
     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         for f in &files {
+            if let Some(name)=f.file_name().and_then(|v|v.to_str()) {
+                if let Some(secs)=crate::voice_note::seconds(name).filter(|_|crate::voice_note::path(thread,name).as_ref()==Some(f)) {
+                    crate::voice_note::bubble(ui,f,secs,p);
+                    continue;
+                }
+            }
             // its type and size, as the agent's files show them; the size is read once
             let size = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(ui_key(("attached-size", f.clone())), || std::fs::metadata(f).ok().map(|m| m.len())));
             let ext = f.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
@@ -277,8 +291,81 @@ fn snippet_chips(ui: &mut egui::Ui, text: &str, pieces: &[crate::runtime::attach
 }
 
 /// The agent's text, then the files and pictures it mentions.
+/// The bots of the window and the one the conversation on screen belongs to, for the faces of their messages.
+#[derive(Clone, Default)]
+pub(super) struct BotFaces {
+    pub all: Vec<(String, u8)>,
+    pub own: Option<String>,
+}
+
+/// "**Name**" at the start of a text, then a line break: the name and the rest.
+fn bold_name(text: &str) -> Option<(&str, &str)> {
+    let (name, rest) = text.trim_start().strip_prefix("**")?.split_once("**")?;
+    let name = name.trim();
+    (!name.is_empty() && !name.contains('\n') && rest.starts_with(['\n', ' '])).then(|| (name, rest.trim_start()))
+}
+
+/// A bot's words, if they are: the conversation's own bot speaking, or a message put in by a bot
+/// (`post_reply`), which starts with its name in bold. Returns the name, the avatar and the text.
+fn bot_voice<'a>(ui: &egui::Ui, text: &'a str) -> Option<(String, u8, &'a str)> {
+    let faces: BotFaces = ui.ctx().data(|d| d.get_temp(ui_key("bot-faces")))?;
+    let face = |name: &str| faces.all.iter().find(|(n, _)| n == name).map(|(_, a)| *a);
+    // the name in bold on a line of its own, as `post_reply` puts it; said twice (the bot wrote it too), it is dropped each time
+    if let Some((name, mut body)) = bold_name(text) {
+        if let Some(a) = face(name) {
+            while let Some((again, rest)) = bold_name(body) {
+                if again != name {
+                    break;
+                }
+                body = rest;
+            }
+            return Some((name.to_string(), a, body));
+        }
+    }
+    let own = faces.own?;
+    face(&own).map(|a| (own, a, text))
+}
+
+/// What a bot put into the conversation as a message: its face and name, and the words in a bubble.
+fn bot_said(ui: &mut egui::Ui, thread: &str, bot: &str, said: &str, p: &theme::Palette, col: f32) {
+    let faces: Option<BotFaces> = ui.ctx().data(|d| d.get_temp(ui_key("bot-faces")));
+    let Some(avatar) = faces.and_then(|f| f.all.iter().find(|(n, _)| n == bot).map(|(_, a)| *a)) else {
+        // a bot that is gone: its words, as anyone's
+        return user_bubble(ui, thread, said, p, col);
+    };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.add(super::sidebar::bot_image(ui, avatar, 36.0).corner_radius(9.0));
+        ui.vertical(|ui| {
+            ui.set_max_width((col - 50.0).max(120.0));
+            ui.label(RichText::new(bot).small().bold().color(p.text));
+            egui::Frame::new().fill(p.side).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                markdown(ui, said);
+            });
+        });
+    });
+}
+
 fn agent_text(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, col: f32) {
     ui.ctx().data_mut(|d| d.insert_temp(ui_key("cur-thread"), thread.to_string()));
+    let Some((name, avatar, body)) = bot_voice(ui, text) else {
+        return agent_body(ui, thread, text, p, col);
+    };
+    // a bot speaks with its face and name, in a bubble
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.add(super::sidebar::bot_image(ui, avatar, 36.0).corner_radius(9.0));
+        ui.vertical(|ui| {
+            ui.set_max_width((col - 50.0).max(120.0));
+            ui.label(RichText::new(&name).small().bold().color(p.text));
+            egui::Frame::new().fill(p.side).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                agent_body(ui, thread, body, p, (col - 90.0).max(100.0));
+            });
+        });
+    });
+}
+
+fn agent_body(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, col: f32) {
     markdown(ui, text);
     let root: Option<std::path::PathBuf> = ui.ctx().data_mut(|d| d.get_temp(ui_key(("root", thread.to_string()))));
     let files = artifacts_of(ui.ctx(), text, root.as_deref());

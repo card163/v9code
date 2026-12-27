@@ -1,0 +1,6 @@
+CREATE TABLE mobile_pairs (
+ session_id BIGINT UNSIGNED PRIMARY KEY,
+ digest BINARY(32) NOT NULL UNIQUE,
+ expires_at DATETIME NOT NULL,
+ FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);

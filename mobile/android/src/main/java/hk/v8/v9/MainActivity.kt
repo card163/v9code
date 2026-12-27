@@ -201,7 +201,13 @@ class MainActivity : Activity() {
         }
     }
     override fun onResume() { super.onResume(); handler.post(ticker) }
-    override fun onPause() { if(pressing) cancelHold();handler.removeCallbacks(ticker); super.onPause() }
+    override fun onPause() {
+        if(pressing) cancelHold()
+        handler.removeCallbacks(ticker)
+        // going to the background: what was said with a platform agent is written down now, not at the next change
+        if(state.optBoolean("signed")) runOp("save")
+        super.onPause()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         showInbox = intent.getStringExtra("screen")=="messages"
@@ -232,7 +238,9 @@ class MainActivity : Activity() {
         // the phone keeps its key between launches, so the computer sees the same device and does not ask again
         runOp("identity","saved" to getSharedPreferences("device",MODE_PRIVATE).getString("key","").orEmpty(),
             // the Android id stays the same across reinstalls (it changes with a factory reset)
-            "seed" to (android.provider.Settings.Secure.getString(contentResolver,android.provider.Settings.Secure.ANDROID_ID).orEmpty()))
+            "seed" to (android.provider.Settings.Secure.getString(contentResolver,android.provider.Settings.Secure.ANDROID_ID).orEmpty()),
+            // the app's private folder (the manifest turns backup off): the conversations with platform agents are kept there
+            "dir" to filesDir.absolutePath)
         runOp("tick")
     }
     override fun onActivityResult(requestCode: Int,resultCode: Int,data: Intent?) {
@@ -345,6 +353,7 @@ class MainActivity : Activity() {
                 },LinearLayout.LayoutParams(0,-2,1f))
                 if(state.str("thread")==t.str("id")) background=surface(mist,12)
                 setOnClickListener {openThread(t.str("id"))}
+                setOnLongClickListener { confirmDelete(t);true }
             })
         }
         search.addTextChangedListener(object:android.text.TextWatcher {
@@ -756,7 +765,17 @@ class MainActivity : Activity() {
                 setTypeface(null,1);background=surface(badge.second,12);setPadding(dp(8),dp(3),dp(8),dp(3))
             }) else addView(label("›",22,muted).apply {setPadding(dp(8),0,dp(4),0)})
             setOnClickListener { openThread(t.str("id")) }
+            setOnLongClickListener { confirmDelete(t);true }
         }
+    }
+    /** Asks before a conversation is deleted for good (on the computer too, when it is one of the computer's). */
+    private fun confirmDelete(t:JSONObject) {
+        menu?.dismiss()
+        val name=t.str("title").ifBlank { "新会话" }
+        android.app.AlertDialog.Builder(this).setTitle("删除这个会话？")
+            .setMessage("「"+name+"」将被永久删除，无法恢复。"+(if(agentMode()) "" else "电脑上的这个会话也会一起删除。"))
+            .setPositiveButton("删除") { _,_ -> runOp("delete_thread","id" to t.str("id")) }
+            .setNegativeButton("取消",null).show()
     }
     private fun markView(names:List<String>,size:Int)=AgentMark(names,dp(size)).apply {
         layoutParams=LinearLayout.LayoutParams(dp(size),dp(size)).apply { marginEnd=dp(8) }
@@ -798,9 +817,7 @@ class MainActivity : Activity() {
         val busy=meta.optBoolean("busy")
         root.row {
             setPadding(dp(4),dp(4),dp(4),0)
-            if(agentMode()) {
-                addView(chip(meta.str("agent").ifBlank { "平台智能体" },listOf(meta.str("agent"),meta.str("agent_kind")),false) {})
-            } else if(agents.isNotEmpty()) {
+            if(agents.isNotEmpty()) {
                 val cur=agents.find { it.str("id")==meta.str("connection") }
                 val name=cur?.str("name")?.ifBlank { null } ?: meta.str("agent").ifBlank { "Agent" }
                 val marks=listOf(cur?.str("name") ?: meta.str("agent"),cur?.str("agent") ?: meta.str("agent_kind"))
@@ -1930,6 +1947,7 @@ class MainActivity : Activity() {
                         if(heading.isNotEmpty()) body.addView(label(heading,13,muted).apply {setTypeface(null,1);setPadding(dp(14),dp(12),dp(14),dp(2))})
                         for(t in group) body.addView(sessionRow(t,tab==0))
                     }
+                    if(threads.isNotEmpty()) body.addView(label("长按会话可以删除",12,muted).apply {gravity=Gravity.CENTER;setPadding(0,dp(14),0,dp(10))})
                 }
             }
             2 -> {
@@ -1973,7 +1991,7 @@ class MainActivity : Activity() {
                     for((value,title) in listOf("computer" to "控制电脑","agent" to "平台智能体")) group.addView(android.widget.RadioButton(this@MainActivity).apply {
                         text=title;textSize=15f;setTextColor(ink)
                         isChecked=(if(agentMode()) "agent" else "computer")==value
-                        setOnClickListener { if((if(agentMode()) "agent" else "computer")!=value){tab=0;project="";runOp("mode","value" to value)} }
+                        setOnClickListener { if((if(agentMode()) "agent" else "computer")!=value){project="";runOp("mode","value" to value)} }
                     },LinearLayout.LayoutParams(0,-2,1f))
                     addView(group)
                 }

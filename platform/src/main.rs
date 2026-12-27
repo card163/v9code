@@ -42,6 +42,7 @@ async fn main() {
     }
 
     cleanup(&state).await;
+    v9_platform::push::start(&state);
     let janitor = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));

@@ -12,12 +12,23 @@ use crate::state::AppState;
 
 const INDEX: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
+const ADMIN: &str = include_str!("../static/admin.html");
+const ADMIN_JS: &str = include_str!("../static/admin.js");
 const GITHUB_SVG: &str = include_str!("../static/brand/github.svg");
 const GOOGLE_SVG: &str = include_str!("../static/brand/google.svg");
 const MAIL_SVG: &str = include_str!("../static/brand/mail.svg");
 
 pub async fn index(State(st): State<AppState>) -> Response {
-    let mut r = Html(INDEX).into_response();
+    page(INDEX, &st)
+}
+
+/// The administration page. Anyone can load it; it asks the platform, which answers administrators only.
+pub async fn admin(State(st): State<AppState>) -> Response {
+    page(ADMIN, &st)
+}
+
+fn page(html: &'static str, st: &AppState) -> Response {
+    let mut r = Html(html).into_response();
     let h = r.headers_mut();
     // the page keeps a WebSocket to the platform (it shows as online and hears of changes); 'self' does not cover ws:// in every browser
     let socket = st.cfg.public_url.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
@@ -32,7 +43,15 @@ pub async fn index(State(st): State<AppState>) -> Response {
 }
 
 pub async fn app_js() -> Response {
-    let mut r = ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS).into_response();
+    script(APP_JS)
+}
+
+pub async fn admin_js() -> Response {
+    script(ADMIN_JS)
+}
+
+fn script(js: &'static str) -> Response {
+    let mut r = ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], js).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     r

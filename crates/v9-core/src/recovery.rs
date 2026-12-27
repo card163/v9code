@@ -13,7 +13,11 @@ use tokio_tungstenite::{
 };
 
 pub const HEADER: &str = "x-v9-stream";
-pub const GRACE: Duration = Duration::from_secs(120);
+/// How long a dropped connection may stay away and still get its session back. A locked or sleeping computer
+/// drops every socket; 2 minutes was less than a coffee break, and the proxy had already ended the agent by then.
+pub const GRACE: Duration = Duration::from_secs(30 * 60);
+/// A heartbeat tick this much later than its 15s: the computer slept in between.
+const SLEEP_GAP: Duration = Duration::from_secs(45);
 const LIMIT: usize = 64 * 1024 * 1024;
 
 pub fn pair() -> (Lines, Lines) {
@@ -78,6 +82,9 @@ impl Replay {
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         ping.tick().await;
         let mut heard = Instant::now();
+        // the wall clock goes on while the computer sleeps, and the monotonic clock may not: a tick that comes
+        // much later than 15s by the wall clock means the computer slept, and its socket is dead
+        let mut last_tick = std::time::SystemTime::now();
         let mut replay = self.pending.front().map_or(self.sent + 1, |(n, _)| *n);
         loop {
             let outgoing = tokio::select! {
@@ -104,6 +111,10 @@ impl Replay {
                     }
                 }
                 _ = ping.tick() => {
+                    let now = std::time::SystemTime::now();
+                    let gap = now.duration_since(last_tick).unwrap_or_default();
+                    last_tick = now;
+                    if gap >= SLEEP_GAP { return true; }
                     if heard.elapsed() >= Duration::from_secs(45) { return true; }
                     Message::Ping(Default::default())
                 }
@@ -133,6 +144,7 @@ impl Replay {
             // 发这一帧用了很久，期间没有读，也就没有听到对方：对方并没有沉默，别让下面的心跳检查把这段时间算成它沉默
             if sent_at.elapsed() > Duration::from_secs(5) {
                 heard = Instant::now();
+                last_tick = std::time::SystemTime::now();
             }
         }
     }

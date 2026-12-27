@@ -24,7 +24,8 @@ SwiftUI 和 Kotlin 分别提供原生界面。共享库直接引用桌面端的 
 
 - 可用的智能体来自 `GET /api/presets`(管理员在平台网页的「系统管理」里分配给每个用户)。分配被收回时,正在进行的对话立即断开,「设置」里的列表在平台通知后自动更新。
 - 推理强度:管理员给用户设了可选范围时,选择器只列允许的;智能体当前用的不在范围内时自动换成第一个允许的。
-- 对话只保存在本次运行里,完全退出后消失。对话开始后不能换智能体,请新建对话。
+- 对话会保存在手机上（应用私有目录，不进系统备份，每个账号一份文件，登出时删除）：切到「控制电脑」再切回、退出应用再登录，之前的对话都在；每个对话最多保留最近 400 条，不保存智能体的思考过程，过长的工具输出会截断。读回来的旧对话没有连接，你再发消息时会自动重新连上智能体，并把之前的内容作为上下文带给它。若那个智能体已不再分配给你，对话仍可查看，换一个智能体就能继续。进入后台时会立即保存一次。
+- 会话内可以换智能体（智能体不在工作时）：之前的内容留在屏幕上，下一条消息会把它们带给新智能体。
 - 这个模式暂不支持图片、语音和听写(两端一致),也不能打开智能体所在机器上的文件。
 
 ## 审批电脑操作
@@ -48,7 +49,7 @@ bash mobile/build.sh aarch64-apple-ios-sim
 bash mobile/build.sh aarch64-apple-ios
 ```
 
-使用 Xcode 打开 ios/V9Mobile.xcodeproj，选择 V9Mobile。最低 iOS 16，支持 Apple Silicon 模拟器。真机安装需设置开发团队与签名。扫码依赖 VisionKit 支持和相机权限。
+使用 Xcode 打开 ios/V9Mobile.xcodeproj，选择 V9Mobile。Xcode 构建时会先自动编译当前 SDK（真机或模拟器）对应的共享库（工程里的「Build the Rust core」脚本阶段，调用 build.sh），改了 `mobile/core` 后直接点运行即可，不用先手动执行 build.sh；cargo 只重编改过的部分。这需要本机装有 rustup 和上面的目标工具链，缺少时构建会报错说明。Xcode 会提示这个阶段每次构建都运行，这是有意的。最低 iOS 16，支持 Apple Silicon 模拟器。真机安装需设置开发团队与签名。扫码依赖 VisionKit 支持和相机权限。
 
 Android 需要 JDK 17、Gradle 8.13、Android SDK 35 和 NDK。设置 ANDROID_HOME，确保与 ANDROID_SDK_ROOT 一致。构建脚本使用 macOS 的 NDK 工具链，目标为 arm64-v8a，最低 Android 8。
 
@@ -57,7 +58,7 @@ bash mobile/build.sh aarch64-linux-android
 gradle -p mobile/android assembleDebug
 ```
 
-修改共享库或桌面加密协议后，需要重新执行相应平台的 build.sh，再构建原生工程。平台兑换集成测试使用独立测试数据库，通过 V9P_TEST_DATABASE_URL 指定，未配置时按仓库惯例跳过。
+修改共享库或桌面加密协议后：iOS 由 Xcode 自动重编；Android 仍需先执行 `bash mobile/build.sh aarch64-linux-android` 再构建原生工程（只重建了一个平台的库会让另一个平台还在用旧核心）。平台兑换集成测试使用独立测试数据库，通过 V9P_TEST_DATABASE_URL 指定，未配置时按仓库惯例跳过。
 
 ## 后台通知接入状态
 

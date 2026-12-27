@@ -118,9 +118,9 @@ impl App {
     /// The chat view's strip of tabs, one for each thread opened (see `State::thread_tabs`): a click shows the
     /// thread, the cross (or a middle click) takes the tab away and leaves the thread. The thread of the
     /// start page, which has no tab yet, is shown as one that cannot be closed.
-    fn thread_tab_strip(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>) {
+    pub(super) fn thread_tab_strip(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>) {
         let selected = self.state.selected.as_deref();
-        let mut shown: Vec<(&crate::model::Thread, bool)> = self.state.thread_tabs.iter().filter_map(|id| self.state.thread(id)).map(|t| (t, true)).collect();
+        let mut shown: Vec<(&crate::model::Thread, bool)> = self.state.thread_tabs.iter().filter_map(|id| self.state.thread(id)).filter(|t| self.state.visible_thread(t)).map(|t| (t, true)).collect();
         if let Some(t) = selected.and_then(|id| self.state.thread(id)).filter(|t| t.start) {
             shown.push((t, false));
         }
@@ -131,7 +131,7 @@ impl App {
         let (offset, max_offset) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(state_id)).unwrap_or((0.0, 0.0));
         let can_left = offset > 1.0;
         let can_right = offset < max_offset - 1.0;
-        let seen: Option<String> = ui.ctx().data(|d| d.get_temp(seen_id));
+        let seen = ui.ctx().data(|d| d.get_temp::<Option<String>>(seen_id)).flatten();
         let reveal = seen.as_deref() != selected;
         ui.ctx().data_mut(|d| d.insert_temp(seen_id, selected.map(str::to_string)));
         let step = 240.0;
@@ -160,6 +160,8 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn thread_tab_scroll(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>, shown: Vec<(&crate::model::Thread, bool)>, selected: Option<&str>, reveal: bool, state_id: egui::Id, pending_id: egui::Id) {
         let font = egui::TextStyle::Body.resolve(ui.style());
+        // This layout contains only the tabs. Accept a vertical wheel as well as horizontal gestures.
+        ui.style_mut().always_scroll_the_only_direction = true;
         let mut area = egui::ScrollArea::horizontal().id_salt("thread_tabs").max_width(ui.available_width()).auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         if let Some(to) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(pending_id)) {
             area = area.horizontal_scroll_offset(to);
@@ -185,7 +187,11 @@ impl App {
                             ui.ctx().copy_text(thread_markdown(t));
                             ui.close();
                         }
-                        if ui.button(tr("Delete thread")).clicked() {
+                        if t.remote.as_ref().is_some_and(|r| r.view.can_edit) && ui.button(tr("Rename")).clicked() {
+                            actions.push(Action::RenameRemoteThread(t.id.clone()));
+                            ui.close();
+                        }
+                        if t.remote.as_ref().is_none_or(|r| r.view.can_edit) && ui.button(tr("Delete thread")).clicked() {
                             actions.push(Action::DeleteThread(t.id.clone()));
                             ui.close();
                         }
@@ -196,7 +202,7 @@ impl App {
                         ui.painter().rect_filled(rect, 8.0, p.bubble);
                     }
                     // the mark of the agent the thread talks to, then its title
-                    let brand = self.state.connection(&t.connection).map(|c| icons::Brand::detect(&[c.agent.as_str(), c.name.as_str()])).unwrap_or(icons::Brand::Other);
+                    let brand = super::sidebar::thread_brand(&self.state, t).unwrap_or(icons::Brand::Other);
                     icons::paint_brand(ui.painter(), brand, egui::pos2(rect.left() + 17.0, rect.center().y), 14.0, p.weak);
                     // the glyphs centred, without the font's extra line spacing
                     let text_center = if galley.mesh_bounds.is_positive() { galley.mesh_bounds.center().y } else { galley.rect.center().y };

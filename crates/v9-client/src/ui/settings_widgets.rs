@@ -109,15 +109,17 @@ pub(super) struct SettingsPage {
     pub(super) group: u8,
 }
 
-pub(super) const SETTINGS_PAGES: [SettingsPage; 10] = [
+pub(super) const SETTINGS_PAGES: [SettingsPage; 12] = [
     SettingsPage { title: "Account", hint: "", icon: Icon::User, group: 0 },
     SettingsPage { title: "Connections", hint: "", icon: Icon::Link, group: 1 },
+    SettingsPage { title: "Self-hosted GitLab", hint: "", icon: Icon::Branch, group: 1 },
     SettingsPage { title: "Usage", hint: "Quota and free resets by agent.", icon: Icon::Diff, group: 1 },
     SettingsPage { title: "Appearance", hint: "", icon: Icon::Palette, group: 2 },
     SettingsPage { title: "Editor", hint: "", icon: Icon::Code, group: 2 },
     SettingsPage { title: "Terminal", hint: "", icon: Icon::Terminal, group: 2 },
     SettingsPage { title: "Agents", hint: "", icon: Icon::Sparkle, group: 2 },
     SettingsPage { title: "Skills", hint: "", icon: Icon::Plug, group: 2 },
+    SettingsPage { title: "Speech recognition", hint: "", icon: Icon::Mic, group: 2 },
     SettingsPage { title: "Language", hint: "", icon: Icon::Translate, group: 2 },
     SettingsPage { title: "About Us", hint: "", icon: Icon::Globe, group: 3 },
 ];

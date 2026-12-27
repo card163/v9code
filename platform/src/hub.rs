@@ -170,6 +170,9 @@ pub struct Hub {
     devices: Mutex<HashMap<String, DeviceConn>>,
     tunnels: Mutex<HashMap<String, Arc<Tunnel>>>,
     next_conn: AtomicU64,
+    /// Open connections to platform proxies, by user.
+    /// user -> relay id -> (the platform connection it carries, how to cut it)
+    preset_relays: Mutex<HashMap<u64, HashMap<u64, (u64, CancellationToken)>>>,
 }
 
 impl Hub {
@@ -238,6 +241,65 @@ impl Hub {
             .collect();
         for id in ids {
             self.send_to(&id, user_id, msg);
+        }
+    }
+
+    /// Registers one more connection of the user to platform connection `preset`. None at the limit; otherwise its
+    /// id and the token that is cancelled when it has to be cut.
+    pub fn preset_relay_acquire(&self, user_id: u64, preset: u64, limit: usize) -> Option<(u64, CancellationToken)> {
+        let mut m = self.preset_relays.lock().unwrap();
+        let mine = m.entry(user_id).or_default();
+        if mine.len() >= limit {
+            return None;
+        }
+        let id = self.next_conn.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = CancellationToken::new();
+        mine.insert(id, (preset, cancel.clone()));
+        Some((id, cancel))
+    }
+
+    pub fn preset_relay_release(&self, user_id: u64, id: u64) {
+        let mut m = self.preset_relays.lock().unwrap();
+        if let Some(mine) = m.get_mut(&user_id) {
+            mine.remove(&id);
+            if mine.is_empty() {
+                m.remove(&user_id);
+            }
+        }
+    }
+
+    /// Closes every connection the user has to a platform proxy.
+    pub fn kick_preset_relays(&self, user_id: u64) {
+        self.kick_user_presets(user_id, &[]);
+    }
+
+    /// Closes the user's connections to platform connections other than `keep`.
+    pub fn kick_user_presets(&self, user_id: u64, keep: &[u64]) {
+        if let Some(mine) = self.preset_relays.lock().unwrap().get(&user_id) {
+            for (preset, cancel) in mine.values() {
+                if !keep.contains(preset) {
+                    cancel.cancel();
+                }
+            }
+        }
+    }
+
+    /// Closes everybody's connections to one platform connection (it was switched off or removed).
+    pub fn kick_preset_all(&self, preset: u64) {
+        for mine in self.preset_relays.lock().unwrap().values() {
+            for (p, cancel) in mine.values() {
+                if *p == preset {
+                    cancel.cancel();
+                }
+            }
+        }
+    }
+
+    /// Sends to every device that is online, whoever it belongs to.
+    pub fn broadcast_all(&self, msg: &serde_json::Value) {
+        let all: Vec<(String, u64)> = self.devices.lock().unwrap().iter().map(|(id, c)| (id.clone(), c.user_id)).collect();
+        for (id, user) in all {
+            self.send_to(&id, user, msg);
         }
     }
 

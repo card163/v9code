@@ -433,6 +433,10 @@ impl App {
     }
 
     pub(super) fn connection_for_new(&self) -> Option<String> {
+        if let Some(id) = self.state.bot.active().and_then(|bot| bot.connection.as_deref()) {
+            // Never silently send a bot's prompt to another agent after a connection is removed.
+            return self.state.connection(id).map(|c| c.id.clone());
+        }
         // the one chosen in this run, else the one used last (also in an earlier run), else the first
         self.draft
             .new_connection
@@ -456,7 +460,7 @@ impl App {
             let (kind, value) = queue.remove(0);
             let Some(c) = self.state.thread(id).and_then(|t| t.choices.get(kind)) else { continue };
             // already so, or no longer offered: nothing to change
-            if c.current == value || !c.options.iter().any(|o| o.value == value) {
+            if c.current == value || !c.options.iter().any(|o| o.value == value) || !self.allows(kind, &c.options, &value) {
                 continue;
             }
             let via = c.via.clone();

@@ -202,6 +202,16 @@ scripts/release.sh --dry-run       # 只检查并显示计划，什么都不改
 
 脚本里用到的 `awk`、`sort -V` 在 macOS 和 Linux 上都有；改脚本后至少跑 `bash -n scripts/release.sh` 和 `scripts/release.sh --dry-run`。
 
+## 10.5 手机端（`mobile/`）：iOS 与 Android 必须同步
+
+手机端分三部分：`mobile/core`（Rust，两端共用：协议、加密、状态）、`mobile/ios`（Swift）、`mobile/android`（Kotlin）。
+
+- **功能一致**：任何手机端功能（新操作、新入口、新状态）必须在 iOS 和 Android 同一次改动里完成；不允许只做一端。确实无法同时完成时，必须在提交说明里写明缺哪一端以及原因，并在 `mobile/README.md` 的“未同步事项”里登记，下一次改动优先补齐。
+- **界面一致**：两端的布局、文案、图标、颜色、交互（点击、长按、菜单项、空状态、错误提示）保持一致。图标和品牌标识（如 Agent 图标）两端用同一套绘制规则，且与桌面端一致。
+- **逻辑放在 core**：协议字段、校验、状态合并、去重、权限判断一律写在 `mobile/core`，两端只负责显示和转发操作；不得在 Swift 或 Kotlin 里各写一份业务判断。
+- **性能**：轮询结果没有变化时不得刷新界面；列表不使用整页重建；不给每条消息开启文字选择（复制用长按菜单）。
+- **验收**：改动后两端都要构建通过（iOS 模拟器 + Android `assembleDebug`），`mobile/core` 测试通过；协议变化时同时升级协议版本号并保证旧版本电脑端仍能使用其余功能。
+
 ## 11. 重构清单（待办）
 
 - [x] `code/editor.rs`：`CodeView::editor` 已按“快捷键 / 路径栏 / 查找替换 / 多光标 / 补全按键 / 状态栏 / 小地图 / 文本区”拆成方法，帧内共享的局部变量收在 `EditorFrame`。`text_area` 约 180 行，其中的 egui 闭包还可以再细分。

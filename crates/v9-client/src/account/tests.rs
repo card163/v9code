@@ -305,6 +305,43 @@ fn a_valid_token_refreshes_the_profile() {
 }
 
 #[test]
+fn gravatar_survives_logout_and_failed_refresh() {
+    let path = scratch("gravatar");
+    let url = "https://www.gravatar.com/avatar/abc?s=192&d=404";
+    let file = gravatar_file(&path, url);
+    let bytes = png(100, 100, [200, 30, 30, 255]);
+    let platform = Fake::start(vec![json_route("PUT /api/me/gravatar", 204, Value::Null)]);
+    load_gravatar(&file, None, &platform.base, "token", url, || Some(bytes.clone()), |_| {});
+    let uploads = platform.requests("PUT /api/me/gravatar");
+    assert_eq!(uploads.len(), 1);
+    let picture: Value = serde_json::from_str(uploads[0].split_once('\n').unwrap().1).unwrap();
+    assert_eq!(picture["url"], url);
+    let remote = Fake::start(vec![json_route("GET /api/me/gravatar", 200, picture)]);
+    let other = gravatar_file(&scratch("second-device"), url);
+    load_gravatar(&other, None, &remote.base, "other-token", url, || None, |a| {
+        assert_eq!(&a.rgba[..4], &[200, 30, 30, 255]);
+    });
+    let restored = decode_avatar(&std::fs::read(other).unwrap()).unwrap();
+    assert_eq!(&restored.rgba[..4], &[200, 30, 30, 255]);
+    assert!(remote.requests("PUT /api/me/gravatar").is_empty());
+    let mut acc = load(&path, "http://127.0.0.1:0");
+    acc.pretend_signed_in("Jack", None);
+    acc.sign_out();
+    assert!(acc.avatar().is_none());
+    assert!(!gravatar_file(&path, "https://www.gravatar.com/avatar/def").exists());
+
+    let shown = std::cell::Cell::new(0);
+    for response in [None, Some(vec![0])] {
+        load_gravatar(&file, None, &remote.base, "token", url, || response, |avatar| {
+            assert_eq!(&avatar.rgba[..4], &[200, 30, 30, 255]);
+            shown.set(shown.get() + 1);
+        });
+    }
+    assert_eq!(shown.get(), 2);
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+}
+
+#[test]
 fn the_avatar_is_downloaded_cut_square_and_then_kept_for_offline_starts() {
     let pictures = Fake::start(vec![Route { request: "GET /pic.png", status: 200, content_type: "image/png", body: png(200, 100, [200, 30, 30, 255]), times: None }]);
     let url = format!("{}/pic.png", pictures.base);
@@ -592,10 +629,27 @@ fn an_older_sign_in_gets_its_key_registered_at_start() {
     assert_eq!(sent["public_key"], acc.identity().public.as_str());
 
     // when the platform already has it, nothing is sent
-    let known = Fake::start(vec![json_route("GET /api/me", 200, json!({ "user": { "id": 1, "display_name": "Jack" }, "device": { "id": "dev-1", "public_key": acc.identity().public } }))]);
+    let known = Fake::start(vec![json_route("GET /api/me", 200, json!({ "user": { "id": 1, "display_name": "Jack" }, "device": { "id": "dev-1", "public_key": acc.identity().public, "app_version": env!("CARGO_PKG_VERSION") } }))]);
     let _again = load(&path, &known.base);
     std::thread::sleep(Duration::from_millis(600));
     assert!(known.requests("PATCH").is_empty());
+}
+
+#[test]
+fn an_updated_app_tells_the_platform_its_new_version() {
+    let path = signed_in_file("v9p_ok");
+    let platform = Fake::start(vec![
+        json_route("GET /api/me", 200, json!({ "user": { "id": 1, "display_name": "Jack" }, "device": { "id": "dev-1", "public_key": null, "app_version": "0.0.1" } })),
+        json_route("PATCH /api/devices/dev-1", 200, json!({})),
+    ]);
+    let _acc = load(&path, &platform.base);
+    let until = Instant::now() + Duration::from_secs(5);
+    while platform.requests("PATCH /api/devices/dev-1").is_empty() {
+        assert!(Instant::now() < until, "the version was never sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sent: Value = serde_json::from_str(platform.requests("PATCH /api/devices/dev-1")[0].split_once('\n').unwrap().1).unwrap();
+    assert_eq!(sent["app_version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
@@ -875,4 +929,37 @@ fn real_platform_shows_this_computer_online() {
     let listed = request(&base, "GET", "/api/devices", Some(&token), None).unwrap();
     let mine = listed.body["devices"].as_array().unwrap().iter().find(|d| d["id"] == device.as_str()).unwrap().clone();
     assert_eq!(mine["online"], false, "and offline once the window is gone: {mine}");
+}
+
+#[test]
+fn device_icon_survives_restart_and_can_be_reset() {
+    let path = scratch("device-icon");
+    let reopen = || load(&path, "http://127.0.0.1:1");
+    let mut account = reopen();
+    assert_eq!(account.device_icon(), "");
+    account.set_device_icon("panda");
+    let mut restored = reopen();
+    assert_eq!(restored.device_icon(), "panda");
+    restored.set_device_icon("");
+    assert_eq!(reopen().device_icon(), "");
+}
+
+#[test]
+fn github_avatar_falls_back_and_survives_offline() {
+    let url = "https://avatars.githubusercontent.com/u/123?v=4";
+    let small = github_thumbnail(url).unwrap();
+    assert_eq!(small, format!("{url}&s=192"));
+    assert!(github_thumbnail("https://example.org/u/123").is_none());
+    let path = scratch("github-avatar");
+    let seen = std::cell::Cell::new(0);
+    let show = |a: Avatar| {
+        assert_eq!(&a.rgba[..4], &[20, 30, 40, 255]);
+        seen.set(seen.get() + 1);
+    };
+    load_github_avatar(&path, None, &small, url, |address| {
+        if address == small { Some(vec![0]) } else { Some(png(96, 96, [20, 30, 40, 255])) }
+    }, show);
+    assert_eq!(seen.get(), 1);
+    load_github_avatar(&path, None, &small, url, |_| None, show);
+    assert_eq!(seen.get(), 2);
 }

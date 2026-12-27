@@ -59,6 +59,17 @@ extension Dictionary where Key == String, Value == Any {
 }
 /// The phone's long-term key lives in the Keychain, so the computer sees the same device after every launch
 /// and does not ask to allow it again. It stays on this phone and is not synced or backed up.
+/// A folder of the app's own that is not backed up, where the core keeps the conversations with platform agents.
+enum Storage {
+    static func directory()->String {
+        guard var url = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first?.appendingPathComponent("V9Mobile",isDirectory:true) else {return ""}
+        try? FileManager.default.createDirectory(at:url,withIntermediateDirectories:true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        return url.path
+    }
+}
 enum KeyStore {
     private static let query:[String:Any] = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"hk.v8.v9.mobile",kSecAttrAccount as String:"device-key"]
     static func load()->String {
@@ -87,7 +98,7 @@ enum KeyStore {
     }
 }
 final class Model: ObservableObject {
-    init() {run("identity",["saved":KeyStore.load(),"seed":KeyStore.seed()])}
+    init() {run("identity",["saved":KeyStore.load(),"seed":KeyStore.seed(),"dir":Storage.directory()])}
     fileprivate let clips = VoiceClips()
     @Published var state: Row = [:]
     @Published var busy = false
@@ -151,6 +162,7 @@ final class Model: ObservableObject {
 }
 struct Root: View {
     @StateObject var model = Model()
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var files = FileOpener()
     @EnvironmentObject var notifications:NotificationDelegate
     @State var phone = ""
@@ -170,6 +182,8 @@ struct Root: View {
         }
     }
 
+    /// The conversation the user asked to delete, until they confirm.
+    @State private var deleting: Row? = nil
     @State private var searching = false
     @State private var query = ""
     @FocusState private var searchFocus: Bool
@@ -301,7 +315,7 @@ struct Root: View {
                                 Text(t.str("title").isEmpty ? "新会话" : t.str("title")).lineLimit(1)
                                 Spacer()
                             }.padding(.horizontal,12).frame(height:46).background(v.str("thread") == t.str("id") ? Color(.secondarySystemBackground) : .clear,in:RoundedRectangle(cornerRadius:12))
-                        }
+                        }.contextMenu { Button(role:.destructive){deleting = t} label:{Label("删除会话",systemImage:"trash")} }
                     }
                 }.padding(10)
             }.scrollDismissesKeyboard(.interactively)
@@ -370,6 +384,16 @@ struct Root: View {
                     .padding(.horizontal,16).padding(.vertical,12).background(.regularMaterial,in:Capsule()).shadow(radius:6).padding(.bottom,90)
             }
         }
+        .alert("删除这个会话？",isPresented:Binding(get:{deleting != nil},set:{ if !$0 {deleting = nil} })) {
+            Button("删除",role:.destructive){
+                if let t = deleting { model.run("delete_thread",["id":t.str("id")]) }
+                deleting = nil
+            }
+            Button("取消",role:.cancel){deleting = nil}
+        } message: {
+            let name = deleting?.str("title") ?? ""
+            Text("「"+(name.isEmpty ? "新会话" : name)+"」将被永久删除，无法恢复。"+(agentMode ? "" : "电脑上的这个会话也会一起删除。"))
+        }
         .alert("无法打开文件",isPresented:Binding(get:{!files.failure.isEmpty},set:{ if !$0 {files.failure = ""} })) {
             Button("好",role:.cancel){}
         } message: {Text(files.failure)}
@@ -389,6 +413,10 @@ struct Root: View {
                     if model.busy { ProgressView() }
                 }.padding(.top,6)
             }
+        }
+        // going to the background: what was said with a platform agent is written down now, not at the next change
+        .onChange(of:scenePhase) { phase in
+            if phase == .background && v["signed"] as? Bool == true { model.run("save") }
         }
         .onReceive(Timer.publish(every:0.8,on:.main,in:.common).autoconnect()) { _ in
             if v["signed"] as? Bool == true {
@@ -423,7 +451,8 @@ struct Root: View {
                     HStack(spacing:10) {
                         Text("+86").font(.body.weight(.medium)).foregroundStyle(.secondary).frame(width:44)
                         Divider().frame(height:22)
-                        TextField("手机号",text:$phone).keyboardType(.phonePad).textContentType(.telephoneNumber)
+                        // no .telephoneNumber content type: iOS looks the phone's own numbers up when the keyboard first opens, a pause at the first digit
+                        TextField("手机号",text:$phone).keyboardType(.phonePad)
                             .onChange(of:phone){ v in if v.count > 11 {phone = String(v.prefix(11))} }
                     }.padding(.horizontal,16).frame(height:54)
                     Divider().padding(.leading,16)
@@ -512,7 +541,8 @@ struct Root: View {
                     Image(systemName:"chevron.right").font(.caption).foregroundStyle(.tertiary)
                 }
             }.padding(.vertical,3)
-        }
+        }.contextMenu { Button(role:.destructive){deleting = t} label:{Label("删除会话",systemImage:"trash")} }
+        .swipeActions(edge:.trailing,allowsFullSwipe:false) { Button(role:.destructive){deleting = t} label:{Label("删除",systemImage:"trash")} }
     }
     @ViewBuilder func content(_ i:Int)->some View {
         if i == 0 || i == 1 {
@@ -595,7 +625,7 @@ struct Root: View {
             }
             Section {
                 Picker("工作模式",selection:Binding(get:{agentMode ? "agent" : "computer"},set:{ value in
-                    if value != (agentMode ? "agent" : "computer") { tab = 0; project = ""; model.run("mode",["value":value]) }
+                    if value != (agentMode ? "agent" : "computer") { project = ""; model.run("mode",["value":value]) }
                 })) {
                     Text("控制电脑").tag("computer")
                     Text("平台智能体").tag("agent")
@@ -841,7 +871,8 @@ private struct ChatPicture: View {
     @State private var failed = false
     @State private var expanded = false
 
-    private static let cache:NSCache<NSString,UIImage> = {
+    // an NSCache is safe to use from any thread
+    nonisolated(unsafe) private static let cache:NSCache<NSString,UIImage> = {
         let cache=NSCache<NSString,UIImage>();cache.totalCostLimit=24*1024*1024;return cache
     }()
     static func load(_ key:String, limit:Int) async -> UIImage? {
@@ -1254,9 +1285,7 @@ private struct ChoiceBar:View {
         let agent = agents.first { $0.str("id") == meta.str("connection") }
         let kinds = [("model","模型"),("effort","推理强度"),("mode","模式")]
         HStack(spacing:6) {
-            if st.str("mode") == "agent" {
-                chip(meta.str("agent").isEmpty ? "平台智能体" : meta.str("agent"),nil,arrow:false,mark:[meta.str("agent"),meta.str("agent_kind")])
-            } else if agents.count > 0 {
+            if agents.count > 0 {
                 Menu {
                     ForEach(agents.indices,id:\.self) { i in
                         Button {

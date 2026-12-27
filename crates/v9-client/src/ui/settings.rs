@@ -115,6 +115,7 @@ impl App {
         match page.title {
             "Account" => self.settings_account(ui, p),
             "Connections" => self.settings_connections(ui, p, probe),
+            "Self-hosted GitLab" => self.teams.gitlab_settings(ui, &self.path),
             "Usage" => self.settings_usage(ui, p),
             "Skills" => self.settings_skills(ui, p),
             "About Us" => about_page(ui, p, &self.update),
@@ -130,7 +131,7 @@ impl App {
                 }
             }
             "Agents" => {
-                if let Some(on) = toggle_row(ui, p, tr("Let agents operate the app"), tr("The agent can look at the window (the thread, panes, project and open files), switch panes and threads, open project files in the editor, fill the message box, and open sub-threads for parts of a big task (each runs its own agent turn, listed under the thread). It cannot send messages in your name, change settings or delete anything. On by default."), self.state.agent_app) {
+                if let Some(on) = toggle_row(ui, p, tr("Let agents operate the app"), tr("The agent can look at the window (the thread, panes, project and open files), switch panes and threads, open project files in the editor, fill the message box, and open sub-threads for parts of a big task (each runs its own agent turn, listed under the thread). It can also list projects and conversations, read them and send messages into them, such as a project's conversation. It can also read team issues, comment on them and write private messages to team members, in your name. It cannot change settings or delete anything. On by default."), self.state.agent_app) {
                     self.state.agent_app = on;
                     crate::local::set_agent_app(on);
                     self.dirty = true;
@@ -141,6 +142,7 @@ impl App {
                     self.dirty = true;
                 }
             }
+            "Speech recognition" => self.settings_voice(ui, p),
             "Terminal" => {
                 if let Some(on) = toggle_row(ui, p, tr("Let agents use the terminal"), tr("The agent can read the terminal panel and type into it, press keys and wait for output, to drive ssh, vim, a REPL or a dev server with you. Every typing asks you first, and you can step in at any time. On by default."), self.state.agent_terminal) {
                     self.state.agent_terminal = on;
@@ -300,7 +302,8 @@ impl App {
                 None => p.weak,
             };
             let agent = if c.agent.is_empty() { String::new() } else { trf(", agent {}", &[&c.agent]) };
-            let desc = format!("{}{agent}", c.address);
+            // a connection from the platform: no address, no port
+            let desc = if c.is_preset() { tr("Provided by the platform").to_string() } else { format!("{}{agent}", c.address) };
             row_frame(ui, p, |ui| {
                 let details = |ui: &mut egui::Ui| {
                     ui.horizontal(|ui| {
@@ -330,7 +333,7 @@ impl App {
                     if dialog_button(ui, tr("Test"), true).clicked() {
                         *probe = Some(c.id.clone());
                     }
-                    if dialog_button(ui, tr("Edit"), true).clicked() {
+                    if !c.is_preset() && dialog_button(ui, tr("Edit"), true).clicked() {
                         edit = Some(c.clone());
                     }
                 };
@@ -361,6 +364,7 @@ impl App {
 
     fn settings_connections(&mut self, ui: &mut egui::Ui, p: &theme::Palette, probe: &mut Option<String>) {
         self.connection_rows(ui, p, probe);
+        self.platform_connections(ui, p);
         self.server_trends(ui, p);
         self.connection_form(ui, p);
     }

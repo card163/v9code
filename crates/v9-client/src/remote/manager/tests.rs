@@ -17,7 +17,7 @@ fn thread(id: &str, title: &str, items: Vec<Item>) -> Thread {
 /// The controlled computer's state: two conversations, a start page, a project, a connection.
 fn host_state() -> State {
     let mut s = State::default();
-    s.connections.push(Connection { id: "c".into(), name: "Claude".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+    s.connections.push(Connection { id: "c".into(), name: "Claude".into(), address: "h:1".into(), token: "t".into(), agent: String::new(), preset: None });
     s.projects.push(Project { id: "p".into(), name: "api".into(), path: "/work/api".into(), pinned: false, ..Default::default() });
     let mut first = thread("t1", "Fix the cache", vec![Item::User("fix it".into()), Item::Agent("on it".into())]);
     first.project = Some("p".into());
@@ -138,6 +138,33 @@ fn the_conversation_on_screen_is_streamed_and_kept_up_to_date() {
 }
 
 #[test]
+fn attachments_cross_the_encrypted_channel_in_multiple_frames() {
+    use crate::remote::attachments::{Attachment, receive};
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sample.bin");
+    let bytes = vec![123u8; 150_000];
+    std::fs::write(&file, &bytes).unwrap();
+    let png = crate::attach::encode(&eframe::egui::ColorImage::filled([3, 2], eframe::egui::Color32::RED)).unwrap();
+    let items = vec![Attachment::file(&file).unwrap(), Attachment::image(png.image.data)];
+    p.viewer.send_attached(&mirror_id("dev-b", "t1"), String::new(), items).unwrap();
+    for _ in 0..100 {
+        for cmd in p.tick() {
+            if let HostCmd::Attached { thread, text, items } = cmd {
+                assert_eq!(thread, "t1");
+                assert!(text.is_empty());
+                let r = receive(items).unwrap();
+                assert_eq!(std::fs::read(&r.files[0]).unwrap(), bytes);
+                assert_eq!(crate::attach::decode_file(&r.images[0]).unwrap().size, [3, 2]);
+                return;
+            }
+        }
+    }
+    panic!("missing attachments");
+}
+
+#[test]
 fn what_the_user_does_in_a_copy_reaches_the_host_as_commands() {
     let (_relay, mut p) = pair();
     p.until("the copies", |p| p.mirror("t1").is_some());
@@ -163,6 +190,42 @@ fn what_the_user_does_in_a_copy_reaches_the_host_as_commands() {
             HostCmd::Answer { thread: "t1".into(), req: "r2".into(), option: None },
         ]
     );
+}
+
+#[test]
+fn a_thread_started_from_the_controlling_device_is_listed_and_shown() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    p.until("the version", |p| p.viewer.can_start_thread("dev-b"));
+    p.viewer.start_thread("dev-b", Some("p".into()));
+    // the host is asked, and starts it the way its user would
+    let mut cmds = Vec::new();
+    for _ in 0..80 {
+        cmds.extend(p.tick());
+        if !cmds.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(cmds, vec![HostCmd::NewThread { project_id: Some("p".into()), agent: None }]);
+    // an unknown project is not started
+    let mut none = Vec::new();
+    p.host.hosts[0].on_message(ToHost::NewThread { project_id: Some("nope".into()), agent: None }, &p.host_state, None, &mut none);
+    assert!(none.is_empty());
+    // an answer to the agent's question is handed to the window, and one for another device's thread is not
+    p.host.hosts[0].on_message(ToHost::AnswerQuestion { thread: "t1".into(), title: "Which?".into(), text: Some("A".into()) }, &p.host_state, None, &mut none);
+    p.host.hosts[0].on_message(ToHost::AnswerQuestion { thread: "unknown".into(), title: "Which?".into(), text: None }, &p.host_state, None, &mut none);
+    assert_eq!(none, vec![HostCmd::AnswerQuestion { thread: "t1".into(), title: "Which?".into(), text: Some("A".into()) }]);
+    none.clear();
+    let mut fresh = thread("t4", "New thread", vec![]);
+    (fresh.start, fresh.offered, fresh.project) = (true, true, Some("p".into()));
+    p.host_state.threads.push(fresh);
+    // the empty start thread is listed, and the controlling window goes to it
+    p.until("the new thread", |p| p.mirror("t4").is_some());
+    assert_eq!(p.viewer_state.selected.as_deref(), Some(mirror_id("dev-b", "t4").as_str()));
+    // and the host takes a message for it
+    let mut cmds = Vec::new();
+    p.host.hosts[0].on_message(ToHost::Send { thread: "t4".into(), text: "hi".into() }, &p.host_state, None, &mut cmds);
+    assert_eq!(cmds, vec![HostCmd::Send { thread: "t4".into(), text: "hi".into() }]);
 }
 
 #[test]
@@ -307,4 +370,133 @@ fn the_viewer_gets_what_the_host_shows_around_its_threads_and_can_pick_a_model()
         got.extend(tick(&mut p, Some("main")));
     }
     assert_eq!(got, vec![HostCmd::Choose { thread: "t1".into(), kind: "model".into(), value: "opus".into() }]);
+}
+
+#[test]
+fn remote_thread_edits_use_host_ids_and_require_version_four() {
+    let (_relay, mut p) = pair();
+    p.until("editable mirror", |p| p.mirror("t1").is_some_and(|t| t.remote.as_ref().unwrap().view.can_edit));
+    let (_, ops) = p.viewer.routes();
+    for version in [4, 3] {
+        p.viewer.viewers[0].host_version = version;
+        for what in [OpKind::Rename("  新标题  ".into()), OpKind::Delete] {
+            ops.send(Op { mirror: mirror_id("dev-b", "t1"), what }).unwrap();
+        }
+        let mut cmds = Vec::new();
+        for _ in 0..80 {
+            cmds.extend(p.tick());
+        }
+        if version == 4 {
+            assert_eq!(cmds, vec![HostCmd::RenameThread { thread: "t1".into(), title: "新标题".into() }, HostCmd::DeleteThread { thread: "t1".into() }]);
+        } else {
+            assert!(cmds.is_empty());
+        }
+    }
+    let host = &mut p.host.hosts[0];
+    let mut cmds = Vec::new();
+    for title in [" ".into(), "a\nb".into(), "猫".repeat(101)] {
+        host.on_message(ToHost::RenameThread { thread: "t1".into(), title }, &p.host_state, None, &mut cmds);
+    }
+    p.host_state.threads.push(Thread::copy_of("other".into(), "dev-c", "t1"));
+    host.on_message(ToHost::DeleteThread { thread: "other".into() }, &p.host_state, None, &mut cmds);
+    assert!(cmds.is_empty());
+}
+
+#[test]
+fn large_files_arrive_only_after_the_last_acknowledged_block() {
+    let (_relay, mut p) = pair();
+    p.until("the copies", |p| p.mirror("t1").is_some());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["empty", "big.bin", "end.txt"].map(|n| dir.path().join(n));
+    let bytes = (0..(17 * 1024 * 1024 + 23)).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(&paths[0], []).unwrap();
+    std::fs::write(&paths[1], &bytes).unwrap();
+    std::fs::write(&paths[2], b"end").unwrap();
+    let mirror = mirror_id("dev-b", "t1");
+    p.viewer.send_files(&mirror, "check".into(), &paths, vec![]).unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut received = vec![];
+    while p.viewer.progress(&mirror).is_some() {
+        assert!(Instant::now() < until, "transfer timed out");
+        received.extend(p.tick());
+    }
+    assert_eq!(p.viewer.upload_error(), None);
+    let [HostCmd::Staged { thread, text, incoming }] = received.as_slice() else { panic!("expected one completed message") };
+    assert_eq!((thread.as_str(), text.as_str()), ("t1", "check"));
+    let files = &incoming.0.files;
+    assert_eq!(std::fs::metadata(&files[0]).unwrap().len(), 0);
+    assert_eq!(std::fs::read(&files[1]).unwrap(), bytes);
+    assert_eq!(std::fs::read(&files[2]).unwrap(), b"end");
+}
+
+#[test]
+fn reconnect_resumes_after_a_lost_block_and_a_lost_final_ack() {
+    let (a, b) = (Identity::generate(), Identity::generate());
+    let mut p = Pair { viewer: Manager::default(), host: Manager::default(), host_state: host_state(), viewer_state: State::default() };
+    let connect = |p: &mut Pair, relay: &Relay, tunnel: &str| {
+        p.viewer.open_viewer(&link(relay, "dev-a", "Mac", &a), Peer { id: "dev-b".into(), name: "PC".into(), key: b.public_bytes() }, tunnel, &mut p.viewer_state).unwrap();
+        p.host.open_host(&link(relay, "dev-b", "PC", &b), Peer { id: "dev-a".into(), name: "Mac".into(), key: a.public_bytes() }, tunnel);
+    };
+    let first = relay();
+    connect(&mut p, &first, "first");
+    p.until("ready", |p| p.mirror("t1").is_some());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("resume.bin");
+    let bytes = (0..(1536 * 1024 + 37)).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(&file, &bytes).unwrap();
+    let mirror = mirror_id("dev-b", "t1");
+    p.viewer.send_files(&mirror, "once".into(), &[file], vec![]).unwrap();
+    p.until("first write", |p| p.host.hosts[0].incoming.as_ref().is_some_and(|r| r.offset > 0));
+    let path = p.host.hosts[0].incoming.as_ref().unwrap().received.files[0].clone();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 512 * 1024);
+    // Drop the receiver before it can process the second block.
+    p.host.hosts[0].channel.close();
+    p.host.hosts[0].status = Status::Closed("offline".into());
+    p.host.dismiss("dev-a");
+    p.until("lost connection", |p| matches!(p.viewer.viewers[0].status, Status::Closed(_)));
+    assert_eq!(p.viewer.retry_uploads().len(), 1);
+    assert!(p.viewer.retry_uploads().is_empty());
+    let second = relay();
+    connect(&mut p, &second, "second");
+    let cmds = p.until("last block", |p| p.host.hosts[0].completed.is_some());
+    let [HostCmd::Staged { incoming, .. }] = cmds.as_slice() else { panic!("must deliver once") };
+    assert_eq!(incoming.0.files[0], path);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    // Discard the completion ACK before it can reach the manager.
+    assert!(p.viewer.pending_upload("dev-b").is_some());
+    p.viewer.viewers[0].channel.close();
+    p.viewer.viewers[0].status = Status::Closed("offline".into());
+    let third = relay();
+    connect(&mut p, &third, "third");
+    let repeated = p.until("completion receipt", |p| p.viewer.pending_upload("dev-b").is_none());
+    assert!(repeated.is_empty());
+    assert_eq!(p.viewer.upload_error(), None);
+}
+
+#[test]
+fn abandoned_uploads_expire_and_manual_disconnect_cancels_retry() {
+    let (_relay, mut p) = pair();
+    p.until("ready", |p| p.mirror("t1").is_some());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), vec![1; 1024 * 1024]).unwrap();
+    p.viewer.send_files(&mirror_id("dev-b","t1"), "test".into(), &[file.path().into()], vec![]).unwrap();
+    p.until("started", |p| p.host.hosts[0].incoming.is_some());
+    let r = p.host.hosts[0].incoming.as_mut().unwrap();
+    let dir = r.received.dir.path().to_owned();
+    r.touched -= crate::remote::attachments::RETENTION;
+    p.host.tick_hosts(&p.host_state, None);
+    assert!(!dir.exists());
+    p.viewer.close_viewer("dev-b", &mut p.viewer_state);
+    assert!(p.viewer.retry_uploads().is_empty());
+}
+
+#[test]
+fn files_that_hold_secrets_are_not_handed_to_a_phone() {
+    use std::path::Path;
+    for p in ["/Users/a/.ssh/id_rsa", "/Users/a/proj/.env", "/Users/a/proj/.env.local", "/Users/a/cert/server.pem", "/Users/a/.aws/credentials", "/Users/a/.v9/account.json", "/Users/a/.config/gh/hosts.yml", "/x/id_ed25519.pub"] {
+        assert!(super::secret_path(Path::new(p)), "{p}");
+    }
+    for p in ["/Users/a/proj/report.pdf", "/tmp/v9img/test.png", "/Users/a/proj/src/main.rs", "/Users/a/environment.md"] {
+        assert!(!super::secret_path(Path::new(p)), "{p}");
+    }
 }

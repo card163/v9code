@@ -60,7 +60,7 @@ fn a_real_agent_resumes_the_conversation() {
     let agent = std::env::var("V9_REAL_AGENT").expect("set V9_REAL_AGENT to the agent command");
     let addr = serve(agent);
     let mut state = State::default();
-    state.connections.push(Connection { id: "c".into(), name: "real".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Real".into() });
+    state.connections.push(Connection { id: "c".into(), name: "real".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Real".into(), preset: None });
     let thread = state.new_thread("c", None);
 
     let first = Backend::start(Arc::new(|| {}));
@@ -89,7 +89,7 @@ fn a_real_agent_switches_model_and_mode() {
     let agent = std::env::var("V9_REAL_AGENT").expect("set V9_REAL_AGENT to the agent command");
     let addr = serve(agent);
     let mut state = State::default();
-    state.connections.push(Connection { id: "c".into(), name: "real".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Real".into() });
+    state.connections.push(Connection { id: "c".into(), name: "real".into(), address: addr.to_string(), token: TOKEN.into(), agent: "Real".into(), preset: None });
     let thread = state.new_thread("c", None);
     let backend = Backend::start(Arc::new(|| {}));
     let link = state.connection("c").unwrap().link();
@@ -136,7 +136,7 @@ fn a_remote_proxy_opens_a_session_switches_choices_and_runs_a_shell() {
     }
 
     let mut state = State::default();
-    state.connections.push(Connection { id: "c".into(), name: "remote".into(), address, token, agent });
+    state.connections.push(Connection { id: "c".into(), name: "remote".into(), address, token, agent, preset: None });
     let thread = state.new_thread("c", None);
     let link = state.connection("c").unwrap().link();
     let started = std::time::Instant::now();

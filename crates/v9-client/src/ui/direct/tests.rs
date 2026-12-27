@@ -1,0 +1,193 @@
+use super::*;
+use crate::remote::direct::Options;
+
+fn device(root: &std::path::Path, me: u64, peer: u64) -> Direct {
+    let mut d = Direct {
+        me,
+        history: History::open(root, "test", me).unwrap(),
+        ..Default::default()
+    };
+    d.contacts.push(Contact {
+        id: peer,
+        name: "Alice".into(),
+        picture: None,
+        preview: String::new(),
+        at: 0,
+        unread: 0,
+    });
+    d.select(Some(peer));
+    d.summaries();
+    d
+}
+fn options() -> Options {
+    Options {
+        stun: Box::new(Vec::new),
+        loopback: true,
+        timeout: Duration::from_secs(6),
+    }
+}
+fn wait(link: &mut Link, key: &secure::Identity, local: &str, other: &str) -> Change {
+    let start = Instant::now();
+    loop {
+        if let Some(c) = link.poll(key, local, other) {
+            return c;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "direct link timeout"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+#[test]
+fn direct_chat_offline_queue_and_encrypted_receipts_without_platform() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("state.json");
+    let mut a = device(&root, 1, 2);
+    a.drafts.insert(2, "Hello".into());
+    a.enqueue(2);
+    assert!(!a.history.list(2)[0].delivered);
+    drop(a);
+    let mut a = device(&root, 1, 2);
+    let mut b = device(&root, 2, 1);
+    assert!(b.history.list(1).is_empty());
+    let ka = secure::Identity::generate();
+    let kb = secure::Identity::generate();
+    let call = uuid::Uuid::new_v4().to_string();
+    let mut left = Link::start(
+        2,
+        kb.public_bytes(),
+        call.clone(),
+        None,
+        options(),
+        std::sync::Arc::new(|| {}),
+    );
+    let Change::Offer(offer) = wait(&mut left, &ka, "a", "b") else {
+        panic!("offer")
+    };
+    let mut right = Link::start(
+        1,
+        ka.public_bytes(),
+        call,
+        Some(offer),
+        options(),
+        std::sync::Arc::new(|| {}),
+    );
+    let Change::Offer(answer) = wait(&mut right, &kb, "b", "a") else {
+        panic!("answer")
+    };
+    left.answer(answer);
+    let start = Instant::now();
+    while !left.ready() || !right.ready() {
+        for change in [left.poll(&ka, "a", "b"), right.poll(&kb, "b", "a")]
+            .into_iter()
+            .flatten()
+        {
+            assert!(matches!(change, Change::Ready));
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    a.links.insert("b".into(), left);
+    b.links.insert("a".into(), right);
+    // The other end no longer has a signaling socket, but its key is still authorized.
+    let session = Session {
+        base: "test".into(),
+        token: "test".into(),
+        device: "a".into(),
+        repaint: std::sync::Arc::new(|| {}),
+    };
+    a.session = Some(("test".into(), "test".into()));
+    a.refresh = false;
+    let (tx, rx) = mpsc::channel();
+    a.pending = Some(rx);
+    tx.send(Ok(Directory {
+        me: 1,
+        contacts: std::mem::take(&mut a.contacts),
+        devices: vec![],
+        offline: vec![(2, "b".into(), kb.public.clone())],
+    }))
+    .ok()
+    .unwrap();
+    a.tick(Some(session), vec![], &ka, &root, &egui::Context::default());
+    assert!(a.links["b"].ready());
+    for _ in 0..2 {
+        a.send_to(2, &a.history.list(2)[0].packet());
+        let Change::Data(packet) = wait(b.links.get_mut("a").unwrap(), &kb, "b", "a") else {
+            panic!("text")
+        };
+        b.receive(1, packet);
+        let Change::Data(ack) = wait(a.links.get_mut("b").unwrap(), &ka, "a", "b") else {
+            panic!("receipt")
+        };
+        a.receive(2, ack);
+    }
+    assert_eq!(b.contacts[0].unread, 1);
+    assert!(a.history.list(2)[0].delivered);
+    assert!(!a.history.list(2)[0].seen);
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            focused: true,
+            ..Default::default()
+        },
+        |ui| b.panel(ui),
+    );
+    out.textures_delta.clear();
+    assert_eq!(b.contacts[0].unread, 0);
+    let Change::Data(ack) = wait(a.links.get_mut("b").unwrap(), &ka, "a", "b") else {
+        panic!("read")
+    };
+    a.receive(2, ack);
+    assert!(device(&root, 1, 2).history.list(2)[0].seen);
+    assert_eq!(device(&root, 2, 1).history.list(1).len(), 1);
+}
+#[test]
+fn direct_chat_rejects_peer_mirror_and_keeps_drafts_separate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut d = device(&tmp.path().join("state.json"), 1, 2);
+    d.drafts.insert(2, "draft".into());
+    d.select(Some(3));
+    assert!(!d.drafts.contains_key(&3));
+    let m = Message {
+        id: uuid::Uuid::new_v4().to_string(),
+        mine: true,
+        text: "forged".into(),
+        at: 1,
+        delivered: true,
+        seen: true,
+    };
+    d.receive(
+        2,
+        Packet::Copy {
+            peer: 2,
+            message: m.clone(),
+        },
+    );
+    assert!(d.history.list(2).is_empty());
+    d.receive(
+        1,
+        Packet::Copy {
+            peer: 2,
+            message: m,
+        },
+    );
+    assert_eq!(d.history.list(2).len(), 1);
+}
+
+#[test]
+fn an_agent_reads_and_writes_private_messages_in_the_users_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = device(tmp.path(), 1, 2);
+    a.drafts.insert(2, "half written".into());
+    assert_eq!(a.agent_contacts()[0]["name"], "Alice");
+    let sent = a.agent_send(2, "  hello  ").unwrap();
+    assert_eq!(sent["direct"], false);
+    assert_eq!(a.drafts[&2], "half written", "the user's own draft is kept");
+    let read = a.agent_read(2, 20).unwrap();
+    assert_eq!(read["messages"][0]["text"], "hello");
+    assert_eq!(read["messages"][0]["from"], "me");
+    assert!(a.agent_send(9, "x").is_err(), "only contacts");
+    assert!(a.agent_send(2, "   ").is_err());
+    assert!(a.agent_read(9, 5).is_err());
+}

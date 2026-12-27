@@ -47,6 +47,7 @@ pub enum Cmd {
     /// `resume` is the ACP session id of an earlier run of this thread, if there is one.
     Open { thread: String, link: ProxyLink, cwd: String, prompt: Option<String>, images: Vec<acp::Image>, resume: Option<String> },
     Prompt { thread: String, text: String, images: Vec<acp::Image> },
+    BotPrompt { thread: String, text: String, images: Vec<acp::Image>, via: acp::Via, model: String, previous: String },
     Cancel { thread: String },
     /// `None` declines (cancels) the request.
     Answer { thread: String, req: String, option: Option<String> },
@@ -88,7 +89,7 @@ impl Cmd {
     pub fn thread(&self) -> Option<&str> {
         use Cmd::*;
         match self {
-            Open { thread, .. } | Prompt { thread, .. } | Cancel { thread } | Answer { thread, .. } | Close { thread } | Forget { thread } | Checkpoints { thread }
+            Open { thread, .. } | Prompt { thread, .. } | BotPrompt { thread, .. } | Cancel { thread } | Answer { thread, .. } | Close { thread } | Forget { thread } | Checkpoints { thread }
             | CreateCheckpoint { thread, .. } | Diff { thread, .. } | Restore { thread, .. } | TermOpen { thread, .. } | TermInput { thread, .. } | TermResize { thread, .. }
             | TermClose { thread, .. } | Fetch { thread, .. } | RedeemUsage { thread, .. } | SetChoice { thread, .. } | Assist { thread, .. } | Complete { thread, .. } => Some(thread),
             Probe { .. } | Stats { .. } | ListAgents { .. } => None,
@@ -113,7 +114,7 @@ pub enum Out {
 enum ThreadCmd {
     Ext(Cmd),
     Forget,
-    Prompt(String, Vec<acp::Image>),
+    Prompt(String, Vec<acp::Image>, Option<(acp::Via, String, String)>),
     Cancel,
     Answer(String, Option<String>),
     Assist { user: String, agent: String, want_title: bool, notice: Option<String> },

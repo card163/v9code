@@ -11,6 +11,16 @@ pub struct Connection {
     pub token: String,
     /// Agent name on the proxy; empty uses the proxy's default.
     pub agent: String,
+    /// Set for a connection the platform provides (its id there). Its address and token come from the
+    /// platform, are never shown, and cannot be edited.
+    #[serde(default)]
+    pub preset: Option<u64>,
+}
+
+impl Connection {
+    pub fn is_preset(&self) -> bool {
+        self.preset.is_some()
+    }
 }
 
 pub use v9_core::acp::Limit as QuotaWindow;

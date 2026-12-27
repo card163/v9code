@@ -103,8 +103,7 @@ impl State {
             // only worth saying when there is history to forget
             let has_history = t.items.iter().any(|i| !matches!(i, Item::Notice(_)));
             if restored == Some(false) && has_history {
-                // kept in the conversation, not a passing alert: it explains why the agent forgets what is above
-                t.items.push(Item::Notice("The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.".into()));
+                t.alert("The agent could not restore the earlier session, so this is a new one: it does not remember the messages above.");
             }
         }
     }
@@ -125,6 +124,7 @@ impl State {
     /// A turn ended: how long it took, how it ended.
     fn on_done(&mut self, thread: &str, result: Result<String, String>) {
         if let Some(t) = self.thread_mut(thread) {
+            let was_busy = t.busy;
             t.busy = false;
             if let Some(started) = t.turn_started.take() {
                 let from = t.items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |i| i + 1);
@@ -140,6 +140,12 @@ impl State {
                     }
                 }
                 Err(e) => t.alert(&e),
+            }
+            if was_busy && t.bot_id.is_some() && t.parent.is_none() && t.remote.is_none()
+                && t.items.iter().rev().take_while(|i| !matches!(i, Item::User(_)))
+                    .any(|i| matches!(i, Item::Agent(text) if !text.trim().is_empty())) {
+                t.unread_replies = t.unread_replies.saturating_add(1);
+                t.record_message_time();
             }
         }
     }
@@ -179,7 +185,12 @@ impl State {
                     t.spent += add;
                     added = add;
                 }
-                other => apply_update(&mut t.items, other),
+                other => {
+                    if matches!(&other, Update::AgentText(text) if !text.trim().is_empty()) {
+                        t.record_message_time();
+                    }
+                    apply_update(&mut t.items, other);
+                }
             }
         }
         self.add_daily(added);

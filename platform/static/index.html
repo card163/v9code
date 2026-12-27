@@ -70,12 +70,14 @@
   .ok { color:var(--green); }
   .user { display:flex; align-items:center; gap:12px; }
   .user img { width:36px; height:36px; border-radius:50%; }
+  a.small { text-decoration:none; color:inherit; display:inline-block; }
 </style>
 </head>
 <body>
 <header>
   <h1>V9 Platform</h1>
   <span id="who"></span>
+  <a class="small hidden" id="admin-link" href="/admin">系统管理</a>
   <button class="small hidden" id="logout">退出登录</button>
 </header>
 <main>

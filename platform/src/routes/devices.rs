@@ -26,7 +26,7 @@ pub async fn me(State(st): State<AppState>, Auth(ctx): Auth) -> ApiResult<Json<s
 pub async fn list(State(st): State<AppState>, Auth(ctx): Auth) -> ApiResult<Json<serde_json::Value>> {
     let online = st.hub.online_of(ctx.user_id);
     let devices: Vec<DeviceOut> = db::devices_of(&st.db, ctx.user_id).await?.iter().map(|d| d.out(online.contains(&d.id))).collect();
-    Ok(Json(json!({ "devices": devices, "current": ctx.device_id })))
+    Ok(Json(json!({ "devices": devices, "current": ctx.device_id, "pushProviders":st.push_enabled.get() })))
 }
 
 #[derive(Deserialize)]
@@ -35,10 +35,22 @@ pub struct PatchDevice {
     allow_remote: Option<bool>,
     /// A device registers (or replaces) its own encryption key; nobody else's.
     public_key: Option<String>,
+    /// A device reports the version of its app after an update (the sign-in is only made once).
+    app_version: Option<String>,
+    device_icon: Option<String>,
 }
 
 pub async fn patch(State(st): State<AppState>, Auth(ctx): Auth, Path(id): Path<String>, Json(req): Json<PatchDevice>) -> ApiResult<Json<DeviceOut>> {
     let dev = db::device_by_id(&st.db, ctx.user_id, &id).await?.ok_or_else(|| ApiError::not_found("no such device"))?;
+    if let Some(icon) = req.device_icon.as_deref() {
+        if ctx.device_id.as_deref() != Some(dev.id.as_str()) {
+            return Err(ApiError::forbidden("a device can only set its own icon"));
+        }
+        if !matches!(icon, "" | "cat" | "panda" | "rabbit" | "bear" | "frog" | "chick" | "pig" | "koala") {
+            return Err(ApiError::bad("unknown device icon"));
+        }
+        sqlx::query("UPDATE devices SET device_icon = ? WHERE id = ?").bind(icon).bind(&dev.id).execute(&st.db).await?;
+    }
     if let Some(name) = req.name.as_deref() {
         let name = clip(name, 100);
         if name.is_empty() {
@@ -54,6 +66,12 @@ pub async fn patch(State(st): State<AppState>, Auth(ctx): Auth, Path(id): Path<S
             return Err(ApiError::bad("public_key must be a 32 byte X25519 key, base64url without padding"));
         }
         sqlx::query("UPDATE devices SET public_key = ? WHERE id = ?").bind(key).bind(&dev.id).execute(&st.db).await?;
+    }
+    if let Some(version) = req.app_version.as_deref() {
+        if ctx.device_id.as_deref() != Some(dev.id.as_str()) {
+            return Err(ApiError::forbidden("a device can only set its own version"));
+        }
+        sqlx::query("UPDATE devices SET app_version = ? WHERE id = ?").bind(clip(version, 32)).bind(&dev.id).execute(&st.db).await?;
     }
     if let Some(allow) = req.allow_remote {
         if allow && dev.kind != "client" {

@@ -1,4 +1,9 @@
+mod admin;
+mod mobile;
+mod teams;
+mod messages;
 pub mod auth;
+mod gravatar;
 pub mod devices;
 pub mod identities;
 pub mod phone;
@@ -14,8 +19,20 @@ use crate::{state::AppState, web, ws};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/mobile/pair", post(mobile::issue))
+        .route("/api/mobile/cancel", post(mobile::cancel))
+        .route("/api/mobile/scan", post(mobile::scan))
+        .route("/api/mobile/decision", post(mobile::decision))
+        .route("/api/mobile/push", post(crate::push::register))
+        .route("/api/mobile/login", post(mobile::redeem))
+        .route("/api/teams", get(teams::list).post(teams::change))
+        .route("/api/dm/devices", get(messages::directory))
+        .route("/api/dm/online", post(messages::online))
+        .route("/api/dm/signal", post(messages::signal))
         .route("/", get(web::index))
         .route("/app.js", get(web::app_js))
+        .route("/admin", get(web::admin))
+        .route("/admin.js", get(web::admin_js))
         .route("/brand/{name}", get(web::brand))
         .route("/favicon.ico", get(web::favicon))
         .route("/healthz", get(web::healthz))
@@ -34,13 +51,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/oauth/start", post(auth::oauth_start))
         .route("/api/auth/oauth/poll", post(auth::oauth_poll))
         .route("/auth/{provider}/callback", get(auth::oauth_callback))
+        .route("/api/me/gravatar", get(gravatar::get).put(gravatar::put))
         .route("/api/me", get(devices::me))
+        .route("/api/presets", get(admin::presets_for_user))
+        .route("/api/admin/users", get(admin::users))
+        .route("/api/admin/users/{id}", patch(admin::patch_user))
+        .route("/api/admin/presets", get(admin::presets).post(admin::create_preset))
+        .route("/api/admin/presets/{id}", patch(admin::patch_preset).delete(admin::delete_preset))
         .route("/api/devices", get(devices::list))
         .route("/api/devices/{id}", patch(devices::patch).delete(devices::unbind))
         .route("/api/stun", get(tunnels::stun))
         .route("/api/tunnels", get(tunnels::list).post(tunnels::create))
         .route("/api/tunnels/{id}", delete(tunnels::close))
         .route("/api/tunnels/{id}/reject", post(tunnels::reject))
+        .route("/ws/preset/{id}", get(crate::relay::preset))
+        .route("/ws/preset/{id}/", get(crate::relay::preset))
         .route("/ws/device", get(ws::device))
         .route("/ws/tunnel/{id}", get(ws::tunnel))
         .layer(DefaultBodyLimit::max(64 * 1024))

@@ -13,13 +13,17 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::i18n::tr;
 use crate::remote::secure::Identity;
 
+mod admin;
 mod link;
 
+pub use admin::Preset;
 pub use link::{Device, Incoming};
+pub(crate) use link::DirectEvent;
 
 pub const DEFAULT_PLATFORM: &str = "https://v9code.v8.hk";
 /// Overrides the platform address (development, a self-hosted platform).
@@ -51,12 +55,26 @@ pub struct User {
     /// The phone number the account signs in with, masked by the platform (`138****8000`).
     #[serde(default)]
     pub phone: Option<String>,
+    /// `user` or `admin`.
+    #[serde(default = "default_role")]
+    pub role: String,
+    /// The reasoning efforts an administrator lets this user pick (values or names as the agent lists them).
+    /// Empty: any. Models are not limited.
+    #[serde(default)]
+    pub allowed_efforts: Vec<String>,
+}
+
+fn default_role() -> String {
+    "user".into()
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     /// Made once per installation: the same account and key is the same device on the platform.
     client_key: String,
+    /// Set when the key just changed to the hardware fingerprint; sent with every sign-in until the platform has moved the record.
+    #[serde(default)]
+    previous_client_key: String,
     token: String,
     device_id: String,
     user: Option<User>,
@@ -68,6 +86,11 @@ struct Saved {
     /// The devices whose keys were compared with the safety code and are pinned, by device id.
     #[serde(default)]
     peers: std::collections::BTreeMap<String, Peer>,
+    /// The name the user gave this computer; empty: the machine's own name.
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    device_icon: String,
 }
 
 /// What it takes to open a tunnel as this device.
@@ -171,6 +194,8 @@ enum Msg {
     Bound { attempt: u64, result: Result<User, String> },
     /// News from the connection that keeps this computer online (`link`), for this token.
     Link { token: String, event: link::Event },
+    /// The connections the platform provides.
+    Presets { token: String, list: Vec<Preset> },
 }
 
 /// What threads need to report back.
@@ -205,6 +230,8 @@ pub struct Account {
     /// Stops the connection to the platform; there is one while signed in.
     link_stop: Option<Arc<tokio::sync::Notify>>,
     link_online: bool,
+    team_events: Vec<String>,
+    direct_events: Vec<DirectEvent>,
     devices: Vec<Device>,
     /// Requests to control this computer that nobody has answered yet.
     incoming: Vec<Incoming>,
@@ -213,6 +240,9 @@ pub struct Account {
     code_sending: bool,
     /// A phone number is being bound or removed.
     phone_busy: bool,
+    presets: Vec<Preset>,
+    presets_gen: u64,
+    presets_known: bool,
 }
 
 /// Where the account is kept for a state file: `account.json` beside `state.json`; for any other
@@ -242,6 +272,13 @@ impl Account {
         if saved.client_key.is_empty() {
             saved.client_key = format!("v9-{}", uuid::Uuid::new_v4().simple());
         }
+        // The platform knows this computer by a fingerprint of its hardware, so deleting the app's data or
+        // reinstalling does not make it a new device. The old random key is sent once, to move its record.
+        if let Some(fingerprint) = crate::fingerprint::of_this_computer() {
+            if saved.client_key != fingerprint {
+                saved.previous_client_key = std::mem::replace(&mut saved.client_key, fingerprint);
+            }
+        }
         if !saved.identity.as_ref().is_some_and(Identity::is_valid) {
             saved.identity = Some(Identity::generate());
             fresh = true;
@@ -260,11 +297,16 @@ impl Account {
             attempt: Arc::new(AtomicU64::new(0)),
             link_stop: None,
             link_online: false,
+            team_events: Vec::new(),
+            direct_events: Vec::new(),
             devices: Vec::new(),
             incoming: Vec::new(),
             code: None,
             code_sending: false,
             phone_busy: false,
+            presets: Vec::new(),
+            presets_gen: 0,
+            presets_known: false,
         };
         std::thread::spawn(|| {
             machine_name();
@@ -295,6 +337,10 @@ impl Account {
     /// The reason the last attempt failed, until the next one starts.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    pub(crate) fn clear_sign_in_error(&mut self) {
+        self.error = None;
     }
 
     /// Whether this computer is connected to the platform (shown as online on the user's other devices).
@@ -382,8 +428,57 @@ impl Account {
     }
 
     /// The name of this computer on the platform.
-    pub fn device_name(&self) -> &'static str {
-        machine_name()
+    pub fn device_name(&self) -> &str {
+        if self.saved.device_name.is_empty() { machine_name() } else { &self.saved.device_name }
+    }
+
+    /// Gives this computer another name (at most `DEVICE_NAME_MAX` characters; empty: back to the machine's own
+    /// name) and tells the platform.
+    pub fn set_device_name(&mut self, name: &str) {
+        let name: String = name.trim().chars().take(DEVICE_NAME_MAX).collect();
+        // untouched (the box shows the name cut to the limit when the machine's own is longer)
+        if name == self.device_name().chars().take(DEVICE_NAME_MAX).collect::<String>() {
+            return;
+        }
+        self.saved.device_name = name;
+        self.save();
+        let shown = self.device_name().to_string();
+        let device = self.saved.device_id.clone();
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == device) {
+            d.name = shown.clone();
+        }
+        self.patch_device(json!({ "name": shown }));
+    }
+
+    pub fn device_icon(&self) -> &str {
+        &self.saved.device_icon
+    }
+
+    pub fn set_device_icon(&mut self, icon: &str) {
+        if self.device_icon() == icon { return; }
+        self.saved.device_icon = icon.into();
+        self.save();
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == self.saved.device_id) {
+            d.device_icon = icon.into();
+        }
+        self.patch_device(json!({ "device_icon": icon }));
+    }
+
+    fn patch_device(&self, patch: Value) {
+        let device = self.saved.device_id.clone();
+        if device.is_empty() || !self.is_signed_in() {
+            return;
+        }
+        let (net, token) = (self.net.clone(), self.saved.token.clone());
+        std::thread::spawn(move || {
+            let _ = request(&net.base, "PATCH", &format!("/api/devices/{device}"), Some(&token), Some(&patch));
+            // read the list again once the platform has the new name, so an older answer still on its way cannot bring the old one back
+            if let Ok(r) = request(&net.base, "GET", "/api/devices", Some(&token), None) {
+                if let Ok(devices) = serde_json::from_value::<Vec<Device>>(r.body["devices"].clone()) {
+                    net.send(Msg::Link { token, event: link::Event::Devices(devices) });
+                }
+            }
+        });
     }
 
     /// A page for the window to open in the browser, once.
@@ -416,7 +511,7 @@ impl Account {
     /// Signs in with the code that was sent to `phone`; the first time makes the account.
     pub fn sign_in_phone(&mut self, phone: &str, code: &str) {
         let attempt = self.begin(Busy::Phone);
-        let body = json!({ "phone": phone.trim(), "code": code.trim(), "device": device_info(&self.saved.client_key, &self.identity().public) });
+        let body = json!({ "phone": phone.trim(), "code": code.trim(), "device": device_info(&self.saved.client_key, &self.saved.previous_client_key, &self.identity().public, self.device_name()) });
         let net = self.net.clone();
         std::thread::spawn(move || match request(&net.base, "POST", "/api/auth/phone/verify", None, Some(&body)) {
             Ok(r) if r.status == 200 => match parse_signed(&r.body) {
@@ -535,7 +630,7 @@ impl Account {
     /// for the user to finish there.
     pub fn sign_in_browser(&mut self, provider: Provider) {
         let attempt = self.begin(Busy::Browser(provider));
-        let device = device_info(&self.saved.client_key, &self.identity().public);
+        let device = device_info(&self.saved.client_key, &self.saved.previous_client_key, &self.identity().public, self.device_name());
         let net = self.net.clone();
         let current = self.attempt.clone();
         std::thread::spawn(move || {
@@ -608,6 +703,7 @@ impl Account {
         self.saved.peers.clear();
         self.code = None;
         self.phone_busy = false;
+        self.forget_roles();
         self.avatar = None;
         self.avatar_gen += 1;
         self.error = None;
@@ -639,6 +735,7 @@ impl Account {
                     self.saved.token = signed.token;
                     self.saved.device_id = signed.device_id;
                     self.saved.user = Some(signed.user);
+                    self.presets_gen += 1;
                     self.saved.avatar_cached_for.clear();
                     self.busy = Busy::Idle;
                     self.error = None;
@@ -647,6 +744,9 @@ impl Account {
                     self.save();
                     self.load_avatar();
                     self.start_link();
+                    if !self.saved.device_icon.is_empty() {
+                        self.patch_device(json!({"device_icon": self.saved.device_icon}));
+                    }
                 }
                 Msg::Failed { attempt, message } if attempt == self.attempt.load(Ordering::SeqCst) => {
                     self.busy = Busy::Idle;
@@ -668,6 +768,7 @@ impl Account {
                     self.avatar = Some(Arc::new(avatar));
                     self.avatar_gen += 1;
                 }
+                Msg::Presets { token, list } if token == self.saved.token => self.on_presets(list),
                 Msg::Code { phone, result } => {
                     self.code_sending = false;
                     match result {
@@ -706,6 +807,14 @@ impl Account {
         }
     }
 
+    pub(crate) fn take_direct_events(&mut self) -> Vec<DirectEvent> {
+        std::mem::take(&mut self.direct_events)
+    }
+
+    pub(crate) fn take_team_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.team_events)
+    }
+
     fn start_link(&mut self) {
         self.stop_link();
         self.link_stop = Some(link::spawn(self.net.clone(), self.saved.token.clone()));
@@ -715,6 +824,8 @@ impl Account {
         if let Some(stop) = self.link_stop.take() {
             stop.notify_one();
         }
+        self.team_events.clear();
+        self.direct_events.clear();
         self.link_online = false;
         self.devices.clear();
         self.incoming.clear();
@@ -722,9 +833,33 @@ impl Account {
 
     fn on_link(&mut self, event: link::Event) {
         match event {
-            link::Event::Connected => self.link_online = true,
+            link::Event::MeChanged => self.check_token(),
+            link::Event::PresetsChanged => {
+                self.fetch_presets();
+            }
+            link::Event::Connected => {
+                self.link_online = true;
+                self.fetch_presets();
+                // Reconcile changes missed while the socket was down.
+                self.team_events.push(String::new());
+            }
+            link::Event::Direct(event) => self.direct_events.push(event),
+            link::Event::TeamsChanged(body) => {
+                self.direct_events.push(DirectEvent::Sync);
+                self.team_events.push(body);
+            }
             link::Event::Disconnected => self.link_online = false,
-            link::Event::Devices(devices) => self.devices = devices,
+            link::Event::Hello(devices) => {
+                // The server has now registered the socket, so a snapshot closes the reconnect gap.
+                self.direct_events.push(DirectEvent::Online);
+                self.on_link(link::Event::Devices(devices));
+            }
+            link::Event::Devices(mut devices) => {
+                if let Some(d) = devices.iter_mut().find(|d| d.id == self.saved.device_id) {
+                    d.device_icon.clone_from(&self.saved.device_icon);
+                }
+                self.devices = devices;
+            }
             link::Event::Presence { id, online } => match self.devices.iter_mut().find(|d| d.id == id) {
                 Some(device) => device.online = online,
                 None => self.fetch_devices(), // one we have not heard of: bound just now
@@ -749,14 +884,28 @@ impl Account {
 
     /// Asks the platform whether the saved token still works, and refreshes the profile.
     fn check_token(&self) {
+        let icon = self.saved.device_icon.clone();
         let token = self.saved.token.clone();
         let net = self.net.clone();
         let (device, public) = (self.saved.device_id.clone(), self.identity().public.clone());
         std::thread::spawn(move || match request(&net.base, "GET", "/api/me", Some(&token), None) {
             Ok(r) if r.status == 200 => {
                 // a sign-in made by an older app registered no key: the platform needs this one so the other devices can reach us
-                if !device.is_empty() && r.body["device"]["public_key"].as_str() != Some(public.as_str()) {
-                    let _ = request(&net.base, "PATCH", &format!("/api/devices/{device}"), Some(&token), Some(&json!({ "public_key": public })));
+                // and an app that was updated since: the platform still lists the version it signed in with
+                if !device.is_empty() {
+                    let mut patch = serde_json::Map::new();
+                    if r.body["device"]["public_key"].as_str() != Some(public.as_str()) {
+                        patch.insert("public_key".into(), json!(public));
+                    }
+                    if r.body["device"]["app_version"].as_str() != Some(env!("CARGO_PKG_VERSION")) {
+                        patch.insert("app_version".into(), json!(env!("CARGO_PKG_VERSION")));
+                    }
+                    if r.body["device"]["device_icon"].as_str().unwrap_or_default() != icon {
+                        patch.insert("device_icon".into(), json!(icon));
+                    }
+                    if !patch.is_empty() {
+                        let _ = request(&net.base, "PATCH", &format!("/api/devices/{device}"), Some(&token), Some(&Value::Object(patch)));
+                    }
                 }
                 if let Ok(user) = serde_json::from_value::<User>(r.body["user"].clone()) {
                     net.send(Msg::Me { token, user });
@@ -777,6 +926,29 @@ impl Account {
             return;
         };
         let cache = self.avatar_file();
+        if let Some(small) = github_thumbnail(&url) {
+            let path = self.path.with_extension(format!("github.{:x}.avatar", Sha256::digest(url.as_bytes())));
+            let legacy = (self.saved.avatar_cached_for == url).then_some(cache);
+            let net = self.net.clone();
+            std::thread::spawn(move || {
+                load_github_avatar(&path, legacy.as_deref(), &small, &url, download, |avatar| {
+                    net.send(Msg::Avatar { url: url.clone(), avatar });
+                });
+            });
+            return;
+        }
+        if url.starts_with("https://www.gravatar.com/avatar/") {
+            let net = self.net.clone();
+            let legacy = (self.saved.avatar_cached_for == url).then_some(cache);
+            let token = self.saved.token.clone();
+            let path = gravatar_file(&self.path, &url);
+            std::thread::spawn(move || {
+                load_gravatar(&path, legacy.as_deref(), &net.base, &token, &url, || download(&url), |avatar| {
+                    net.send(Msg::Avatar { url: url.clone(), avatar });
+                });
+            });
+            return;
+        }
         let cached = self.saved.avatar_cached_for == url;
         let net = self.net.clone();
         std::thread::spawn(move || {
@@ -814,7 +986,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, bytes)?;
     #[cfg(unix)]
     {
@@ -883,16 +1055,20 @@ fn parse_signed(body: &Value) -> Option<Signed> {
 }
 
 /// What this computer tells the platform about itself when it signs in.
-fn device_info(client_key: &str, public_key: &str) -> Value {
+fn device_info(client_key: &str, previous_client_key: &str, public_key: &str, name: &str) -> Value {
     json!({
         "client_key": client_key,
-        "name": machine_name(),
+        "previous_client_key": (!previous_client_key.is_empty()).then_some(previous_client_key),
+        "name": name,
         "platform": std::env::consts::OS,
         "app_version": env!("CARGO_PKG_VERSION"),
         "kind": "client",
         "public_key": public_key,
     })
 }
+
+/// The longest name a user can give this computer, in characters.
+pub const DEVICE_NAME_MAX: usize = 15;
 
 /// Looked up once (it may run a program); `load` warms it on a thread so a frame never waits.
 fn machine_name() -> &'static str {
@@ -912,13 +1088,116 @@ fn look_up_machine_name() -> String {
     name.chars().take(100).collect()
 }
 
+// A separate file per address survives sign-out without relying on session metadata.
+fn gravatar_file(account: &Path, url: &str) -> PathBuf {
+    account.with_extension(format!("gravatar.{:x}.avatar", Sha256::digest(url.as_bytes())))
+}
+
+fn load_gravatar(
+    path: &Path,
+    legacy: Option<&Path>,
+    base: &str,
+    token: &str,
+    url: &str,
+    fetch: impl FnOnce() -> Option<Vec<u8>>,
+    show: impl Fn(Avatar),
+) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::ImageEncoder;
+    const ENDPOINT: &str = "/api/me/gravatar";
+    let mut local = None;
+    for source in std::iter::once(path).chain(legacy) {
+        let Ok(bytes) = std::fs::read(source) else { continue };
+        let Some(avatar) = decode_avatar(&bytes) else { continue };
+        if source != path {
+            let _ = write_private(path, &bytes);
+        }
+        local = Some(avatar.rgba.clone());
+        show(avatar);
+        break;
+    }
+
+    let upload = |pixels: &[u8]| {
+        let body = json!({"url": url, "rgba": STANDARD.encode(pixels)});
+        let _ = request(base, "PUT", ENDPOINT, Some(token), Some(&body));
+    };
+    let mut synced = None;
+    let side = AVATAR_PX as usize;
+    if let Ok(reply) = request(base, "GET", ENDPOINT, Some(token), None) {
+        if reply.status == 404 {
+            // Seed the platform from a previous installation even when Gravatar is down.
+            if let Some(pixels) = local {
+                upload(&pixels);
+                synced = Some(pixels);
+            }
+        } else if reply.status == 200 && reply.body["url"].as_str() == Some(url) {
+            if let Some(rgba) = reply.body["rgba"].as_str().and_then(|s| STANDARD.decode(s).ok()).filter(|p| p.len() == side * side * 4) {
+                synced = Some(rgba.clone());
+                if local.as_ref() != Some(&rgba) {
+                    let mut png = Vec::new();
+                    if image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba, AVATAR_PX, AVATAR_PX, image::ExtendedColorType::Rgba8).is_ok() {
+                        let _ = write_private(path, &png);
+                    }
+                    show(Avatar { size: [side, side], rgba });
+                }
+            }
+        }
+    }
+
+    let Some(bytes) = fetch() else { return };
+    let Some(avatar) = decode_avatar(&bytes) else { return };
+    let _ = write_private(path, &bytes);
+    let pixels = avatar.rgba.clone();
+    show(avatar);
+    if synced.as_ref() != Some(&pixels) {
+        upload(&pixels);
+    }
+}
+
 /// Pictures come over https; plain http only from this computer (the platform's test servers).
 fn picture_address_ok(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
 }
 
+fn github_thumbnail(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://avatars.githubusercontent.com/u/")?;
+    let id = rest.split('?').next()?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sep = if rest.contains('?') { '&' } else { '?' };
+    Some(format!("{url}{sep}s={}", AVATAR_PX * 2))
+}
+
+fn load_github_avatar(
+    path: &Path, legacy: Option<&Path>, small: &str, url: &str,
+    fetch: impl Fn(&str) -> Option<Vec<u8>>, show: impl Fn(Avatar),
+) {
+    for file in std::iter::once(path).chain(legacy) {
+        if let Ok(bytes) = std::fs::read(file) {
+            if let Some(avatar) = decode_avatar(&bytes) {
+                show(avatar);
+                break;
+            }
+        }
+    }
+    for address in [small, url] {
+        let Some(bytes) = fetch(address) else { continue };
+        let Some(avatar) = decode_avatar(&bytes) else { continue };
+        let _ = write_private(path, &bytes);
+        show(avatar);
+        break;
+    }
+}
+
+pub(crate) fn teammate_picture(url: &str) -> Option<Avatar> {
+    if !url.starts_with("https://") { return None; }
+    github_thumbnail(url).and_then(|small| download(&small)).and_then(|b| decode_avatar(&b))
+        .or_else(|| download(url).and_then(|b| decode_avatar(&b)))
+}
+
 fn download(url: &str) -> Option<Vec<u8>> {
-    let mut response = agent().get(url).call().ok()?;
+    let mut response = agent().get(url).config().timeout_global(Some(Duration::from_secs(60))).build().call().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -937,7 +1216,7 @@ impl Account {
     /// A signed-in account without any network (interface tests).
     pub(crate) fn pretend_signed_in(&mut self, name: &str, avatar: Option<Avatar>) {
         self.saved.token = "v9p_test".into();
-        self.saved.user = Some(User { id: 1, email: Some("me@example.com".into()), display_name: name.into(), avatar_url: None, providers: vec!["github".into()], phone: None });
+        self.saved.user = Some(User { id: 1, email: Some("me@example.com".into()), display_name: name.into(), avatar_url: None, providers: vec!["github".into()], phone: None, role: "user".into(), allowed_efforts: Vec::new() });
         self.avatar = avatar.map(Arc::new);
         self.avatar_gen += 1;
     }
@@ -945,6 +1224,13 @@ impl Account {
     /// A provider is being added, the browser is open on its page (interface tests).
     pub(crate) fn pretend_binding(&mut self, provider: Provider) {
         self.busy = Busy::Bind(provider);
+    }
+
+    /// An administrator limited the efforts this account may pick (interface tests).
+    pub(crate) fn pretend_limits(&mut self, efforts: &[&str]) {
+        if let Some(user) = self.saved.user.as_mut() {
+            user.allowed_efforts = efforts.iter().map(|s| s.to_string()).collect();
+        }
     }
 
     /// The account signs in with this (masked) phone number (interface tests).

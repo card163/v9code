@@ -24,6 +24,8 @@ pub(super) struct LoginPage {
     page: Option<String>,
     pub(super) phone: String,
     pub(super) code: String,
+    awaiting_sms: bool,
+    focus_code: bool,
     /// The profile shows the form for binding a number.
     pub(super) binding: bool,
     /// The marks of GitHub and Google, made when first drawn.
@@ -42,6 +44,13 @@ impl App {
     /// browser when one is asked for, and keeps the picture's texture current.
     pub(super) fn tend_account(&mut self, ctx: &egui::Context) {
         self.account.poll();
+        self.sync_presets();
+        self.enforce_choice_limits();
+        let events = self.account.take_team_events();
+        self.teams.sync(ctx, self.account.session(), !events.is_empty());
+        for body in events.into_iter().filter(|body| !body.is_empty()) {
+            self.push_notice(None, Some("团队动态".into()), body);
+        }
         if let Some(url) = self.account.take_open_url() {
             ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
             self.login.page = Some(url);
@@ -53,6 +62,7 @@ impl App {
         // binds a number to a signed-in account
         let signed_in = self.account.is_signed_in();
         if signed_in && !self.login.was_signed_in {
+            self.login.awaiting_sms = false;
             self.login.code.clear();
         }
         self.login.was_signed_in = signed_in;
@@ -94,7 +104,7 @@ impl App {
         if self.account.is_signed_in() {
             self.account_profile(ui, p);
         } else {
-            self.account_sign_in(ui, p);
+            self.account_sign_in(ui, p, false);
         }
     }
 
@@ -144,9 +154,29 @@ impl App {
             });
         });
         self.account_security(ui, p);
-        setting_row(ui, p, tr("This computer"), tr("How this computer is listed among your devices."), |ui| {
-            ui.label(RichText::new(self.account.device_name()).color(p.weak));
+        setting_row(ui, p, tr("Device icon"), "", |ui| {
+            if let Some(icon) = device_icon::picker(ui, p, self.account.device_icon()) {
+                self.account.set_device_icon(icon);
+            }
         });
+        let mut rename: Option<String> = None;
+        setting_row(ui, p, tr("This computer"), tr("How this computer is listed among your devices. Up to 15 characters."), |ui| {
+            let id = egui::Id::NULL.with("device_name_draft");
+            let mut draft: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| self.account.device_name().to_string());
+            let r = theme::input(ui, egui::TextEdit::singleline(&mut draft).char_limit(crate::account::DEVICE_NAME_MAX).desired_width(FIELD_W).margin(Margin::symmetric(8, 6)));
+            if r.lost_focus() {
+                // Enter or a click elsewhere keeps it; an empty box goes back to the machine's name
+                rename = Some(draft.clone());
+                ui.data_mut(|d| d.remove::<String>(id));
+            } else if r.has_focus() {
+                ui.data_mut(|d| d.insert_temp(id, draft));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(id));
+            }
+        });
+        if let Some(name) = rename {
+            self.account.set_device_name(&name);
+        }
         setting_row(ui, p, tr("Platform"), "", |ui| {
             // right to left: the state, then the address
             let (state, color) = if self.account.is_online() { (tr("Connected"), ONLINE_GREEN) } else { (tr("Reconnecting…"), p.weak) };
@@ -185,6 +215,10 @@ impl App {
                 // right to left: the state, then what can be done
                 let (state, color) = if online { (tr("Online"), ONLINE_GREEN) } else { (tr("Offline"), p.weak) };
                 ui.label(RichText::new(state).color(color));
+                if !device.device_icon.is_empty() {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::hover());
+                    device_icon::paint(ui, &device.device_icon, &device.platform, rect, p.text);
+                }
                 if can_control && widgets::dialog_button(ui, tr("Control"), true).clicked() {
                     control = Some(device.clone());
                 }
@@ -199,9 +233,11 @@ impl App {
         }
     }
 
-    fn account_sign_in(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        ui.label(RichText::new(tr("Sign in to list this computer among your devices, and to see and control your other computers from here.")).color(p.weak));
-        ui.add_space(16.0);
+    fn account_sign_in(&mut self, ui: &mut egui::Ui, p: &theme::Palette, gate: bool) {
+        if !gate {
+            ui.label(RichText::new(tr("Sign in to list this computer among your devices, and to see and control your other computers from here.")).color(p.weak));
+            ui.add_space(16.0);
+        }
         match self.account.busy() {
             Busy::Browser(provider) | Busy::Bind(provider) => self.account_waiting(ui, p, provider, false),
             Busy::Phone => {
@@ -210,6 +246,7 @@ impl App {
                     ui.label(tr("Signing in…"));
                 });
             }
+            Busy::Idle if gate => self.gate_choices(ui, p),
             Busy::Idle => {
                 self.phone_form(ui, p);
                 ui.add_space(18.0);
@@ -226,6 +263,167 @@ impl App {
             }
         }
         self.account_error(ui);
+    }
+
+    /// What the window is while nobody is signed in: the sign-in, in the middle, and nothing else. The bar on
+    /// top only moves the window (and, on Windows, holds its buttons).
+    pub(super) fn login_gate(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        egui::Panel::top("gate_bar").exact_size(BAR_HEIGHT).frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8, 0))).show(ui, |ui| {
+            window_grab(ui);
+            if cfg!(windows) {
+                ui.horizontal_centered(|ui| window_caption(ui, 8.0));
+            }
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let width = ui.available_width().min(352.0) - 32.0;
+                let id = ui.scope_id().with("login_height");
+                let height = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(308.0);
+                let top = (ui.ctx().content_rect().center().y - ui.cursor().top() - height / 2.0).max(12.0);
+                ui.add_space(top);
+                let left = ui.ctx().content_rect().center().x - width / 2.0;
+                let rect = egui::Rect::from_min_size(egui::pos2(left, ui.cursor().top()), egui::vec2(width.max(1.0), ui.available_height()));
+                let form = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    if self.login.awaiting_sms {
+                        if let Some((_, seconds)) = self.account.code_wait().filter(|(phone, _)| *phone == self.login.phone) {
+                            self.gate_sms(ui, &p, seconds);
+                            self.account_error(ui);
+                            return;
+                        }
+                    }
+                    let (title, _) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::hover());
+                    ui.painter().text(title.center(), egui::Align2::CENTER_CENTER, tr("Sign in or register"), style::bold_font(28.0), p.text);
+                    ui.add_space(24.0);
+                    self.account_sign_in(ui, &p, true);
+                });
+                let measured = form.response.rect.height();
+                if (measured - height).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(id, measured));
+                    ui.ctx().request_discard("center login form");
+                }
+                ui.add_space(12.0);
+            });
+        });
+    }
+
+    fn gate_choices(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width();
+        for provider in [Provider::Google, Provider::GitHub] {
+            let label = trf("Continue with {}", &[provider_label(provider)]);
+            let (texture, tint) = self.brand_mark(ui.ctx(), p, provider);
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 42.0), egui::Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.painter().rect(rect, 21.0, if response.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+            let text = ui.painter().layout_no_wrap(label, egui::FontId::proportional(14.0), p.text);
+            let x = rect.center().x - (text.size().x + 26.0) / 2.0;
+            let mark = egui::Rect::from_min_size(egui::pos2(x, rect.center().y - 9.0), egui::vec2(18.0, 18.0));
+            egui::Image::new((texture, mark.size())).tint(tint).paint_at(ui, mark);
+            ui.painter().galley(egui::pos2(x + 26.0, rect.center().y - text.size().y / 2.0), text, p.text);
+            if response.clicked() {
+                self.account.sign_in_browser(provider);
+            }
+            ui.add_space(10.0);
+        }
+        let (row, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
+        let label = ui.painter().text(row.center(), egui::Align2::CENTER_CENTER, tr("Or"), egui::FontId::proportional(13.0), p.weak);
+        ui.painter().hline(row.left()..=label.left() - 12.0, row.center().y, egui::Stroke::new(1.0, p.line));
+        ui.painter().hline(label.right() + 12.0..=row.right(), row.center().y, egui::Stroke::new(1.0, p.line));
+        ui.add_space(10.0);
+        let field = Self::gate_field(ui, p, &mut self.login.phone, tr("11-digit mobile number"));
+        clean_phone(&mut self.login.phone);
+        if field.changed() {
+            self.login.awaiting_sms = false;
+            self.login.code.clear();
+        }
+        if self.gate_continue(ui, p, &field) {
+            if self.login.phone.len() != PHONE_DIGITS {
+                field.request_focus();
+                return;
+            }
+            self.login.awaiting_sms = true;
+            self.login.focus_code = true;
+            if !self.account.code_wait().is_some_and(|(phone, seconds)| phone == self.login.phone && seconds > 0) {
+                self.account.send_phone_code(&self.login.phone);
+            }
+        }
+    }
+
+    fn gate_field(ui: &mut egui::Ui, p: &theme::Palette, value: &mut String, hint: &str) -> egui::Response {
+        let width = ui.available_width();
+        ui.add(egui::TextEdit::singleline(value).id_salt(hint)
+            .hint_text(hint).font(egui::FontId::proportional(14.0))
+            .min_size(egui::vec2(width, 46.0))
+            .align(egui::Align2::LEFT_CENTER)
+            .frame(egui::Frame::new().inner_margin(Margin::symmetric(18, 0)).fill(p.card).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(23.0)))
+    }
+
+    fn gate_continue(&self, ui: &mut egui::Ui, p: &theme::Palette, field: &egui::Response) -> bool {
+        ui.add_space(16.0);
+        let enabled = !self.account.is_sending_code() && matches!(self.account.busy(), Busy::Idle);
+        let button = egui::Button::new(RichText::new(tr("Continue")).size(14.0).bold().color(p.bg))
+            .fill(p.text).corner_radius(21.0);
+        let clicked = ui.add_enabled_ui(enabled, |ui| {
+            ui.add_sized([ui.available_width(), 42.0], button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        }).inner;
+        enabled && (clicked || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+    }
+
+    fn gate_sms(&mut self, ui: &mut egui::Ui, p: &theme::Palette, seconds: u64) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width();
+        let (title, _) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::hover());
+        ui.painter().text(title.center(), egui::Align2::CENTER_CENTER, tr("Check your phone"), style::bold_font(28.0), p.text);
+        ui.add_space(18.0);
+        let phone = &self.login.phone;
+        let masked = format!("{}****{}", &phone[..3], &phone[7..]);
+        let message = trf("Enter the code we just sent to {}", &[&masked]);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(message).size(15.0).color(p.weak));
+        });
+        ui.add_space(26.0);
+        let previous = self.login.code.clone();
+        let field = Self::gate_field(ui, p, &mut self.login.code, tr("Verification code"));
+        if std::mem::take(&mut self.login.focus_code) {
+            field.request_focus();
+        }
+        let completed = sms_code_completed(&previous, &mut self.login.code);
+        let manual = self.gate_continue(ui, p, &field);
+        let can_submit = !self.account.is_sending_code() && matches!(self.account.busy(), Busy::Idle);
+        if manual || (completed && can_submit) {
+            if self.login.code.len() == CODE_DIGITS {
+                self.account.sign_in_phone(&self.login.phone, &self.login.code);
+            } else {
+                field.request_focus();
+            }
+        }
+        ui.add_space(12.0);
+        let idle = !self.account.is_sending_code() && matches!(self.account.busy(), Busy::Idle);
+        let resend = if seconds > 0 {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            trf("Resend code ({})", &[&seconds.to_string()])
+        } else {
+            tr("Resend code").to_owned()
+        };
+        let link = |ui: &mut egui::Ui, label: &str, enabled: bool| {
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.add_sized([width, 34.0], egui::Button::new(RichText::new(label).size(14.0).color(p.text)).frame(false))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            }).inner
+        };
+        if link(ui, &resend, idle && seconds == 0) {
+            self.login.focus_code = true;
+            self.login.code.clear();
+            self.account.send_phone_code(&self.login.phone);
+        }
+        ui.add_space(7.0);
+        if link(ui, tr("Use another phone number"), idle) {
+            self.login.awaiting_sms = false;
+            self.login.phone.clear();
+            self.login.code.clear();
+            self.account.clear_sign_in_error();
+        }
     }
 
     /// The mark of a provider, as a texture (made once) and the colour to draw it in: the mark of GitHub is a single
@@ -510,4 +708,21 @@ fn method_row(ui: &mut egui::Ui, p: &theme::Palette, mark: impl FnOnce(&mut egui
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
         });
     });
+}
+
+// Compare the cleaned values so a repaint or an ignored keystroke cannot retry a failed login.
+fn sms_code_completed(previous: &str, code: &mut String) -> bool {
+    code.retain(|c| c.is_ascii_digit());
+    code.truncate(CODE_DIGITS);
+    code.len() == CODE_DIGITS && code != previous
+}
+
+#[test]
+fn sms_code_completion_only_triggers_on_a_new_full_code() {
+    assert!(!sms_code_completed("1234", &mut "12345".to_owned()));
+    assert!(sms_code_completed("12345", &mut "123456".to_owned()));
+    assert!(sms_code_completed("", &mut "123 456".to_owned()));
+    assert!(!sms_code_completed("123456", &mut "123456".to_owned()));
+    assert!(!sms_code_completed("123456", &mut "1234567".to_owned()));
+    assert!(sms_code_completed("123456", &mut "123457".to_owned()));
 }

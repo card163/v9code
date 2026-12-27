@@ -30,6 +30,7 @@ impl App {
         let stick = std::mem::take(&mut self.scroll_down);
         let jump_y = self.jump_offset(ui.ctx(), &id);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(gutter, 8));
+        let mut open_bot: Option<String> = None;
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let Some(t) = self.state.thread(&id) else { return };
             let width = ui.available_width();
@@ -37,12 +38,19 @@ impl App {
             // the project folder, where an agent's relative file names point
             let root: std::path::PathBuf = self.state.thread(&id).and_then(|t| t.project.clone()).and_then(|p| self.state.project(&p).map(|p| std::path::PathBuf::from(&p.path))).unwrap_or_else(|| std::path::PathBuf::from(crate::local::chat_dir()));
             ui.ctx().data_mut(|d| d.insert_temp(ui_key(("root", id.clone())), root));
+            // the bots in the conversation float over its top, the messages passing behind them
+            let bots = self.state.bot_participants(&id);
+            let strip = egui::Rect::from_min_size(ui.cursor().min - egui::vec2(0.0, 6.0), egui::vec2(ui.available_width(), STRIP_H));
+            let top = if bots.is_empty() { 0.0 } else { STRIP_H };
             self.chat_stats = ChatStats::default();
             let area = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true);
             // "jump to latest": scroll to the end of the content (an enormous offset breaks the layout maths)
             let jump = std::mem::take(&mut self.jump_bottom);
             let press = self.secondary_pos.take().or_else(|| ui.input(|i| i.pointer.secondary_pressed().then(|| i.pointer.interact_pos()).flatten()));
             file_menu::publish_press(ui.ctx(), press);
+            // who speaks in the conversation: the bots, and the one this conversation belongs to
+            let faces = BotFaces { all: self.state.bot.profiles.iter().map(|b| (b.name.trim().to_string(), b.avatar)).collect(), own: self.state.thread_bot(&id).map(|b| b.name.trim().to_string()) };
+            ui.ctx().data_mut(|d| d.insert_temp(ui_key("bot-faces"), faces));
             let mut list = MessageList {
                 thread: t,
                 id: &id,
@@ -68,7 +76,7 @@ impl App {
                 // An explicit scroll, so that the view leaves the end it sticks to.
                 if let Some(y) = jump_y {
                     let origin = ui.cursor().min;
-                    ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + y), egui::vec2(1.0, 1.0)), Some(egui::Align::TOP));
+                    ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + y + if top > 0.0 { 8.0 } else { 0.0 }), egui::vec2(1.0, 1.0)), Some(egui::Align::TOP));
                 }
                 if stick {
                     ui.ctx().request_repaint();
@@ -76,7 +84,7 @@ impl App {
                 let col = width.min(COLUMN);
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(egui::vec2(col, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.add_space(8.0);
+                        ui.add_space(8.0 + top);
                         list.show(ui, actions);
                         // room for the floating box
                         ui.add_space(room);
@@ -101,7 +109,17 @@ impl App {
             if away {
                 self.jump_button(ui, out.inner_rect, &p);
             }
+            // drawn last, so that it is on top of the messages and takes the clicks
+            let greet: Vec<(String, f32)> = self.greet.iter().map(|(b, t)| (b.clone(), t.elapsed().as_secs_f32())).collect();
+            open_bot = participants_strip(ui, &bots, &greet, &p, strip);
         });
+        // a face at the top was clicked: that bot's own conversation
+        if let Some(bot) = open_bot {
+            if let Some(index) = self.state.bot.profiles.iter().position(|b| b.id == bot) {
+                let thread = self.state.bot_thread(&bot);
+                self.open_bot(index, thread);
+            }
+        }
     }
 
     /// No thread open: the start page. The message box sits right under the greeting, with where to work
@@ -267,7 +285,12 @@ impl App {
                     continue;
                 }
             }
-            if path.is_file() && crate::doctext::kind(&path).is_some() {
+            let remote = self.state.thread(id).is_some_and(|t| t.remote.is_some());
+            if remote && !path.is_file() {
+                errors.push(format!("{name}: {}", tr("Select individual files")));
+                continue;
+            }
+            if remote || (path.is_file() && crate::doctext::kind(&path).is_some()) {
                 if !self.draft.files.contains(&path) {
                     self.draft.files.push(path);
                 }
@@ -285,4 +308,105 @@ impl App {
         }
         self.paste_error = (!errors.is_empty()).then(|| errors.join("; "));
     }
+}
+
+/// The bots in the conversation, as faces at the top, centred with the name under each and nothing behind
+/// them. One that is working has a ring turning round its face and "Working…" under its name.
+/// The height the faces at the top take, which the messages leave free at their start.
+const STRIP_H: f32 = 108.0;
+/// How long a bot says "I'm here!" after being named.
+const GREETING: f32 = 3.2;
+
+/// The bots in the conversation, centred at the top over the messages. Each is a face with a small card under it:
+/// its name in bold and what it does. A bot that is working has a ring turning round its face; one that was just
+/// named says "I'm here!" with a smile in a bubble over its head, and one with nothing to do sleeps.
+/// Returns the bot whose face was clicked.
+fn participants_strip(ui: &mut egui::Ui, bots: &[(String, u8, bool, String)], greet: &[(String, f32)], p: &theme::Palette, area: egui::Rect) -> Option<String> {
+    use egui::{pos2, vec2, Color32, CornerRadius, Rect};
+    let mut open = None;
+    if bots.is_empty() {
+        return open;
+    }
+    const FACE: f32 = 46.0;
+    const GAP: f32 = 20.0;
+    const CARD_H: f32 = 50.0;
+    let time = ui.input(|i| i.time) as f32;
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let bold = style::bold_font(15.0);
+    // the card of each: its name and a small arrow, or its state, whichever is wider
+    let cards: Vec<_> = bots.iter().map(|(name, _, working, _)| {
+        let title = ui.painter().layout_no_wrap(format!("{name} ›"), bold.clone(), p.text);
+        let state = ui.painter().layout_no_wrap(if *working { tr("Working…") } else { tr("Idle") }.to_string(), small.clone(), if *working { p.accent } else { p.weak });
+        let width = (title.size().x.max(state.size().x) + 32.0).max(92.0);
+        (title, state, width)
+    }).collect();
+    let total = cards.iter().map(|c| c.2).sum::<f32>() + GAP * (bots.len() - 1) as f32;
+    let mut x = area.center().x - total / 2.0;
+    for ((name, avatar, working, bot), (title, state, width)) in bots.iter().zip(cards) {
+        let cell = Rect::from_min_size(pos2(x, area.top()), vec2(width, area.height()));
+        x += width + GAP;
+        let resp = ui.interact(cell, ui.make_persistent_id(("participant", bot)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let greeted = greet.iter().find(|(b, t)| b == bot && *t < GREETING).map(|(_, t)| *t);
+        let center = pos2(cell.center().x, cell.top() + 22.0 + FACE / 2.0);
+        // the card, with a soft shadow; the face sits on its top edge
+        let card = Rect::from_min_size(pos2(cell.left(), center.y + 8.0), vec2(width, CARD_H + 8.0));
+        let round = CornerRadius::same(16);
+        ui.painter().add(egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(34) }.as_shape(card, round));
+        ui.painter().rect(card, round, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        let text_top = center.y + FACE / 2.0 + 2.0;
+        ui.painter().galley(pos2(card.center().x - title.size().x / 2.0, text_top), title.clone(), p.text);
+        ui.painter().galley(pos2(card.center().x - state.size().x / 2.0, text_top + title.size().y + 1.0), state, p.weak);
+        // the face, breathing a little when it has nothing to do
+        let lift = if *working || greeted.is_some() { 0.0 } else { 1.5 * (time * 1.6).sin() };
+        let face = Rect::from_center_size(center + vec2(0.0, lift), egui::Vec2::splat(FACE));
+        // a white rim with a hairline outside it, and a soft shadow under the face
+        let rim = FACE / 2.0 + 3.0;
+        ui.painter().add(egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if ui.visuals().dark_mode { 130 } else { 52 }) }.as_shape(Rect::from_center_size(face.center(), egui::Vec2::splat(rim * 2.0)), CornerRadius::same(255)));
+        ui.painter().circle_filled(face.center(), rim, p.card);
+        ui.painter().circle_stroke(face.center(), rim, egui::Stroke::new(1.0, p.line));
+        super::sidebar::bot_image(ui, *avatar, FACE).corner_radius(FACE / 2.0).paint_at(ui, face);
+        if *working {
+            let radius = FACE / 2.0 + 4.5;
+            let start = time * 4.0;
+            let points: Vec<egui::Pos2> = (0..=18).map(|k| {
+                let a = start + k as f32 / 18.0 * 4.2;
+                center + vec2(a.cos(), a.sin()) * radius
+            }).collect();
+            let pulse = 0.5 + 0.5 * (time * 3.0).sin();
+            ui.painter().circle_stroke(center, radius, egui::Stroke::new(1.0, p.accent.gamma_multiply(0.15 + 0.25 * pulse)));
+            ui.painter().add(egui::Shape::line(points, egui::Stroke::new(2.5, p.accent)));
+            ui.ctx().request_repaint();
+        } else if greeted.is_none() {
+            // asleep: a "z" drifting up beside the face
+            let phase = (time * 0.5).fract();
+            let z = ui.painter().layout_no_wrap("z".into(), small.clone(), p.weak.gamma_multiply(1.0 - phase));
+            ui.painter().galley(pos2(face.right() - 2.0 + phase * 6.0, face.top() - 2.0 - phase * 10.0), z, p.weak);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        if let Some(t) = greeted {
+            // "I'm here!" and a smile in a bubble over the head, which hops once and fades at the end
+            let fade = ((GREETING - t) / 0.6).clamp(0.0, 1.0);
+            let hop = -5.0 * (t * 9.0).sin().abs() * (1.0 - t / GREETING);
+            let text = ui.painter().layout_no_wrap(tr("I'm here!").to_string(), style::bold_font(14.0), p.text.gamma_multiply(fade));
+            let bubble = Rect::from_center_size(pos2(center.x, face.top() - 14.0 + hop), vec2(text.size().x + 50.0, 28.0));
+            ui.painter().rect(bubble, CornerRadius::same(14), p.card.gamma_multiply(fade), egui::Stroke::new(1.0, p.line.gamma_multiply(fade)), egui::StrokeKind::Inside);
+            let tail = bubble.center_bottom();
+            ui.painter().add(egui::Shape::convex_polygon(vec![tail + vec2(-5.0, -1.0), tail + vec2(5.0, -1.0), tail + vec2(0.0, 6.0)], p.card.gamma_multiply(fade), egui::Stroke::NONE));
+            ui.painter().galley(pos2(bubble.left() + 14.0, bubble.center().y - text.size().y / 2.0), text.clone(), p.text);
+            // the smile: a yellow face with two eyes and a curve
+            let smile = pos2(bubble.right() - 17.0, bubble.center().y);
+            let ink = Color32::from_rgb(110, 70, 20).gamma_multiply(fade);
+            ui.painter().circle_filled(smile, 8.0, Color32::from_rgb(255, 205, 60).gamma_multiply(fade));
+            ui.painter().circle_filled(smile + vec2(-2.8, -2.0), 1.1, ink);
+            ui.painter().circle_filled(smile + vec2(2.8, -2.0), 1.1, ink);
+            let curve: Vec<egui::Pos2> = (0..=8).map(|k| { let a = 0.25 * std::f32::consts::PI + k as f32 / 8.0 * 0.5 * std::f32::consts::PI; smile + vec2(a.cos(), a.sin()) * 4.4 }).collect();
+            ui.painter().add(egui::Shape::line(curve, egui::Stroke::new(1.3, ink)));
+            ui.ctx().request_repaint();
+        }
+        if resp.clicked() {
+            open = Some(bot.clone());
+        }
+        resp.tip(name);
+    }
+    open
 }

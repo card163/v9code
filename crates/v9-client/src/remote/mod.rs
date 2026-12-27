@@ -2,7 +2,9 @@
 //! through the platform, `channel` the two together, `proto` what they say and `sync` how a
 //! conversation is kept equal on both.
 
+pub mod attachments;
 pub mod channel;
+use rustls::crypto::aws_lc_rs::default_provider as direct_provider;
 pub mod direct;
 pub mod manager;
 pub mod pipe;

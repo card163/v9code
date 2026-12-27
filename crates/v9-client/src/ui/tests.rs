@@ -60,7 +60,7 @@ fn chat_app(turns: usize, estimate: bool) -> (App, egui::Context, String) {
     let mut app = App::new(ctx.clone(), path.clone());
     let _ = std::fs::remove_file(&path);
     app.estimate_cold = estimate;
-    app.state.connections.push(crate::model::Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: String::new() });
+    app.state.connections.push(crate::model::Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: String::new(), preset: None });
     let id = app.state.new_thread("c", None);
     let t = app.state.thread_mut(&id).unwrap();
     for n in 0..turns {
@@ -309,45 +309,6 @@ fn usage_page_lists_each_free_reset_with_its_expiry() {
         assert!(second.top() > covers.bottom() && why.top() > second.bottom());
         assert!(title.left() >= 0.0 && title.right() <= width);
     }
-}
-
-#[test]
-fn status_bar_refreshes_memory_after_ten_seconds() {
-    let (mut app, ctx, _) = chat_app(1, false);
-    app.state.connections[0].address = "127.0.0.1:0".into();
-    let host = "127.0.0.1";
-    let render = |app: &mut App, status_bar: bool| {
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            if status_bar {
-                app.statusbar(ui);
-            } else {
-                app.server_trends(ui, &theme::pal(ui));
-            }
-        });
-        output.textures_delta.clear();
-    };
-
-    let recent = Instant::now() - Duration::from_secs(9);
-    app.server_stats.insert(host.into(), trend::ServerStats {
-        asked: recent,
-        pending: false,
-        result: Some(Ok(vec![[now_secs(), 1024, 100, 1, 1]])),
-    });
-    render(&mut app, true);
-    assert_eq!(app.server_stats[host].asked, recent);
-
-    let due = Instant::now() - Duration::from_secs(10);
-    app.server_stats.get_mut(host).unwrap().asked = due;
-    render(&mut app, false);
-    assert_eq!(app.server_stats[host].asked, due);
-    render(&mut app, true);
-    assert!(app.server_stats[host].asked > due);
-    assert!(app.server_stats[host].pending);
-    assert!(matches!(app.server_stats[host].result, Some(Ok(_))));
-
-    app.server_stats.get_mut(host).unwrap().asked = due;
-    render(&mut app, true);
-    assert_eq!(app.server_stats[host].asked, due);
 }
 
 #[test]
@@ -643,13 +604,6 @@ fn window_icons_switch_the_left_sidebar_and_keep_the_status_bar_at_the_bottom() 
     assert!(has_label(&chat, tr("Chats"), sidebar));
     let activity_bar = egui::Rect::from_min_max(egui::pos2(0.0, BAR_HEIGHT), egui::pos2(ACTIVITY_WIDTH, status.top()));
     for output in [&code, &chat] {
-        let chart_area = egui::Rect::from_min_max(status.min, egui::pos2(200.0, status.bottom()));
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Path(path) if path.points.len() == 2
-                && path.points.iter().all(|p| chart_area.contains(*p))
-                && (path.points[1].x - path.points[0].x - 40.0).abs() < 1.0
-                && path.points[1].y < path.points[0].y
-        )), "the compact memory chart should plot only the last 30 minutes");
         assert!(!has_label(output, "Status project", status));
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::LineSegment { points, .. } if points[0].x == points[1].x
@@ -662,6 +616,23 @@ fn window_icons_switch_the_left_sidebar_and_keep_the_status_bar_at_the_bottom() 
         )), "active mode should have no marker at the edge of the activity bar");
     }
     assert!(has_label(&chat, tr("Chat"), status));
+
+    app.state.bot.profiles.push(crate::model::Bot {
+        name: "Long bot name ".repeat(50),
+        ..Default::default()
+    });
+    let bots = click(&mut app, rail_at(23.0 + 132.0));
+    assert!(has_label(&bots, tr("Bot"), sidebar));
+    // editing is in the right-click menu of a bot, no longer a button on its row
+    assert!(!has_label(&bots, tr("Edit"), sidebar));
+    for label in [tr("Search threads"), tr("Chats"), "Other project"] {
+        assert!(!has_label(&bots, label, sidebar));
+    }
+    let width = app.side_w;
+    click(&mut app, rail_at(350.0));
+    assert_eq!(app.side_w, width);
+    let chat = click(&mut app, chat_icon);
+    assert!(has_label(&chat, tr("Search threads"), sidebar_top));
 
     let source = click(&mut app, source_icon);
     assert!(app.source_sidebar && app.sidebar_open && !app.state.code_mode);
@@ -2235,7 +2206,7 @@ fn the_list_shows_sub_threads_under_their_thread_and_a_search_finds_them() {
 #[test]
 fn a_sub_thread_can_run_on_another_agent() {
     let (mut app, _ctx, id) = chat_app(0, false);
-    app.state.connections.push(crate::model::Connection { id: "d".into(), name: "Codex".into(), address: "h:2".into(), token: "t".into(), agent: "codex".into() });
+    app.state.connections.push(crate::model::Connection { id: "d".into(), name: "Codex".into(), address: "h:2".into(), token: "t".into(), agent: "codex".into(), preset: None });
     let on = |app: &mut App, agent: &str| {
         let made = app.run_agent_op(&id, "spawn_thread", &serde_json::json!({"prompt": "review it", "agent": agent}))?;
         Ok::<_, String>(app.state.thread(made["id"].as_str().unwrap()).unwrap().connection.clone())
@@ -2475,7 +2446,7 @@ fn account_page_shows_who_is_signed_in() {
 fn account_page_lists_the_devices_and_who_is_online() {
     let (mut app, ctx, mut frame, _) = account_app();
     app.account.pretend_signed_in("Jack", None);
-    let device = |id: &str, name: &str, online: bool, kind: &str| crate::account::Device { id: id.into(), name: name.into(), platform: "macos".into(), app_version: "0.0.17".into(), kind: kind.into(), allow_remote: kind == "client", online, public_key: None };
+    let device = |id: &str, name: &str, online: bool, kind: &str| crate::account::Device { device_icon: String::new(), id: id.into(), name: name.into(), platform: "macos".into(), app_version: "0.0.17".into(), kind: kind.into(), allow_remote: kind == "client", online, public_key: None };
     // the platform's list is a moment old: it still says this computer is offline; the window knows better
     app.account.pretend_devices("me", true, vec![device("me", "jack", false, "client"), device("pc", "Office PC", true, "client"), device("old", "Old Mac", false, "client")]);
     app.open_settings_page("Account");
@@ -2502,7 +2473,7 @@ fn account_page_lists_the_devices_and_who_is_online() {
 use crate::remote::manager::HostCmd;
 
 fn remote_device(id: &str, name: &str, online: bool, key: Option<&str>) -> crate::account::Device {
-    crate::account::Device { id: id.into(), name: name.into(), platform: "windows".into(), app_version: "0.0.17".into(), kind: "client".into(), allow_remote: true, online, public_key: key.map(String::from) }
+    crate::account::Device { device_icon: String::new(), id: id.into(), name: name.into(), platform: "windows".into(), app_version: "0.0.17".into(), kind: "client".into(), allow_remote: true, online, public_key: key.map(String::from) }
 }
 
 fn texts(out: &egui::FullOutput) -> Vec<String> {
@@ -2608,14 +2579,19 @@ fn what_a_controlling_device_asks_is_done_like_the_user_would_without_touching_t
     let (mut app, _, thread) = chat_app(1, false);
     app.draft.text = "something I am typing".into();
     app.state.thread_mut(&thread).unwrap().live = true;
-    app.state.thread_mut(&thread).unwrap().items.push(Item::Permission { req: "r1".into(), title: "Run it?".into(), options: vec![crate::model::OptionRow { id: "y".into(), name: "Yes".into(), kind: "allow".into() }], answer: None });
+
 
     app.carry_out(HostCmd::Send { thread: thread.clone(), text: "run the tests".into() });
     let items = &app.state.thread(&thread).unwrap().items;
     assert!(items.iter().any(|i| matches!(i, Item::User(t) if t.contains("run the tests"))), "{items:?}");
     assert_eq!(app.draft.text, "something I am typing", "the box of the person at this computer is untouched");
 
+    app.state.thread_mut(&thread).unwrap().items.push(Item::Permission { req: "r1".into(), title: "Run it?".into(), options: vec![crate::model::OptionRow { id: "y".into(), name: "Yes".into(), kind: "allow".into() }], answer: None });
+    app.state.thread_mut(&thread).unwrap().busy = true;
+    app.carry_out(HostCmd::Answer { thread: thread.clone(), req: "r1".into(), option: Some("invalid".into()) });
+    assert!(matches!(app.state.thread(&thread).unwrap().items.last(), Some(Item::Permission {answer: None,..})));
     app.carry_out(HostCmd::Answer { thread: thread.clone(), req: "r1".into(), option: Some("y".into()) });
+    app.carry_out(HostCmd::Answer { thread: thread.clone(), req: "r1".into(), option: None });
     assert!(app.state.thread(&thread).unwrap().items.iter().any(|i| matches!(i, Item::Permission { answer: Some(a), .. } if a == "Yes")), "the card shows the answer");
     app.carry_out(HostCmd::Cancel { thread });
 }
@@ -2656,7 +2632,25 @@ fn devices_app(devices: Vec<crate::account::Device>) -> (App, egui::Context, efr
 
 fn computer(id: &str, name: &str, platform: &str, online: bool, kind: &str) -> crate::account::Device {
     let key = crate::remote::secure::Identity::generate().public;
-    crate::account::Device { id: id.into(), name: name.into(), platform: platform.into(), app_version: "0.0.17".into(), kind: kind.into(), allow_remote: true, online, public_key: Some(key) }
+    crate::account::Device { device_icon: String::new(), id: id.into(), name: name.into(), platform: platform.into(), app_version: "0.0.17".into(), kind: kind.into(), allow_remote: true, online, public_key: Some(key) }
+}
+
+#[test]
+fn chat_button_restores_plain_thread_after_bot_chat() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    let plain = app.state.new_thread("local", None);
+    app.state.selected = Some(plain.clone());
+    let mut bots = crate::model::Bots::default();
+    bots.profiles.push(crate::model::Bot {
+        name: "Atlas".into(), instructions: "Translate".into(), ..Default::default()
+    });
+    bots.enabled = true;
+    app.switch_bots(bots);
+    assert!(app.bot_sidebar && app.state.bot.active().is_some());
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    click_at(&mut app, &ctx, &mut frame, egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + 23.0));
+    assert!(!app.bot_sidebar && app.state.bot.active().is_none());
+    assert_eq!(app.state.selected, Some(plain));
 }
 
 #[test]
@@ -2666,31 +2660,37 @@ fn the_devices_button_switches_the_sidebar_like_the_source_control_button() {
     app.state.code_mode = true;
     let at = |n: f32| egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + 23.0 + n * (30.0 + 14.0));
     draw_frame(&mut app, &ctx, &mut frame, vec![]); // widgets are hit-tested against the previous frame
-    // chat, code, source control, then the devices
-    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    // The team directory also works in code mode and gives way to devices.
+    click_at(&mut app, &ctx, &mut frame, at(5.0));
+    assert!(app.teams.open && app.state.code_mode);
+    // chat, code, source control, bots, then the devices
+    click_at(&mut app, &ctx, &mut frame, at(4.0));
     assert!(app.devices_sidebar && !app.source_sidebar);
+    assert!(!app.teams.open);
     assert!(!app.state.code_mode, "other computers' conversations are read as a chat");
     // the source control button takes the sidebar back, and the devices button again
     click_at(&mut app, &ctx, &mut frame, at(2.0));
     assert!(app.source_sidebar && !app.devices_sidebar);
-    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    click_at(&mut app, &ctx, &mut frame, at(4.0));
     assert!(app.devices_sidebar && !app.source_sidebar);
     // chat brings the threads back
     click_at(&mut app, &ctx, &mut frame, at(0.0));
     assert!(!app.devices_sidebar && !app.source_sidebar);
     // pressing the devices button while it is the one in front folds the sidebar, as the others do
-    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    click_at(&mut app, &ctx, &mut frame, at(4.0));
     assert!(app.sidebar_open);
-    click_at(&mut app, &ctx, &mut frame, at(3.0));
+    click_at(&mut app, &ctx, &mut frame, at(4.0));
     assert!(!app.sidebar_open);
 }
 
 #[test]
 fn the_devices_sidebar_has_a_card_for_each_computer_that_can_be_controlled() {
+    let mut pc = computer("pc", "Office PC", "windows", true, "client");
+    pc.device_icon = "cat".into();
     let (mut app, ctx, mut frame) = devices_app(vec![
         computer("me", "jack", "macos", true, "client"),
         computer("mac", "Studio Mac", "macos", true, "client"),
-        computer("pc", "Office PC", "windows", true, "client"),
+        pc,
         computer("lin", "Build box", "linux", false, "client"),
         computer("web", "Chrome on Mac", "web", true, "web"),
     ]);
@@ -2702,7 +2702,12 @@ fn the_devices_sidebar_has_a_card_for_each_computer_that_can_be_controlled() {
     assert!(!seen.iter().any(|t| t == "jack" || t == "Chrome on Mac"), "not this computer, and not a browser page: {seen:?}");
     assert_eq!(seen.iter().filter(|t| *t == tr("Online")).count(), 2);
     assert_eq!(seen.iter().filter(|t| *t == tr("Offline")).count(), 1);
-    assert!(seen.iter().any(|t| t == tr("Search threads")), "the search box stays on top");
+    assert!(seen.iter().any(|t| t == tr("Search devices")), "the search box stays on top");
+
+    // The configured cat avatar and the larger default Mac screen both appear.
+    let shapes = flat_shapes(&out);
+    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Ellipse(e) if e.fill == egui::Color32::from_rgb(255, 175, 76) && e.radius.x > 15.)));
+    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if (r.rect.width() - 13. * 38. / 22.).abs() < 0.1 && (r.rect.height() - 9. * 38. / 22.).abs() < 0.1)));
 
     // each system has its own mark
     use super::remote::platform_icon;
@@ -2989,7 +2994,7 @@ fn the_footer_of_a_copy_shows_what_the_other_device_shows_and_the_status_line_sa
     copy.live = true;
     copy.items.push(Item::User("hi".into()));
     copy.usage = Some((50, 100));
-    copy.remote.as_mut().unwrap().view = crate::model::RemoteView { project_id: Some("p".into()), project: Some("api".into()), branch: Some("main".into()), agent: "Claude".into(), agent_kind: String::new() };
+    copy.remote.as_mut().unwrap().view = crate::model::RemoteView { can_edit: true, project_id: Some("p".into()), project: Some("api".into()), branch: Some("main".into()), agent: "Claude".into(), agent_kind: String::new() };
     app.state.threads.push(copy);
     app.state.selected = Some(id.clone());
     draw_frame(&mut app, &ctx, &mut frame, vec![]);
@@ -3099,4 +3104,544 @@ fn another_computer_taking_over_this_one_is_a_notification() {
     app.remote.close_host("pc");
     app.note_sessions();
     assert_eq!(app.notices.unread(), 0, "ending it here is not news either");
+}
+
+#[test]
+fn remote_edits_keep_the_manual_title_and_remove_children_on_delete() {
+    use crate::remote::manager::HostCmd;
+    let (mut app, _ctx, thread) = chat_app(0, false);
+    app.carry_out(HostCmd::RenameThread { thread: thread.clone(), title: "手动标题".into() });
+    app.state.push_user(&thread, "first message");
+    let t = app.state.thread(&thread).unwrap();
+    assert!(t.title_given);
+    assert_eq!(t.title, "手动标题");
+    let child = app.state.new_child_thread(&thread, "child", None).unwrap();
+    app.carry_out(HostCmd::DeleteThread { thread: thread.clone() });
+    assert!(app.state.thread(&thread).is_none());
+    assert!(app.state.thread(&child).is_none());
+}
+
+#[test]
+fn tab_arrows_and_wheel_keep_the_manual_position_until_selection_changes() {
+    let (mut app, ctx, first) = chat_app(1, false);
+    theme::install(&ctx);
+    app.state.thread_tabs = vec![first.clone()];
+    for i in 0..10 {
+        let id = app.state.new_thread("c", None);
+        app.state.thread_mut(&id).unwrap().title = format!("Long conversation number {i}");
+        app.state.thread_tabs.push(id);
+    }
+    app.state.selected = Some(first.clone());
+    let frame = |app: &App, events| {
+        let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520., 48.))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.thread_tab_strip(ui, &theme::pal(ui), &mut Vec::new());
+            });
+        });
+        output.textures_delta.clear();
+        ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::NULL.with("thread_tabs_scroll_state"))).unwrap().0
+    };
+    let click = |app: &App, x| {
+        let pos = egui::pos2(x, 24.);
+        frame(app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        for _ in 0..30 { frame(app, vec![]); }
+        frame(app, vec![])
+    };
+    frame(&app, vec![]);
+    assert!(click(&app, 497.) > 230.);
+    assert!(click(&app, 497.) > 470.);
+    assert!((click(&app, 23.) - 240.).abs() < 2.);
+    let wheel = |dy| {
+        frame(&app, vec![egui::Event::PointerMoved(egui::pos2(240., 24.))]);
+        frame(&app, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]);
+        for _ in 0..30 { frame(&app, vec![]); }
+        frame(&app, vec![])
+    };
+    let right = wheel(-100.);
+    assert!(right > 250.);
+    assert!(wheel(100.) < right - 10.);
+    assert_eq!(app.state.selected.as_ref(), Some(&first));
+    app.state.selected = app.state.thread_tabs.last().cloned();
+    for _ in 0..30 { frame(&app, vec![]); }
+    assert!(frame(&app, vec![]) > 500.);
+}
+
+#[test]
+fn nobody_can_use_the_window_before_signing_in() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.require_login = true;
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    let title = text_at(&out, tr("Sign in or register"));
+    let button = text_at(&out, tr("Continue"));
+    assert!((title.x - 500.0).abs() < 2.0 && (button.x - 500.0).abs() < 2.0, "{title:?} {button:?}");
+    assert!(((title.y + button.y) / 2.0 - 400.0).abs() < 6.0, "{title:?} {button:?}");
+    for want in [tr("Sign in or register"), tr("Continue"), tr("Or"), tr("11-digit mobile number")] {
+        assert!(seen.iter().any(|t| t == want), "{want} in {seen:?}");
+    }
+    assert!(seen.iter().any(|t| *t == trf("Continue with {}", &["GitHub"])) && seen.iter().any(|t| *t == trf("Continue with {}", &["Google"])));
+    // none of the rest of the window is there: no conversation, no box, no status bar
+    assert!(!seen.iter().any(|t| t.starts_with("question 0") || t.starts_with("Ask anything") || t == "Chat"), "{seen:?}");
+    // the shortcut for the settings does not get around it
+    draw_frame(&mut app, &ctx, &mut frame, vec![egui::Event::Key { key: egui::Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+    assert!(!app.settings_open || !texts(&draw_frame(&mut app, &ctx, &mut frame, vec![])).iter().any(|t| t == tr("Appearance")));
+
+    // signed in: the window is there
+    app.account.pretend_signed_in("Jack", None);
+    app.settings_open = false;
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| t.starts_with("Ask anything")) && !seen.iter().any(|t| t == tr("Sign in or register")), "{seen:?}");
+
+    // and signing out brings the gate back
+    app.account.sign_out();
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&draw_frame(&mut app, &ctx, &mut frame, vec![]));
+    assert!(seen.iter().any(|t| t == tr("Sign in or register")), "{seen:?}");
+}
+
+#[test]
+fn login_gate_sms_step_masks_the_number_and_allows_switching() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.require_login = true;
+    app.login.phone = "17712340935".into();
+    app.account.pretend_code("17712340935", 58);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let first = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    click_at(&mut app, &ctx, &mut frame, text_at(&first, tr("Continue")));
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    assert!(seen.iter().any(|s| s.contains("177****0935")), "{seen:?}");
+    assert!(!seen.iter().any(|s| s.contains("17712340935") || s.contains("Google") || s.contains("GitHub")));
+    assert!(seen.iter().any(|s| s.contains("(5")), "{seen:?}");
+    let title = text_at(&out, tr("Check your phone"));
+    let switch = text_at(&out, tr("Use another phone number"));
+    assert!((title.x - 500.).abs() < 2. && (switch.x - 500.).abs() < 2. && ((title.y + switch.y) / 2. - 400.).abs() < 6., "{title:?} {switch:?}");
+    app.account.pretend_code("17712340935", 0);
+    let ready = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(texts(&ready).iter().any(|s| s == tr("Resend code")));
+    click_at(&mut app, &ctx, &mut frame, switch);
+    let back = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(texts(&back).iter().any(|s| s == tr("Sign in or register")));
+    assert!(app.login.phone.is_empty() && app.login.code.is_empty());
+}
+
+#[test]
+fn the_efforts_an_administrator_limits_are_left_out_of_the_picker_and_a_thread_is_moved_to_an_allowed_one() {
+    use v9_core::acp::parse_choices;
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.account.pretend_signed_in("Me", None);
+    let offered = |model: &str, effort: &str| parse_choices(&serde_json::json!({"configOptions": [
+        {"id": "model", "category": "model", "currentValue": model, "options": [{"value": "small", "name": "Small"}, {"value": "big", "name": "Big"}]},
+        {"id": "effort", "category": "thought_level", "currentValue": effort, "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]},
+    ]}));
+    app.state.thread_mut(&id).unwrap().live = true;
+    app.state.apply(Event::Choices { thread: id.clone(), choices: offered("big", "high") });
+    let names = |c: &v9_core::acp::Choice| c.options.iter().map(|o| o.value.clone()).collect::<Vec<_>>();
+    let choices = app.state.thread(&id).unwrap().choices.clone();
+
+    let (model, effort) = (choices.model.as_ref().unwrap(), choices.effort.as_ref().unwrap());
+
+    // no limit: everything
+    assert_eq!(names(&app.limited(ChoiceKind::Effort, effort)), ["low", "medium", "high"]);
+    // a value or a name, in any case
+    app.account.pretend_limits(&["low", "Medium"]);
+    assert_eq!(names(&app.limited(ChoiceKind::Effort, effort)), ["low", "medium"]);
+    // models are never limited
+    assert_eq!(names(&app.limited(ChoiceKind::Model, model)), ["small", "big"]);
+    // a limit that matches nothing the agent offers does not leave the user with nothing
+    app.account.pretend_limits(&["nothing-like-it"]);
+    assert_eq!(names(&app.limited(ChoiceKind::Effort, effort)), ["low", "medium", "high"]);
+    assert!(app.allows(ChoiceKind::Effort, &effort.options, "high"));
+
+    // the thread runs on "high": it is moved to the first one allowed, once, and the model is left alone
+    app.account.pretend_limits(&["low", "medium"]);
+    app.state.selected = Some(id.clone());
+    app.enforce_choice_limits();
+    assert_eq!(app.state.wanted_choices(&id).get(ChoiceKind::Effort), Some("low"));
+    assert_eq!(app.state.wanted_choices(&id).get(ChoiceKind::Model), None);
+    // an agent that keeps the value is not asked again
+    let asked = app.enforced.len();
+    app.enforce_choice_limits();
+    assert_eq!(app.enforced.len(), asked);
+}
+
+#[test]
+fn bot_model_follows_selected_profile() {
+    let (mut app, _ctx, id) = chat_app(0, false);
+    let t = app.state.thread_mut(&id).unwrap();
+    t.live = true;
+    t.choices = acp::parse_choices(&serde_json::json!({"models": {
+        "currentModelId":"base", "availableModels":[
+            {"modelId":"base","name":"Base"}, {"modelId":"a","name":"A"}, {"modelId":"b","name":"B"}
+        ]
+    }}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.backend.set_intercept(move |cmd| {
+        if let Cmd::BotPrompt { model, previous, text, .. } = cmd {
+            tx.send((model.clone(), previous.clone(), text.clone())).unwrap();
+        }
+        true
+    });
+    let choices = app.state.thread(&id).unwrap().choices.clone();
+    let mut id = id;
+    for (index, name) in ["a", "b"].into_iter().enumerate() {
+        let mut bots = app.state.bot.clone();
+        bots.enabled = true;
+        bots.profiles.push(crate::model::Bot {
+            name: name.into(), instructions: format!("Role {name}"), model: Some(name.into()), ..Default::default()
+        });
+        bots.selected = index;
+        app.switch_bots(bots);
+        id = app.state.new_thread("c", None);
+        let t = app.state.thread_mut(&id).unwrap();
+        t.choices = choices.clone();
+        t.live = true;
+        app.draft.text = "Hello".into();
+        app.send(&id);
+        let (model, previous, text) = rx.try_recv().unwrap();
+        assert_eq!(model, name);
+        assert_eq!(previous, "base");
+        assert!(text.contains(&format!("Role {name}")));
+        app.state.apply(Event::Done { thread: id.clone(), result: Ok("end_turn".into()) });
+    }
+    app.state.bot.profiles[1].model = Some("missing".into());
+    app.draft.text = "Keep this".into();
+    app.send(&id);
+    assert_eq!(app.draft.text, "Keep this");
+    assert!(!app.state.thread(&id).unwrap().busy);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn bot_histories_survive_switch_rename_and_restart() {
+    use crate::model::{Bot, Bots};
+    let (mut app, _ctx, plain) = chat_app(1, false);
+    app.draft.text = "plain draft".into();
+    let profile = |name: &str| Bot { name: name.into(), instructions: name.into(), ..Default::default() };
+    app.switch_bots(Bots { profiles: vec![profile("A"), profile("B")], enabled: true, selected: 0 });
+    assert!(app.state.selected.is_none());
+    assert!(app.draft.text.is_empty());
+    let a = app.state.new_thread("c", None);
+    app.state.push_user(&a, "A only");
+    app.state.thread_mut(&a).unwrap().session = Some("session-a".into());
+    app.state.tend_thread_tabs();
+    let other = app.state.new_thread("c", Some("project"));
+    app.state.tend_thread_tabs();
+    app.apply(Action::Select(a.clone()));
+    app.draft.text = "A draft".into();
+    let mut bots = app.state.bot.clone();
+    bots.selected = 1;
+    app.switch_bots(bots);
+    assert!(app.state.selected.is_none());
+    assert!(app.draft.text.is_empty());
+    let b = app.state.new_thread("c", None);
+    app.state.tend_thread_tabs();
+    assert!(app.state.thread(&b).unwrap().session.is_none());
+    assert_eq!(app.state.threads.iter().filter(|t| app.state.visible_thread(t)).count(), 1);
+    let child = app.state.new_child_thread(&a, "Background", None).unwrap();
+    assert_eq!(app.state.thread_bot(&child).unwrap().name, "A");
+    assert!(!app.state.visible_thread(app.state.thread(&child).unwrap()));
+    app.state.push_user(&b, "B only");
+    let mut bots = app.state.bot.clone();
+    bots.selected = 0;
+    bots.profiles[0].name = "Renamed".into();
+    app.switch_bots(bots);
+    assert_eq!(app.state.selected.as_ref(), Some(&a));
+    assert_eq!(app.draft.text, "A draft");
+    assert_eq!(app.state.thread(&a).unwrap().session.as_deref(), Some("session-a"));
+    assert_eq!(app.state.thread_bot(&a).unwrap().name, "Renamed");
+    assert_eq!(app.state.close_thread_tab(&a), Some(other));
+    let path = std::env::temp_dir().join(format!("v9-bot-{}.json", crate::model::new_id()));
+    std::fs::write(&path, serde_json::to_vec(&app.state).unwrap()).unwrap();
+    app.state = crate::store::load(&path);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(app.state.selected.as_ref(), Some(&a));
+    let mut bots = app.state.bot.clone();
+    bots.selected = 1;
+    app.switch_bots(bots);
+    assert_eq!(app.state.selected.as_ref(), Some(&b));
+    assert!(!app.state.visible_thread(app.state.thread(&a).unwrap()));
+    assert!(app.state.close_thread_tab(&b).is_none());
+    let _cached = serde_json::to_vec(&app.state).unwrap();
+    let mut bots = app.state.bot.clone();
+    bots.remove_selected();
+    app.switch_bots(bots);
+    assert_eq!(app.state.selected.as_ref(), Some(&plain));
+    assert_eq!(app.draft.text, "plain draft");
+    app.state = serde_json::from_slice(&serde_json::to_vec(&app.state).unwrap()).unwrap();
+    assert!(app.state.visible_thread(app.state.thread(&b).unwrap()));
+    assert!(!app.state.visible_thread(app.state.thread(&a).unwrap()));
+}
+
+#[test]
+fn bot_agent_and_avatar_survive_restart_and_route_new_chats() {
+    let (mut app, _, plain) = chat_app(1, false);
+    let mut second = app.state.connections[0].clone();
+    second.id = "second".into();
+    app.state.connections.push(second);
+    let mut bots = app.state.bot.clone();
+    bots.enabled = true;
+    bots.profiles.push(crate::model::Bot {
+        name: "Nova".into(), instructions: "Brief".into(), avatar: 19,
+        connection: Some("second".into()), ..Default::default()
+    });
+    app.switch_bots(serde_json::from_slice(&serde_json::to_vec(&bots).unwrap()).unwrap());
+    assert_eq!(app.state.bot.active().unwrap().avatar, 19);
+    app.tend_start_thread();
+    let start = app.state.selected.clone().unwrap();
+    assert_eq!(app.state.thread(&start).unwrap().connection, "second");
+    assert_eq!(app.state.thread(&plain).unwrap().connection, "c");
+    app.state.bot.profiles[0].model = Some("specific".into());
+    assert_eq!(app.state.bot_model_for_thread(&start), Some("specific"));
+    app.state.thread_mut(&start).unwrap().connection = "c".into();
+    assert_eq!(app.state.bot_model_for_thread(&start), None);
+    app.state.connections.pop();
+    assert!(app.connection_for_new().is_none());
+    let legacy: crate::model::Bot = serde_json::from_str(r#"{"name":"Bot","instructions":"Brief"}"#).unwrap();
+    assert_eq!((legacy.avatar, legacy.connection), (0, None));
+}
+
+#[test]
+fn bot_avatar_picker_renders_twenty_and_selects_last() {
+    let (mut app, ctx, _) = chat_app(0, false);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut bots = app.state.bot.clone();
+    bots.profiles.push(Default::default());
+    app.settings_open = false;
+    app.bot_editor = Some(bots);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let faces: Vec<_> = flat_shapes(&out).into_iter().filter_map(|shape| match shape {
+        egui::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default()
+            && r.rect.left() > ACTIVITY_WIDTH && (24.0..=54.1).contains(&r.rect.width()) => Some(r.rect.center()),
+        _ => None,
+    }).collect();
+    assert!(app.bot_editor.is_some());
+    assert_eq!(faces.len(), 20);
+    click_at(&mut app, &ctx, &mut frame, faces[19]);
+    assert_eq!(app.bot_editor.as_ref().unwrap().profiles[0].avatar, 19);
+}
+
+#[test]
+fn an_agent_talks_in_a_project_conversation() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "Shop".into(), path: "/tmp".into(), extra: vec![], pinned: false });
+    let none = |a: &mut App, op: &str, args: serde_json::Value| a.run_agent_op(&id, op, &args);
+    assert_eq!(none(&mut app, "list_projects", serde_json::json!({})).unwrap()[0]["name"], "Shop");
+    let selected = app.state.selected.clone();
+    let made = none(&mut app, "send_message", serde_json::json!({"text": "status?", "project": "p"})).unwrap();
+    let new = made["id"].as_str().unwrap().to_string();
+    assert_eq!(app.state.selected, selected, "the window stays where it was");
+    assert_eq!(app.state.thread(&new).unwrap().project.as_deref(), Some("p"));
+    let listed = none(&mut app, "list_threads", serde_json::json!({"project": "p"})).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    let read = none(&mut app, "read_thread", serde_json::json!({"id": new})).unwrap();
+    assert_eq!(read["messages"][0]["text"], "status?");
+    // a project that has conversations: the sender must choose one (it is told which there are) or ask for a new one
+    let refused = none(&mut app, "send_message", serde_json::json!({"text": "again", "project": "shop"})).unwrap_err();
+    assert!(refused.contains(&new) && refused.contains("status?") && refused.contains("\"new\": true"), "{refused}");
+    // busy: it is answering
+    assert!(none(&mut app, "send_message", serde_json::json!({"text": "again", "id": new})).is_err(), "busy");
+    { let t = app.state.thread_mut(&new).unwrap(); t.busy = false; t.connecting = false; }
+    let again = none(&mut app, "send_message", serde_json::json!({"text": "again", "id": new})).unwrap();
+    assert_eq!(again["id"], made["id"]);
+    let fresh = none(&mut app, "send_message", serde_json::json!({"text": "other", "project": "SHOP", "new": true})).unwrap();
+    assert_ne!(fresh["id"], made["id"]);
+    // list_threads gives what each is about, by project name too
+    let listed = none(&mut app, "list_threads", serde_json::json!({"project": "shop"})).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert_eq!(listed[1]["started_with"], "status?");
+    assert!(none(&mut app, "send_message", serde_json::json!({"text": "x", "id": id})).is_err(), "not into its own conversation");
+    assert!(none(&mut app, "send_message", serde_json::json!({"text": "x", "project": "nope"})).is_err());
+    // the team operations answer even when nobody is signed in
+    assert!(none(&mut app, "comment_issue", serde_json::json!({"id": 1, "body": "hi"})).is_err());
+    assert!(none(&mut app, "dm_send", serde_json::json!({"peer": 2, "text": "hi"})).is_err());
+    assert_eq!(none(&mut app, "team_overview", serde_json::json!({})).unwrap()["teams"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn an_at_mention_hands_the_conversation_to_a_bot() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review code".into(), ..Default::default() };
+    let bot_id = bot.id.clone();
+    app.state.bot.profiles.push(bot);
+    app.draft.text = "@CodeHelper, please check the cache".into();
+    app.send(&id);
+    // the user's words stay in the conversation, with a note of where they went
+    let t = app.state.thread(&id).unwrap();
+    assert!(t.items.iter().any(|i| matches!(i, Item::User(x) if x.starts_with("@CodeHelper"))));
+    assert!(t.items.iter().any(|i| matches!(i, Item::Notice(x) if x.starts_with("ℹ ") && x.contains("Code Helper"))));
+    assert!(app.draft.text.is_empty());
+    assert!(!t.busy, "no turn is waiting in the conversation the message came from");
+    assert_eq!(app.greet.len(), 1, "the named bot answers \"I'm here!\"");
+    assert_eq!(app.greet[0].0, bot_id);
+    assert_eq!(app.state.selected.as_deref(), Some(id.as_str()), "the window stays");
+    // the bot has a conversation of its own that got the context
+    let theirs = app.state.threads.iter().find(|t| t.bot_id.as_deref() == Some(bot_id.as_str())).expect("bot thread");
+    assert_eq!(app.state.bot.profiles[0].last_thread.as_deref(), Some(theirs.id.as_str()));
+    let said = theirs.items.iter().find_map(|i| if let Item::User(x) = i { Some(x.clone()) } else { None }).unwrap();
+    assert!(said.contains("question 0") && said.contains("CodeHelper, please check the cache") && !said.contains("@CodeHelper"), "{said}");
+    // the bot is told where the message came from and how to answer there
+    assert!(said.contains(&format!("id {id}")) && said.contains("post_reply"), "{said}");
+    let theirs = theirs.id.clone();
+    app.run_agent_op(&theirs, "post_reply", &serde_json::json!({"id": id, "text": "The cache is fine."})).unwrap();
+    let t = app.state.thread(&id).unwrap();
+    assert!(matches!(t.items.last(), Some(Item::Agent(x)) if x.starts_with("**Code Helper**") && x.contains("The cache is fine.")));
+    assert!(app.run_agent_op(&theirs, "post_reply", &serde_json::json!({"id": theirs, "text": "x"})).is_err());
+    assert!(app.run_agent_op(&theirs, "post_reply", &serde_json::json!({"id": "nope", "text": "x"})).is_err());
+    // a bot does not hand a message to itself, and unknown names are ordinary text
+    assert!(super::send::mentioned_bots("@CodeHelper hi", &app.state.bot.profiles, Some(bot_id.as_str())).is_empty());
+    assert!(super::send::mentioned_bots("@nobody hi", &app.state.bot.profiles, None).is_empty());
+}
+
+#[test]
+fn quota_operation_reports_unavailable_and_last_reported_windows() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    let connection = app.state.connections[0].id.clone();
+    let read = app.run_agent_op(&id, "read_quota", &serde_json::json!({})).unwrap();
+    assert_eq!(read["connections"][0]["source"], "unavailable");
+    app.state.limits.push((connection, vec![crate::model::QuotaWindow {
+        window: "five_hour".into(), used: 0.25, resets_at: 12345,
+    }]));
+    let read = app.run_agent_op(&id, "read_quota", &serde_json::json!({})).unwrap();
+    assert_eq!(read["connections"][0]["source"], "last_reported");
+    assert_eq!(read["connections"][0]["windows"][0]["used"], 0.25);
+    assert_eq!(read["connections"][0]["windows"][0]["resets_at"], 12345);
+}
+
+#[test]
+fn a_bots_words_show_its_face_and_name() {
+    let ctx = egui::Context::default();
+    let p = crate::theme::palette(true);
+    let undone = std::collections::HashSet::new();
+    let draw = |faces: Option<BotFaces>, text: &str| {
+        let item = Item::Agent(text.into());
+        let mut seen = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0))), ..Default::default() }, |ui| {
+            ui.ctx().data_mut(|d| { match &faces { Some(f) => { d.insert_temp(ui_key("bot-faces"), f.clone()); } None => { d.remove::<BotFaces>(ui_key("bot-faces")); } } });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let top = ui.cursor().top();
+                item_ui(ui, "t", &item, &mut Vec::new(), &p, 700.0, &undone);
+                seen.push(ui.cursor().top() - top);
+            });
+        });
+        out.textures_delta.clear();
+        seen[0]
+    };
+    let faces = BotFaces { all: vec![("小V".into(), 3)], own: Some("小V".into()) };
+    let plain = draw(None, "hello");
+    let own = draw(Some(faces.clone()), "hello");
+    let posted = draw(Some(BotFaces { own: None, ..faces.clone() }), "**小V**\n\nhello");
+    let twice = draw(Some(BotFaces { own: None, ..faces.clone() }), "**小V**\n\n**小V**\n\nhello");
+    let stranger = draw(Some(BotFaces { own: None, ..faces }), "**Nobody**\n\nhello");
+    assert!(own > plain + 20.0, "a bot's text sits under its name: {own} vs {plain}");
+    assert!((posted - own).abs() < 1.0, "a message put in by a bot looks the same");
+    assert!((twice - own).abs() < 1.0, "the name is not said twice");
+    assert!((stranger - draw(None, "**Nobody**\n\nhello")).abs() < 1.0, "an unknown name is plain text");
+}
+
+#[test]
+fn the_bots_in_a_conversation_are_listed_and_show_when_they_work() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), avatar: 4, ..Default::default() };
+    app.state.bot.profiles.push(bot);
+    app.state.bot.profiles.push(crate::model::Bot { name: "Idle".into(), instructions: "x".into(), ..Default::default() });
+    assert!(app.state.bot_participants(&id).is_empty());
+    app.draft.text = "@CodeHelper look at this".into();
+    app.send(&id);
+    let who = app.state.bot_participants(&id);
+    assert_eq!(who.len(), 1);
+    assert_eq!((who[0].0.as_str(), who[0].1), ("Code Helper", 4));
+    assert!(who[0].2, "its own conversation is working on it");
+    // a bot that only put a message in is there too
+    app.state.thread_mut(&id).unwrap().items.push(Item::Agent("**Idle**\n\nhi".into()));
+    let who = app.state.bot_participants(&id);
+    assert_eq!(who.iter().map(|w| (w.0.as_str(), w.2)).collect::<Vec<_>>(), vec![("Code Helper", true), ("Idle", false)]);
+}
+
+#[test]
+fn a_face_at_the_top_opens_that_bots_conversation() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.bot.profiles.push(crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), ..Default::default() });
+    let bot = app.state.bot.profiles[0].id.clone();
+    app.draft.text = "@CodeHelper look".into();
+    app.send(&id);
+    let who = app.state.bot_participants(&id);
+    assert_eq!(who[0].3, bot);
+    let theirs = app.state.bot_thread(&bot).expect("the bot has a conversation");
+    assert_ne!(theirs, id);
+    assert!(app.open_bot(0, Some(theirs.clone())));
+    assert_eq!(app.state.selected.as_deref(), Some(theirs.as_str()));
+    assert_eq!(app.state.active_bot_id(), Some(bot.as_str()));
+    // a bot without a name cannot be opened
+    app.state.bot.profiles.push(crate::model::Bot::default());
+    assert!(!app.open_bot(1, None));
+}
+
+#[test]
+fn what_a_bot_sends_into_a_conversation_is_recorded_as_the_bots() {
+    let (mut app, _ctx, id) = chat_app(0, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "Shop".into(), path: "/tmp".into(), extra: vec![], pinned: false });
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), avatar: 2, ..Default::default() };
+    let bot_id = bot.id.clone();
+    app.state.bot.profiles.push(bot);
+    let theirs = app.state.new_thread("c", None);
+    app.state.thread_mut(&theirs).unwrap().bot_id = Some(bot_id);
+    let sent = app.run_agent_op(&theirs, "send_message", &serde_json::json!({"text": "git pull origin main", "project": "Shop"})).unwrap();
+    let target = sent["id"].as_str().unwrap();
+    let t = app.state.thread(target).unwrap();
+    let said = t.items.iter().find_map(|i| if let Item::User(x) = i { Some(x.clone()) } else { None }).unwrap();
+    assert_eq!(crate::runtime::attachments::bot_of(&said), Some(("Code Helper", "git pull origin main")));
+    assert_eq!(t.title, "git pull origin main", "the mark is not the title");
+    assert_eq!(crate::runtime::attachments::display(&said), "git pull origin main");
+    assert!(app.speaking_bot.is_none());
+    let read = app.run_agent_op(&theirs, "read_thread", &serde_json::json!({"id": target})).unwrap();
+    assert_eq!(read["messages"][0]["from"], "bot");
+    assert_eq!(read["messages"][0]["bot"], "Code Helper");
+    // the bot is among the faces at the top of that conversation, and the message is drawn on the left
+    assert_eq!(app.state.bot_participants(target)[0].0, "Code Helper");
+    // a message typed by the user stays the user's
+    assert!(crate::runtime::attachments::bot_of("hello").is_none());
+    let _ = id;
+}
+
+#[test]
+fn a_thread_in_the_list_shows_what_each_bot_in_it_did() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), ..Default::default() };
+    let bot_id = bot.id.clone();
+    app.state.bot.profiles.push(bot);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "Shop".into(), path: "/tmp".into(), extra: vec![], pinned: false });
+    assert_eq!(app.state.bot_brief(&id, &bot_id), "");
+    // only named with an @ here: that message
+    app.draft.text = "@CodeHelper pull main".into();
+    app.send(&id);
+    assert!(app.state.bot_participants(&id)[0].2, "working");
+    assert_eq!(app.state.bot_brief(&id, &bot_id), "@CodeHelper pull main");
+    // it wrote into two project conversations: each has its own line
+    let theirs = app.state.bot_thread(&bot_id).unwrap();
+    let a = app.state.new_thread("c", Some("p"));
+    let b = app.state.new_thread("c", Some("p"));
+    for (t, said) in [(&a, "git pull origin main"), (&b, "run the tests")] {
+        app.run_agent_op(&theirs, "send_message", &serde_json::json!({"text": said, "id": t})).unwrap();
+        let t = app.state.thread_mut(t).unwrap();
+        t.busy = false;
+        t.connecting = false;
+    }
+    assert_eq!(app.state.bot_brief(&a, &bot_id), "git pull origin main", "no answer yet: the prompt");
+    assert_eq!(app.state.bot_brief(&b, &bot_id), "run the tests");
+    app.state.thread_mut(&a).unwrap().items.push(Item::Agent("Already up to date.\nmore".into()));
+    assert_eq!(app.state.bot_brief(&a, &bot_id), "Already up to date.", "what came of it");
+    assert_eq!(app.state.bot_brief(&b, &bot_id), "run the tests", "the other one is its own");
+    // a reply put in by the bot
+    app.state.thread_mut(&id).unwrap().items.push(Item::Agent("**Code Helper**\n\nChecked the remote".into()));
+    assert_eq!(app.state.bot_brief(&id, &bot_id), "Checked the remote");
 }

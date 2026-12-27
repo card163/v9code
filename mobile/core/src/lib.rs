@@ -1,10 +1,11 @@
 mod agent;
 mod events;
+#[allow(deprecated)]
 use rustls::crypto::ring::default_provider as direct_provider;
 #[allow(dead_code)]
 #[path = "../../../crates/v9-client/src/remote/channel.rs"]
 mod channel;
-#[allow(dead_code)]
+#[allow(dead_code, deprecated)]
 #[path = "../../../crates/v9-client/src/remote/direct.rs"]
 mod direct;
 #[path = "../../../crates/v9-client/src/remote/pipe.rs"]
@@ -453,6 +454,11 @@ struct App {
     asked: std::collections::HashSet<String>,
     /// The conversations with platform agents (the second working mode).
     agent: agent::Hub,
+    /// Where the app lets this core keep files (private to the app, not backed up); empty: nowhere.
+    dir: String,
+    /// The signed-in user: each user has a file of conversations of their own.
+    user_id: String,
+    saved_at: Instant,
 }
 impl Default for App {
     fn default() -> Self {
@@ -472,12 +478,49 @@ impl Default for App {
             recent: vec![],
             asked: Default::default(),
             agent: Default::default(),
+            dir: String::new(),
+            user_id: String::new(),
+            saved_at: Instant::now(),
         }
     }
 }
 impl App {
     fn agent_mode(&self) -> bool {
         self.view["mode"] == "agent"
+    }
+    /// The file this user's conversations with platform agents are kept in.
+    fn agents_file(&self) -> Option<std::path::PathBuf> {
+        let ok = !self.dir.is_empty() && !self.user_id.is_empty() && self.user_id.bytes().all(|b| b.is_ascii_digit());
+        ok.then(|| std::path::Path::new(&self.dir).join(format!("agent-chats-{}.json", self.user_id)))
+    }
+    /// Writes the conversations down now (a file that is replaced whole, so a crash leaves the old one).
+    fn write_agents(&mut self) {
+        self.saved_at = Instant::now();
+        let Some(path) = self.agents_file() else { return };
+        let text = self.agent.to_json().to_string();
+        let tmp = path.with_extension("tmp");
+        if std::fs::create_dir_all(&self.dir).is_ok() && std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    /// Saves what changed: at once when `force`, else after a turn ended or when nothing was saved for two seconds.
+    fn save_agents(&mut self, force: bool) {
+        if !self.agent_mode() {
+            return;
+        }
+        if force {
+            self.agent.mark_dirty();
+        }
+        if self.agent.should_save(force || self.saved_at.elapsed() >= Duration::from_secs(2)) {
+            self.write_agents();
+        }
+    }
+    /// Takes back the conversations written down by an earlier run (or an earlier stay in this mode).
+    fn load_agents(&mut self) {
+        let Some(path) = self.agents_file() else { return };
+        if let Some(saved) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<V>(&t).ok()) {
+            self.agent.restore(&saved);
+        }
     }
     /// The first of the user's computers that can be controlled now.
     fn first_host(&self) -> Option<String> {
@@ -493,11 +536,15 @@ impl App {
                 self.view["connected"] = json!(true);
                 self.view["status"] = json!("平台智能体");
                 self.view["projects"] = json!([]);
+                self.refresh()?;
+                self.load_agents();
                 self.view["threads"] = self.agent.threads();
                 self.view["agents"] = self.agent.agents();
-                self.refresh()?;
             }
             "computer" if self.agent_mode() => {
+                // what was said is kept: the conversations come back when this mode is chosen again
+                self.agent.mark_dirty();
+                self.save_agents(true);
                 self.agent.clear();
                 self.reset_link();
                 self.view["mode"] = json!("computer");
@@ -520,8 +567,18 @@ impl App {
     }
     /// What the agent mode does with the operations the screens send.
     fn agent_op(&mut self, op: &str, v: &V) -> R<()> {
+        let result = self.agent_do(op, v);
+        // what the user did is kept at once (even when it failed halfway: it may have changed something)
+        if matches!(op, "new_thread" | "send" | "answer" | "switch_agent" | "delete_thread" | "save") {
+            self.save_agents(true);
+        }
+        result
+    }
+    fn agent_do(&mut self, op: &str, v: &V) -> R<()> {
         let thread = s(&self.view["thread"]).to_string();
         match op {
+            // the app went to the background: nothing may wait for the next change
+            "save" => {}
             "new_thread" => {
                 let preset = v["agent"].as_str().filter(|p| !p.is_empty());
                 let id = self.agent.open(preset, PLATFORM, &self.token)?;
@@ -549,10 +606,11 @@ impl App {
                 self.view["newThread"] = V::Null;
             }
             "send" => {
-                if v["thread"] != self.view["thread"] || thread.is_empty() {
+                // the screens send only the text: it goes to the conversation that is open (a thread they name must be it)
+                if thread.is_empty() || v["thread"].as_str().is_some_and(|t| !t.is_empty() && t != thread) {
                     return Err("会话已切换，请重新发送".into());
                 }
-                self.agent.send(&thread, s(&v["text"]))?;
+                self.agent.send(&thread, s(&v["text"]), PLATFORM, &self.token)?;
                 self.view["sent"] = v["text"].clone();
                 self.view["threads"] = self.agent.threads();
                 self.show_conversation(&thread)?;
@@ -592,7 +650,28 @@ impl App {
                 self.agent.choose(&thread, s(&v["kind"]), s(&v["value"]))?;
                 self.view["threads"] = self.agent.threads();
             }
-            "switch_agent" => return Err("对话开始后不能换智能体，请新建对话选择其他智能体".into()),
+            "switch_agent" => {
+                if v["thread"] != self.view["thread"] || thread.is_empty() {
+                    return Err("当前会话已切换，未更改".into());
+                }
+                self.agent.switch(&thread, s(&v["connection"]), PLATFORM, &self.token)?;
+                self.view["threads"] = self.agent.threads();
+                self.show_conversation(&thread)?;
+            }
+            "delete_thread" => {
+                let id = s(&v["id"]).to_string();
+                self.agent.remove(&id)?;
+                if id == thread {
+                    // the screens go back to the list
+                    self.items.clear();
+                    self.view["approval"] = V::Null;
+                    self.view["items"] = json!([]);
+                    self.view["activity"] = V::Null;
+                    self.view["run"] = V::Null;
+                    self.view["thread"] = V::Null;
+                }
+                self.view["threads"] = self.agent.threads();
+            }
             "media" | "voice" | "dictate" => return Err("平台智能体暂不支持图片和语音，请输入文字".into()),
             "answer_question" => return Err("这个问题已处理或已失效".into()),
             "connect" => return Err("请先在「设置」切换到控制电脑模式".into()),
@@ -612,6 +691,7 @@ impl App {
         }
         self.view["threads"] = self.agent.threads();
         update_run(&mut self.view, &self.items);
+        self.save_agents(false);
         Ok(())
     }
     fn sync_approval(&mut self) {
@@ -870,14 +950,17 @@ impl App {
                     }
                 }
                 self.view["identity"] = json!(serde_json::to_string(&self.key).unwrap_or_default());
+                self.dir = s(&v["dir"]).to_string();
                 // The phone is known by a fingerprint the app gets from the system (Android: the Android id; iPhone:
                 // an id kept in the Keychain, first taken from the vendor id), so reinstalling does not make a new device.
                 let seed = s(&v["seed"]).trim();
                 self.device_key = if seed.len() >= 8 { device_key(seed) } else { String::new() };
             }
             "mode" => self.set_mode(s(&v["value"]))?,
+            // the apps say they are going to the background: only the platform-agent mode has something to keep
+            "save" if !self.agent_mode() => {}
             "new_thread" | "watch" | "back" | "send" | "cancel" | "answer" | "choose" | "switch_agent" | "media" | "voice" | "dictate"
-            | "answer_question" | "connect" | "refresh_agents"
+            | "answer_question" | "connect" | "refresh_agents" | "delete_thread" | "save"
                 if self.agent_mode() =>
             {
                 self.agent_op(op, &v)?
@@ -942,6 +1025,7 @@ impl App {
                 self.token = s(&login["token"]).into();
                 self.events = Some(events::listen(PLATFORM, &self.token));
                 self.id = s(&login["device"]["id"]).into();
+                self.user_id = login["user"]["id"].as_u64().map(|n| n.to_string()).unwrap_or_default();
                 // only a plain https address is handed to the apps for drawing; anything else shows the default avatar
                 let avatar = login["user"]["avatar_url"].as_str().filter(|u| u.starts_with("https://") && u.len() <= 500 && !u.contains(char::is_whitespace));
                 self.view = json!({"user":login["user"]["display_name"],"avatar":avatar,"signed":true,"status":"未连接","server":PLATFORM,"mode":"computer"});
@@ -962,7 +1046,13 @@ impl App {
             "refresh" => self.refresh()?,
             "logout" => {
                 let result = self.api("auth/logout", json!({}));
+                // another person may sign in on this phone next: the conversations go with this sign-in
+                if let Some(path) = self.agents_file() {
+                    let _ = std::fs::remove_file(path);
+                }
+                let dir = std::mem::take(&mut self.dir);
                 *self = Self::default();
+                self.dir = dir;
                 result?;
             }
             "push" if !self.token.is_empty() => {
@@ -1053,6 +1143,34 @@ impl App {
                 self.view["mediaSent"] = v["token"].clone();
             }
             "answer" => self.answer(&v)?,
+            "delete_thread" => {
+                // the computer deletes it (and its sub-threads) as if the user had, from protocol version 4
+                let id = s(&v["id"]);
+                if !rows(&self.view["threads"]).any(|t| t["id"] == id) {
+                    return Err("会话已不存在".into());
+                }
+                if self.view["hostVersion"].as_u64().unwrap_or(0) < 4 {
+                    return Err("请升级电脑端后再删除会话".into());
+                }
+                let open = self.view["thread"] == id;
+                let l = self.link.as_mut().ok_or("请先连接电脑")?;
+                if open {
+                    l.send(json!({"t":"unwatch","thread":id}))?;
+                }
+                l.send(json!({"t":"delete_thread","thread":id}))?;
+                if open {
+                    self.items.clear();
+                    self.submitting = None;
+                    for k in ["approval", "activity", "run", "thread"] {
+                        self.view[k] = V::Null;
+                    }
+                    self.view["items"] = json!([]);
+                }
+                // gone from the list now; the computer's own list comes next
+                if let Some(list) = self.view["threads"].as_array_mut() {
+                    list.retain(|t| t["id"] != id);
+                }
+            }
             "choose" => {
                 let kind = s(&v["kind"]);
                 if !["mode", "model", "effort"].contains(&&*kind)
@@ -1176,7 +1294,9 @@ impl App {
 }
 fn call(input: &str) -> String {
     static APP: LazyLock<Mutex<App>> = LazyLock::new(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
         Mutex::new(App::default())
     });
     let mut app = APP.lock().unwrap();

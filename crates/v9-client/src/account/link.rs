@@ -29,6 +29,8 @@ pub struct Device {
     pub platform: String,
     #[serde(default)]
     pub app_version: String,
+    #[serde(default)]
+    pub device_icon: String,
     /// `client` (an app, can be controlled) or `web` (a browser page).
     #[serde(default)]
     pub kind: String,
@@ -51,15 +53,33 @@ pub struct Incoming {
     pub from_public_key: String,
 }
 
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type")]
+pub(crate) enum DirectEvent {
+    #[serde(rename = "dm.signal")]
+    Signal { from: String, call: String, answer: bool, offer: crate::remote::direct::Offer },
+    #[serde(skip)]
+    Online,
+    #[serde(rename = "dm.sync")]
+    Sync,
+}
+
 /// What the connection reports to the account.
 pub(super) enum Event {
     Connected,
+    Hello(Vec<Device>),
     Disconnected,
     /// The full list (the platform's first message, or a refetch).
     Devices(Vec<Device>),
     Presence { id: String, online: bool },
     /// A device was renamed, unbound or changed its settings: fetch the list again.
     Changed,
+    TeamsChanged(String),
+    Direct(DirectEvent),
+    /// The platform's list of connections changed: read it again.
+    PresetsChanged,
+    /// An administrator changed this account (role, what it may pick): read the profile again.
+    MeChanged,
     /// Another device wants to control this one.
     Incoming(Incoming),
 }
@@ -117,6 +137,11 @@ fn socket_url(base: &str) -> String {
     format!("{base}/ws/device")
 }
 
+/// Where the platform relays to one of its connections: `https://host` is `wss://host/ws/preset/<id>`.
+pub(super) fn relay_url(base: &str, preset: u64) -> String {
+    socket_url(base).replace("/ws/device", &format!("/ws/preset/{preset}"))
+}
+
 /// One connection, from the handshake until it ends.
 async fn session(net: &Net, token: &str) -> Ended {
     let Ok(mut request) = socket_url(&net.base).into_client_request() else { return Ended::Dropped };
@@ -145,9 +170,13 @@ async fn session(net: &Net, token: &str) -> Ended {
 fn parse(text: &str) -> Option<Event> {
     let v: Value = serde_json::from_str(text).ok()?;
     match v["type"].as_str()? {
-        "hello" => Some(Event::Devices(serde_json::from_value(v["devices"].clone()).ok()?)),
+        "hello" => Some(Event::Hello(serde_json::from_value(v["devices"].clone()).ok()?)),
         "presence" => Some(Event::Presence { id: v["device_id"].as_str()?.to_string(), online: v["online"].as_bool()? }),
+        "dm.signal" | "dm.sync" => Some(Event::Direct(serde_json::from_value(v).ok()?)),
+        "teams.changed" => Some(Event::TeamsChanged(v["body"].as_str().unwrap_or_default().to_owned())),
         "devices.changed" => Some(Event::Changed),
+        "presets.changed" => Some(Event::PresetsChanged),
+        "me.changed" => Some(Event::MeChanged),
         "tunnel.incoming" => Some(Event::Incoming(Incoming {
             tunnel: v["tunnel"].as_str()?.to_string(),
             from: v["from"].as_str()?.to_string(),
@@ -156,4 +185,18 @@ fn parse(text: &str) -> Option<Event> {
         })),
         _ => None, // `signal` has no use here yet
     }
+}
+
+#[test]
+fn team_events_allow_silent_sync() {
+    assert!(matches!(parse(r#"{"type":"teams.changed","kind":"join","body":"申请加入"}"#), Some(Event::TeamsChanged(body)) if body == "申请加入"));
+    assert!(matches!(parse(r#"{"type":"teams.changed","kind":"sync"}"#), Some(Event::TeamsChanged(body)) if body.is_empty()));
+}
+
+#[test]
+fn direct_event_requires_complete_payload() {
+    assert!(matches!(parse(r#"{"type":"dm.signal","from":"b","call":"id","answer":true,"offer":{"fp":"fp","addrs":[]}}"#),Some(Event::Direct(DirectEvent::Signal{answer:true,..}))));
+    assert!(parse(r#"{"type":"dm.message","text":"private"}"#).is_none());
+    assert!(parse(r#"{"type":"dm.signal","from":"b"}"#).is_none());
+    assert!(matches!(parse(r#"{"type":"dm.sync"}"#), Some(Event::Direct(DirectEvent::Sync))));
 }

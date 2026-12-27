@@ -6,6 +6,7 @@ use crate::{config::Config, hub::Hub, ratelimit::RateLimiter};
 
 pub struct Inner {
     pub cfg: Config,
+    pub push_enabled: std::sync::OnceLock<Vec<String>>,
     pub db: MySqlPool,
     pub hub: Hub,
     pub limiter: RateLimiter,
@@ -43,6 +44,6 @@ impl AppState {
         let http_github = http_client(cfg.github.as_ref().and_then(|a| a.proxy.as_deref()))?;
         let http_google = http_client(cfg.google.as_ref().and_then(|a| a.proxy.as_deref()))?;
         let dummy_hash = crate::auth::hash_password_sync(&crate::util::random_token("dummy"))?;
-        Ok(AppState(Arc::new(Inner { cfg, db, hub: Hub::default(), limiter: RateLimiter::default(), http_github, http_google, http_sms: http_client(None)?, dummy_hash })))
+        Ok(AppState(Arc::new(Inner { push_enabled: Default::default(), cfg, db, hub: Hub::default(), limiter: RateLimiter::default(), http_github, http_google, http_sms: http_client(None)?, dummy_hash })))
     }
 }

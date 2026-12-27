@@ -30,12 +30,7 @@ impl App {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                     icons::paint(ui.painter(), icon, rect, p.weak);
                     ui.label(RichText::new(tr(label)).small().color(p.text));
-                    // while a remote session is open, its line takes the place of the memory curve
-                    if self.remote.hosts().is_empty() && self.remote.viewers().iter().all(|v| matches!(v.status, crate::remote::manager::Status::Closed(_))) {
-                        self.status_server_memory(ui, &p);
-                    } else {
-                        self.status_remote(ui, &p);
-                    }
+                    self.status_remote(ui, &p);
                 });
             });
         });
