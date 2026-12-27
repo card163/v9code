@@ -17,7 +17,7 @@ use super::direct;
 use super::pipe;
 use v9_core::acp;
 use crate::model::RemoteView;
-use super::proto::{self, AgentMeta, ChoiceMeta, ChoicesMeta, OptionMeta, ProjectMeta, ThreadMeta, ToHost, ToViewer};
+use super::proto::{self, AgentMeta, BotMeta, ChoiceMeta, ChoicesMeta, OptionMeta, ProjectMeta, ThreadMeta, ToHost, ToViewer};
 use super::secure::Identity;
 use super::sync::{self, Sent};
 use crate::model::{State, Thread};
@@ -136,6 +136,7 @@ struct Host {
     metas: Vec<ThreadMeta>,
     projects: Vec<ProjectMeta>,
     agents: Vec<AgentMeta>,
+    bots: Vec<BotMeta>,
     watches: HashMap<String, Sent>,
     name_as: String,
 }
@@ -451,7 +452,7 @@ impl Manager {
         let pipe = pipe::open(&link.base, &link.token, tunnel, link.repaint.clone());
         let bound = Bound { tunnel: tunnel.to_string(), controller: peer.id.clone(), controlled: link.device.clone() };
         let channel = with_direct(Channel::controlled(pipe, link.me.clone(), peer.key, bound), link);
-        self.hosts.push(Host { voice_job:None, local_key, completed, incoming, peer, channel, status: Status::Connecting, greeted: false, metas: Vec::new(), projects: Vec::new(), agents: Vec::new(), watches: HashMap::new(), name_as: link.name.clone() });
+        self.hosts.push(Host { voice_job:None, local_key, completed, incoming, peer, channel, status: Status::Connecting, greeted: false, metas: Vec::new(), projects: Vec::new(), agents: Vec::new(), bots: Vec::new(), watches: HashMap::new(), name_as: link.name.clone() });
     }
 
     /// Ends the session; the other device is told.
@@ -498,7 +499,7 @@ impl Manager {
             if host.status != Status::Live || !host.greeted {
                 continue;
             }
-            let (mut metas, projects, agents) = (metas(state, branch), project_metas(state), agent_metas(state));
+            let (mut metas, projects, agents, bots) = (metas(state, branch), project_metas(state), agent_metas(state), bot_metas(state));
             for m in metas.iter_mut().filter(|m| m.busy && host.watches.contains_key(&m.id)) {
                 m.queued = queued(&m.id);
                 m.questions = questions(&m.id);
@@ -511,11 +512,12 @@ impl Manager {
                     }
                 }
             }
-            if metas != host.metas || projects != host.projects || agents != host.agents {
-                send(&mut host.channel, &ToViewer::Threads { threads: metas.clone(), projects: projects.clone(), agents: agents.clone() });
+            if metas != host.metas || projects != host.projects || agents != host.agents || bots != host.bots {
+                send(&mut host.channel, &ToViewer::Threads { threads: metas.clone(), projects: projects.clone(), agents: agents.clone(), bots: bots.clone() });
                 host.metas = metas;
                 host.projects = projects;
                 host.agents = agents;
+                host.bots = bots;
             }
             if let Some(rx)=&host.voice_job {
                 match rx.try_recv() {
@@ -792,7 +794,7 @@ impl Host {
                     self.greeted = true;
                     self.metas = metas(state, branch);
                     self.projects = project_metas(state);
-                    send(&mut self.channel, &ToViewer::Welcome { version: proto::VERSION, name: self.name_as.clone(), threads: self.metas.clone(), projects: self.projects.clone(), agents: agent_metas(state) });
+                    send(&mut self.channel, &ToViewer::Welcome { version: proto::VERSION, name: self.name_as.clone(), threads: self.metas.clone(), projects: self.projects.clone(), agents: agent_metas(state), bots: bot_metas(state) });
                 }
             }
             ToHost::Watch { thread } if own(&thread) => {
@@ -859,6 +861,8 @@ pub fn metas(state: &State, branch: Option<&str>) -> Vec<ThreadMeta> {
                 connecting: t.connecting,
                 project_id: t.project.clone(),
                 parent: t.parent.clone(),
+                bot: t.bot_id.clone(),
+                working_bots: state.bot.profiles.iter().filter(|b| state.bot_working_in(&t.id, &b.id)).map(|b| b.id.clone()).collect(),
                 branch: branch.filter(|_| state.selected.as_deref() == Some(t.id.as_str())).map(str::to_string),
                 connection: t.connection.clone(),
                 agent_kind: connection.map(|c| c.agent.clone()).unwrap_or_default(),
@@ -890,6 +894,16 @@ fn secret_path(p: &std::path::Path) -> bool {
 
 pub fn agent_metas(state: &State) -> Vec<AgentMeta> {
     state.connections.iter().map(|c| AgentMeta { id: c.id.clone(), name: c.name.clone(), agent: c.agent.clone() }).collect()
+}
+
+pub fn bot_metas(state: &State) -> Vec<BotMeta> {
+    state.bot.profiles.iter().filter(|b| !b.name.trim().is_empty()).map(|b| BotMeta {
+        id: b.id.clone(),
+        name: b.name.trim().to_string(),
+        avatar: b.avatar.min(19),
+        working: state.threads.iter().any(|t| t.bot_id.as_deref() == Some(b.id.as_str()) && (t.busy || t.connecting)),
+        thread: state.bot_thread(&b.id),
+    }).collect()
 }
 
 pub fn project_metas(state: &State) -> Vec<ProjectMeta> {

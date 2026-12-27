@@ -148,7 +148,7 @@ fn messages_have_a_stable_shape() {
     assert_eq!(serde_json::to_value(&answer).unwrap(), json!({ "t": "answer", "thread": "t", "req": "r", "option": null }));
 
     let meta = ThreadMeta { id: "t1".into(), title: "Cache".into(), project: Some("api".into()), agent: "Claude".into(), live: true, busy: false, connecting: false, ..Default::default() };
-    let welcome = ToViewer::Welcome { version: 1, name: "Office PC".into(), threads: vec![meta], projects: Vec::new(), agents: Vec::new() };
+    let welcome = ToViewer::Welcome { version: 1, name: "Office PC".into(), threads: vec![meta], projects: Vec::new(), agents: Vec::new(), bots: Vec::new() };
     let back: ToViewer = serde_json::from_str(&serde_json::to_string(&welcome).unwrap()).unwrap();
     assert_eq!(back, welcome);
 
@@ -709,4 +709,24 @@ mod typing {
         assert_eq!(got[2], draft(""), "an emptied box is told too");
         assert_eq!(got.len(), 3);
     }
+}
+
+#[test]
+fn the_host_lists_its_bots_and_whose_a_thread_is() {
+    use crate::model::{Bot, State};
+    let mut state = State::default();
+    let bot = Bot { name: " Code Helper ".into(), instructions: "x".into(), avatar: 40, ..Default::default() };
+    let id = bot.id.clone();
+    state.bot.profiles.push(bot);
+    state.bot.profiles.push(Bot::default());
+    let thread = state.new_thread("c", None);
+    state.thread_mut(&thread).unwrap().bot_id = Some(id.clone());
+    state.thread_mut(&thread).unwrap().busy = true;
+    let bots = super::manager::bot_metas(&state);
+    assert_eq!(bots.len(), 1, "a bot without a name is not listed");
+    assert_eq!((bots[0].name.as_str(), bots[0].avatar, bots[0].working), ("Code Helper", 19, true));
+    assert_eq!(super::manager::metas(&state, None)[0].bot.as_deref(), Some(id.as_str()));
+    // an older host or viewer leaves the fields out
+    let old: ToViewer = serde_json::from_str(r#"{"t":"threads","threads":[{"id":"a","title":"t","project":null,"agent":"","live":false,"busy":false,"connecting":false}]}"#).unwrap();
+    assert!(matches!(old, ToViewer::Threads { bots, .. } if bots.is_empty()));
 }

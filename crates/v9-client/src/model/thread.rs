@@ -76,6 +76,9 @@ pub struct Thread {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
+    /// For a bot's own conversation: the conversation it is working for now (the one that named it with an @).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<String>,
     /// The mode, model and effort the user picked for this thread.
     #[serde(default)]
     pub chosen: Chosen,

@@ -14,11 +14,12 @@ use crate::model::Item;
 /// 6: acknowledged file blocks.
 /// 7: resume a transfer on a newly authenticated channel.
 /// 8: fetch or transcribe an archived voice note from a watched thread.
+/// 13: the host lists its bots (`BotMeta`) and which bot owns a thread (`ThreadMeta::bot`).
 /// 12: a viewer fetches a file the agent named by path (`ToHost::FetchFile`, `ToViewer::FileData`).
 /// 11: hold-to-talk on the phone is recognized by this computer (`ToHost::Dictate`, `ToViewer::Dictation`).
 /// 10: the host lists the agent's pending questions (`ThreadMeta::questions`); a viewer answers one (`ToHost::AnswerQuestion`).
 /// 9: the host lists its agents (`AgentMeta`); a viewer can switch a thread's agent and name one for a new thread.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 /// The longest message text the host takes from a viewer.
 pub const MAX_TEXT: usize = 1024 * 1024;
 
@@ -76,6 +77,8 @@ pub enum ToViewer {
         projects: Vec<ProjectMeta>,
         #[serde(default)]
         agents: Vec<AgentMeta>,
+        #[serde(default)]
+        bots: Vec<BotMeta>,
     },
     /// The thread list changed (a thread came, went, was renamed, started or ended a turn).
     Threads {
@@ -84,6 +87,8 @@ pub enum ToViewer {
         projects: Vec<ProjectMeta>,
         #[serde(default)]
         agents: Vec<AgentMeta>,
+        #[serde(default)]
+        bots: Vec<BotMeta>,
     },
     /// Part of a watched thread's conversation: its items from `from` on are these, and it is `len` items long
     /// when the parts have all come. See `sync`.
@@ -103,6 +108,20 @@ pub struct AgentMeta {
     pub name: String,
     #[serde(default)]
     pub agent: String,
+}
+
+/// A bot of the host: the face and name a viewer shows for what the bot says, and whether it is working.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMeta {
+    pub id: String,
+    pub name: String,
+    /// The face, 0 to 19 (see the bot avatar sheet).
+    pub avatar: u8,
+    /// Any conversation of the bot is answering.
+    pub working: bool,
+    /// The bot's own conversation to open for it.
+    #[serde(default)]
+    pub thread: Option<String>,
 }
 
 /// A project of the host, as its sidebar lists it.
@@ -143,6 +162,12 @@ pub struct ThreadMeta {
     /// The thread this one is a sub-thread of.
     #[serde(default)]
     pub parent: Option<String>,
+    /// The bot (`BotMeta::id`) this conversation belongs to.
+    #[serde(default)]
+    pub bot: Option<String>,
+    /// The bots (`BotMeta::id`) that work in this conversation now.
+    #[serde(default)]
+    pub working_bots: Vec<String>,
     /// The git branch the host shows under this thread (only for the thread in front there).
     #[serde(default)]
     pub branch: Option<String>,

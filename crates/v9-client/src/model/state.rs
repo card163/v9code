@@ -315,7 +315,17 @@ impl State {
                 Item::Agent(x) => x.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).is_some_and(|(n, _)| n.trim() == name),
                 _ => false,
             })
-        }).map(|b| (b.name.trim().to_string(), b.avatar, self.threads.iter().any(|t| t.bot_id.as_deref() == Some(b.id.as_str()) && (t.busy || t.connecting)), b.id.clone())).collect()
+        }).map(|b| (b.name.trim().to_string(), b.avatar, self.bot_working_in(thread, &b.id), b.id.clone())).collect()
+    }
+
+    /// Whether a bot works in this conversation now, not just somewhere: the conversation is answering a prompt the bot
+    /// wrote into it, or the bot's own conversation is busy with a task that came from this one.
+    pub fn bot_working_in(&self, thread: &str, bot: &str) -> bool {
+        let Some(t) = self.thread(thread) else { return false };
+        let name = self.bot.profiles.iter().find(|b| b.id == bot).map(|b| b.name.trim()).unwrap_or_default();
+        let wrote_last = t.items.iter().rev().find_map(|i| if let Item::User(s) = i { Some(crate::runtime::attachments::bot_of(s).is_some_and(|(n, _)| n == name)) } else { None }).unwrap_or(false);
+        (wrote_last && (t.busy || t.connecting))
+            || self.threads.iter().any(|b| b.bot_id.as_deref() == Some(bot) && b.serves.as_deref() == Some(thread) && (b.busy || b.connecting))
     }
 
     pub fn thread_bot(&self, id: &str) -> Option<&Bot> {
@@ -595,7 +605,7 @@ impl State {
     }
 }
 
-pub(super) fn title_from(text: &str) -> String {
+pub fn title_from(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let mut out: String = line.chars().take(48).collect();
     if line.chars().count() > 48 {

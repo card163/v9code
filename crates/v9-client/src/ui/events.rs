@@ -368,7 +368,7 @@ impl App {
     /// After a turn: asks the agent for the next-message suggestion, and on the very first turn
     /// also for a title that fits what the thread is about. The title is made once, never again.
     /// Hidden threads defer suggestions unless a background notification needs one.
-    fn assist(&mut self, id: &str, notice: Option<String>) {
+    pub(super) fn assist(&mut self, id: &str, notice: Option<String>) {
         let Some(t) = self.state.thread(id).filter(|t| t.live) else { return };
         let users = t.items.iter().filter(|i| matches!(i, Item::User(_))).count();
         let user = t.items.iter().rev().find_map(|i| if let Item::User(u) = i { Some(crate::runtime::attachments::display(u)) } else { None }).unwrap_or_default();
@@ -378,7 +378,8 @@ impl App {
             return;
         }
         let on_screen = notice.is_some() || self.state.selected.as_deref() == Some(id);
-        let want_title = users == 1;
+        // the first turn names a thread; one that still has no name after more (a bot wrote into it) is named now
+        let want_title = (users == 1 || t.title == "New thread" || t.title.is_empty()) && !t.title_given;
         if let Some(t) = self.state.thread_mut(id) {
             t.assist_owed = !assist_now(on_screen, want_title);
         }

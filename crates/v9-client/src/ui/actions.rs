@@ -512,6 +512,10 @@ impl App {
                 self.speaking_bot = self.state.thread_bot(thread).map(|b| b.name.trim().to_string());
                 self.send(&id);
                 self.speaking_bot = None;
+                // a conversation a bot opened is named by what it was asked, until the agent has summed it up
+                if let Some(t) = self.state.thread_mut(&id).filter(|t| (t.title == "New thread" || t.title.is_empty()) && !t.title_given) {
+                    t.title = crate::model::title_from(text);
+                }
                 (self.draft.text, self.draft.images, self.draft.files, self.draft.snippets) = (d_text, images, files, snippets);
                 self.dirty = true;
                 self.save_soon(true);

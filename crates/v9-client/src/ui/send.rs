@@ -388,6 +388,10 @@ impl App {
                 self.state.thread_mut(thread).map(|t| t.alert(&format!("{} is still answering: try again in a moment.", bot.name.trim())));
                 continue;
             }
+            // the bot is working for this conversation until it has answered
+            if let Some(t) = self.state.thread_mut(&target) {
+                t.serves = Some(thread.to_string());
+            }
             self.draft.text = message.clone();
             self.send(&target);
             self.draft.text.clear();

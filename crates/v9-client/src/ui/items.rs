@@ -181,33 +181,7 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
         Item::Agent(t) => agent_text(ui, thread, t, p, col),
         Item::Thought(_) | Item::Tool(_) | Item::Elapsed(_) => {}
         Item::Permission { req, title, options, answer } => {
-            let border = if answer.is_some() { p.line } else { p.warn_line };
-            let fill = if ui.visuals().dark_mode { Color32::from_rgb(25, 29, 37) } else { p.card };
-            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, border)).corner_radius(12).inner_margin(Margin::same(12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(tr("Permission requested")).size(13.0).bold().color(p.text));
-                ui.add_space(2.0);
-                let request = RichText::new(title).size(13.0).color(p.text).line_height(Some(20.0));
-                ui.add(egui::Label::new(request).wrap().selectable(true));
-                ui.add_space(2.0);
-                match answer {
-                    Some(a) => {
-                        ui.label(RichText::new(trf("Answered: {}", &[tr(a)])).size(13.0).color(p.weak));
-                    }
-                    None => {
-                        ui.horizontal_wrapped(|ui| {
-                            for o in options {
-                                if dialog_button(ui, &o.name, true).clicked() {
-                                    actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: Some(o.id.clone()), label: o.name.clone() });
-                                }
-                            }
-                            if dialog_button(ui, tr("Cancel"), true).clicked() {
-                                actions.push(Action::Answer { thread: thread.into(), req: req.clone(), option: None, label: "Cancelled".into() });
-                            }
-                        });
-                    }
-                }
-            });
+            permission_card(ui, thread, req, title, options, answer.as_deref(), actions, p);
         }
         Item::Plan(rows) => plan_card(ui, rows, p),
         Item::Notice(t) => {
@@ -219,6 +193,83 @@ pub(super) fn item_ui(ui: &mut egui::Ui, thread: &str, item: &Item, actions: &mu
         }
         Item::Changes { checkpoint, files } => changes_card(ui, thread, checkpoint, files, undone.contains(checkpoint), actions, p),
     }
+}
+
+/// Keep approval actions separate from the agent-supplied, read-only request.
+fn permission_card(
+    ui: &mut egui::Ui,
+    thread: &str,
+    req: &str,
+    title: &str,
+    options: &[crate::model::OptionRow],
+    answer: Option<&str>,
+    actions: &mut Vec<Action>,
+    p: &theme::Palette,
+) {
+    ui.push_id(("permission", thread, req), |ui| {
+        let border = if answer.is_some() { p.line } else { p.warn_line };
+        egui::Frame::new()
+            .fill(p.card)
+            .stroke(egui::Stroke::new(1.0, border))
+            .corner_radius(10)
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(tr("Permission requested")).size(13.0).strong());
+                ui.add_space(4.0);
+
+                egui::Frame::new()
+                    .fill(p.code)
+                    .corner_radius(6)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let first_line = title.lines().next().unwrap_or_default();
+                        let preview: String = first_line.chars().take(160).collect();
+                        if preview == title {
+                            ui.add(egui::Label::new(title).wrap().selectable(true));
+                        } else {
+                            ui.add(egui::Label::new(format!("{preview}…")).wrap().selectable(true));
+                            fold(ui, icons::header(tr("Full request")).id_salt("details"), |ui| {
+                                ui.add(egui::Label::new(title).wrap().selectable(true));
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.separator();
+
+                if let Some(answer) = answer {
+                    ui.label(RichText::new(trf("Answered: {}", &[tr(answer)])).size(13.0).color(p.weak));
+                    return;
+                }
+                let primary = options.iter().position(|option| option.kind == "allow_once");
+                ui.horizontal_wrapped(|ui| {
+                    for (index, option) in options.iter().enumerate() {
+                        let response = if Some(index) == primary {
+                            ui.add(egui::Button::new(RichText::new(&option.name).color(Color32::WHITE)).fill(p.accent))
+                        } else {
+                            dialog_button(ui, &option.name, true)
+                        };
+                        if response.clicked() {
+                            actions.push(Action::Answer {
+                                thread: thread.into(),
+                                req: req.into(),
+                                option: Some(option.id.clone()),
+                                label: option.name.clone(),
+                            });
+                        }
+                    }
+                    if dialog_button(ui, tr("Cancel"), true).clicked() {
+                        actions.push(Action::Answer {
+                            thread: thread.into(),
+                            req: req.into(),
+                            option: None,
+                            label: "Cancelled".into(),
+                        });
+                    }
+                });
+            });
+    });
 }
 
 /// The user's message: a bubble that hugs its text at the right edge. The pictures are shown

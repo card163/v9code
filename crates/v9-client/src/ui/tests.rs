@@ -3,6 +3,73 @@
 use super::*;
 
 #[test]
+fn permission_card_expands_the_request_and_only_answers_on_an_action() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.style_mut_of(theme, |style| style.animation_time = 0.0);
+    }
+    let title = "Run the checks?\nAdditional request details";
+    let mut item = Item::Permission {
+        req: "request".into(),
+        title: title.into(),
+        options: vec![crate::model::OptionRow {
+            id: "once".into(),
+            name: "Allow Once".into(),
+            kind: "allow_once".into(),
+        }],
+        answer: None,
+    };
+    let render = |item: &Item, events| {
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            items::item_ui(ui, "thread", item, &mut actions, &theme::pal(ui), 480.0, &Default::default());
+        });
+        output.textures_delta.clear();
+        (output, actions)
+    };
+    let label_position = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label =>
+                Some(text.pos + text.galley.size() * 0.5),
+            _ => None,
+        })
+    };
+    let click = |pos, pressed| vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+
+    let (collapsed, _) = render(&item, vec![]);
+    assert!(label_position(&collapsed, title).is_none());
+    let details = label_position(&collapsed, "Full request")
+        .or_else(|| label_position(&collapsed, "完整请求")).unwrap();
+    render(&item, click(details, true));
+    let (expanded, actions) = render(&item, click(details, false));
+    assert!(actions.is_empty());
+    assert!(label_position(&expanded, title).is_some());
+
+    let allow = label_position(&expanded, "Allow Once").unwrap();
+    render(&item, click(allow, true));
+    let (_, actions) = render(&item, click(allow, false));
+    assert!(matches!(actions.as_slice(), [Action::Answer { thread, req, option: Some(id), .. }]
+        if thread == "thread" && req == "request" && id == "once"));
+
+    if let Item::Permission { answer, .. } = &mut item {
+        *answer = Some("Allow Once".into());
+    }
+    let (answered, actions) = render(&item, vec![]);
+    assert!(actions.is_empty());
+    assert!(label_position(&answered, "Allow Once").is_none());
+    assert!(label_position(&answered, &trf("Answered: {}", &[tr("Allow Once")])).is_some());
+}
+
+#[test]
 fn reconnect_waits_longer_each_time() {
     let secs: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
     assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
@@ -3644,4 +3711,44 @@ fn a_thread_in_the_list_shows_what_each_bot_in_it_did() {
     // a reply put in by the bot
     app.state.thread_mut(&id).unwrap().items.push(Item::Agent("**Code Helper**\n\nChecked the remote".into()));
     assert_eq!(app.state.bot_brief(&id, &bot_id), "Checked the remote");
+}
+
+#[test]
+fn a_bot_works_only_in_the_conversations_it_is_working_for() {
+    let (mut app, _ctx, a) = chat_app(1, false);
+    let b = app.state.new_thread("c", None);
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), ..Default::default() };
+    let bot_id = bot.id.clone();
+    app.state.bot.profiles.push(bot);
+    // named in a, and in b earlier: it answered b already
+    app.state.thread_mut(&b).unwrap().items.push(Item::User("@CodeHelper old".into()));
+    app.draft.text = "@CodeHelper now".into();
+    app.send(&a);
+    assert!(app.state.bot_working_in(&a, &bot_id), "working for a");
+    assert!(!app.state.bot_working_in(&b, &bot_id), "busy elsewhere does not make it work here");
+    assert!(!app.state.bot_participants(&b)[0].2);
+    // it wrote a prompt into the other one, which is answering: it works there too
+    let theirs = app.state.bot_thread(&bot_id).unwrap();
+    app.run_agent_op(&theirs, "send_message", &serde_json::json!({"text": "run it", "id": b})).unwrap();
+    assert!(app.state.bot_working_in(&b, &bot_id));
+    // its conversation done: a is no longer worked on; b still answers the prompt
+    { let t = app.state.thread_mut(&theirs).unwrap(); t.busy = false; t.connecting = false; }
+    assert!(!app.state.bot_working_in(&a, &bot_id));
+    assert!(app.state.bot_working_in(&b, &bot_id));
+    { let t = app.state.thread_mut(&b).unwrap(); t.busy = false; t.connecting = false; }
+    assert!(!app.state.bot_working_in(&b, &bot_id));
+}
+
+#[test]
+fn a_conversation_a_bot_wrote_into_is_named_and_asked_for_a_summary() {
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "Shop".into(), path: "/tmp".into(), extra: vec![], pinned: false });
+    let sent = app.run_agent_op(&id, "send_message", &serde_json::json!({"text": "run the full test suite and report", "project": "Shop"})).unwrap();
+    let thread = sent["id"].as_str().unwrap().to_string();
+    assert_eq!(app.state.thread(&thread).unwrap().title, "run the full test suite and report");
+    // two user messages (the prompt and a follow-up) and a title the agent never summed up: it still is asked for one
+    { let t = app.state.thread_mut(&thread).unwrap(); t.title = "New thread".into(); t.live = true; t.busy = false; t.connecting = false;
+      t.items.push(Item::User("again".into())); t.items.push(Item::Agent("Done".into())); }
+    app.assist(&thread, None);
+    assert!(!app.state.thread(&thread).unwrap().assist_owed, "asked for the title right away");
 }

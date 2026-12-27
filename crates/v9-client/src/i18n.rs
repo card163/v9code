@@ -368,6 +368,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "Build {} to verify it compiles" => "构建 {}，验证能否正常编译",
         "Thinking" => "思考中",
         "Permission requested" => "请求权限",
+        "Full request" => "完整请求",
         "Plan" => "计划",
         "The agent could not restore the earlier session, so this is a new one: it does not remember the messages above." => "智能体无法恢复之前的会话，这是一个新会话：它不记得上面的消息。",
         "The connection closed." => "连接已关闭。",
