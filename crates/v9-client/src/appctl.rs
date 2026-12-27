@@ -36,7 +36,7 @@ pub struct Op {
     pub risk: Risk,
 }
 
-pub const OPS: [Op; 22] = [
+pub const OPS: [Op; 26] = [
     Op { name: "list", about: "The operations this app offers an agent", args: "{}", risk: Risk::Read },
     Op { name: "read_quota", about: "Read account quota windows shown in Settings for all agent connections; used is a fraction, resets_at is Unix seconds; source distinguishes snapshot, last_reported and unavailable", args: "{}", risk: Risk::Read },
     Op { name: "state", about: "The thread on screen, the open panes, the project folder, the threads and the open files", args: "{}", risk: Risk::Read },
@@ -58,6 +58,10 @@ pub const OPS: [Op; 22] = [
     Op { name: "dm_read", about: "The latest private messages with a team member", args: "{peer: user id, limit?: default 20, at most 100}", risk: Risk::Read },
     Op { name: "dm_send", about: "Send a private message to a team member, in the name of the signed-in user (end-to-end, device to device; kept here until the direct link is up)", args: "{peer: user id, text}", risk: Risk::Act },
     Op { name: "post_reply", about: "Put your answer into a conversation as a message from you, e.g. the one where the user mentioned you with an @ (its id is in the message you got). It is shown under your name; the agent of that conversation is not started", args: "{id: conversation id, text}", risk: Risk::Act },
+    Op { name: "assignments", about: "The matters handed to people from DingTalk group chats (kept in this client's database). Open ones by default", args: "{chat_id?: only this chat, all?: true to include done and cancelled}", risk: Risk::Read },
+    Op { name: "assign", about: "Record that you handed a matter from a DingTalk group to someone, so that it is followed up and not lost. The group stays followed until it is closed", args: "{chat_id, chat_title?, assignee: name from the roster, reporter?: who raised it, summary: the matter and what is expected}", risk: Risk::Ui },
+    Op { name: "assignment_update", about: "Change a recorded matter: when the handler reports back mark it done, or cancelled; add a note", args: "{id, status?: open|done|cancelled, note?}", risk: Risk::Ui },
+    Op { name: "ask_user", about: "Hand a decision to the user: puts your question into their conversation (the one this task came from, or \"id\"), tells them, and waits for them. Use it when you cannot decide the next step yourself, or need their permission or choice", args: "{text: what you need from them, with the options you see, id?: conversation id}", risk: Risk::Act },
     Op { name: "thread_status", about: "How a sub-thread you opened is doing: busy while it works, then its reply. Poll until busy is false", args: "{id}", risk: Risk::Read },
 ];
 
@@ -100,6 +104,32 @@ pub fn reply(id: u64, result: Result<Value, String>) {
     }
 }
 
+fn assignment_op(op: &str, a: &Value) -> Result<Value, String> {
+    use crate::cli_store as db;
+    let get = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
+    let row = |x: &db::Assignment| json!({"id": x.id, "chat_id": x.chat_id, "chat_title": x.chat_title, "assignee": x.assignee, "reporter": x.reporter, "summary": x.summary, "status": x.status, "note": x.note, "created_ms": x.created, "updated_ms": x.updated});
+    match op {
+        "assignments" => {
+            let chat = Some(get("chat_id")).filter(|c| !c.is_empty());
+            let all = a["all"].as_bool().unwrap_or(false);
+            Ok(json!({"assignments": db::assignments(chat.as_deref(), !all).iter().map(row).collect::<Vec<_>>()}))
+        }
+        "assign" => {
+            let (chat, assignee, summary) = (get("chat_id"), get("assignee"), get("summary"));
+            if chat.is_empty() || assignee.is_empty() || summary.is_empty() {
+                return Err("chat_id, assignee and summary are required".into());
+            }
+            let id = db::add_assignment(&chat, &get("chat_title"), &assignee, &get("reporter"), &summary).ok_or("could not save")?;
+            Ok(json!({"id": id, "status": "open"}))
+        }
+        _ => {
+            let id = a["id"].as_i64().ok_or("\"id\" is required")?;
+            let (status, note) = (Some(get("status")).filter(|s| !s.is_empty()), a["note"].as_str().map(str::to_owned));
+            if db::update_assignment(id, status.as_deref(), note.as_deref()) { Ok(json!({"id": id, "ok": true})) } else { Err("nothing changed: unknown id, or status is not open, done or cancelled".into()) }
+        }
+    }
+}
+
 fn text(v: &Value) -> Value {
     json!({"text": serde_json::to_string_pretty(v).unwrap_or_default()})
 }
@@ -127,6 +157,16 @@ pub(crate) async fn call_if(allowed: bool, emit: &Emit, thread: &str, params: &V
             Ok(Ok(v)) => Ok(text(&v)),
             Ok(Err(e)) => Err(RpcError::internal(e)),
             Err(_) => Err(RpcError::internal("speech recognition stopped unexpectedly")),
+        };
+    }
+    if matches!(op, "assignments" | "assign" | "assignment_update") {
+        // bookkeeping in the client's own database: no window is needed
+        let (op, a) = (op.to_string(), params["args"].clone());
+        let done = tokio::task::spawn_blocking(move || assignment_op(&op, &a)).await;
+        return match done {
+            Ok(Ok(v)) => Ok(text(&v)),
+            Ok(Err(e)) => Err(RpcError::internal(e)),
+            Err(_) => Err(RpcError::internal("the database stopped unexpectedly")),
         };
     }
     let args = if params["args"].is_object() { params["args"].clone() } else { json!({}) };

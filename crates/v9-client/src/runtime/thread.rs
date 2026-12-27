@@ -301,6 +301,17 @@ impl ThreadTask {
                     client.respond(id, result);
                 });
             }
+            _ if method == "v9/cli" => {
+                let (client, id) = (self.client.clone(), id);
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let args: Vec<String> = serde_json::from_value(params["args"].clone()).map_err(|e| e.to_string())?;
+                        if args.is_empty() { return Err("args must not be empty".to_string()); }
+                        v9_core::cli::dispatch_agent(&args).map(|text| json!({"text":text})).map_err(|e| e.to_string())
+                    }).await;
+                    client.respond(id, match result { Ok(Ok(v)) => Ok(v), Ok(Err(e)) => Err(RpcError::internal(e)), Err(e) => Err(RpcError::internal(e.to_string())) });
+                });
+            }
             _ if method == "v9/skill" => {
                 // a skill of this computer, asked for by name
                 let (client, cwd, agent, id) = (self.client.clone(), self.cwd.clone(), self.agent.clone(), id);

@@ -132,6 +132,11 @@ impl App {
                         }
                         _ => {}
                     }
+                    let ended = match &e {
+                        Event::Done { thread, result: Ok(reason) } => Some((thread.clone(), if reason == "cancelled" { bot_report::End::Stopped } else { bot_report::End::Finished })),
+                        Event::Done { thread, result: Err(_) } | Event::Closed { thread } => Some((thread.clone(), bot_report::End::Failed)),
+                        _ => None,
+                    };
                     let finished = match &e {
                         Event::Done { thread, result: Ok(reason) } if reason != "cancelled" => Some(thread.clone()),
                         _ => None,
@@ -224,6 +229,11 @@ impl App {
                             self.pending_notices.insert(key.clone(), (id.clone(), Instant::now() + Duration::from_secs(8)));
                         }
                         self.assist(&id, notice);
+                    }
+                    // a turn of a conversation a bot wrote into has ended (well or not): the bot is told
+                    if let Some((id, end)) = ended {
+                        self.report_to_bot(&id);
+                        self.finish_bot_turn(&id, end);
                     }
                 }
                 Out::Stats { host, result } => {

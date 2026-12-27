@@ -81,6 +81,8 @@ pub enum HostCmd {
     AnswerQuestion { thread: String, title: String, text: Option<String> },
     RenameThread { thread: String, title: String },
     DeleteThread { thread: String },
+    /// Shows a bot's conversation to the controlling device, making one if the bot has none.
+    OpenBot { bot: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -818,6 +820,7 @@ impl Host {
                 commands.push(HostCmd::RenameThread { thread, title: title.trim().to_owned() });
             }
             ToHost::DeleteThread { thread } if own(&thread) => commands.push(HostCmd::DeleteThread { thread }),
+            ToHost::OpenBot { bot } if state.bot.profiles.iter().any(|b| b.id == bot && !b.name.trim().is_empty()) => commands.push(HostCmd::OpenBot { bot }),
             ToHost::NewThread { project_id, agent } if project_id.as_deref().is_none_or(|id| state.project(id).is_some()) && agent.as_deref().is_none_or(|id| state.connection(id).is_some()) => commands.push(HostCmd::NewThread { project_id, agent }),
             ToHost::AnswerQuestion { thread, title, text } if own(&thread) && title.len() <= 4000 && text.as_ref().is_none_or(|t| t.len() <= proto::MAX_TEXT) => commands.push(HostCmd::AnswerQuestion { thread, title, text }),
             ToHost::SwitchAgent { thread, connection } if own(&thread) && state.connection(&connection).is_some() => commands.push(HostCmd::SwitchAgent { thread, connection }),

@@ -169,6 +169,10 @@ impl History {
                 for k in ["Agent", "Notice"] {
                     if let Some(t) = item[k].as_str() {
                         row = json!({"role":k,"text":t});
+                        // a plain note of the computer ("handed to a bot"), not a problem: marked "ℹ "
+                        if let Some(note) = t.strip_prefix("ℹ ").filter(|_| k == "Notice") {
+                            row = json!({"role":"Notice","text":note,"note":true});
+                        }
                         if k == "Agent" {
                             row["blocks"] = markdown::blocks(t);
                             row["files"] = markdown::files(t);
@@ -343,6 +347,14 @@ impl Link {
                             view["projects"] = v["projects"].clone();
                             view["agents"] = v["agents"].clone();
                             view["bots"] = if v["bots"].is_array() { v["bots"].clone() } else { json!([]) };
+                            // a bot's conversation this phone asked the computer to make: open it once it is listed
+                            if let Some(bot) = view["awaitBot"].as_str().map(str::to_string) {
+                                let listed = rows(&view["bots"]).find(|b| b["id"] == bot.as_str()).and_then(|b| b["thread"].as_str()).map(str::to_string);
+                                if let Some(t) = listed {
+                                    view["newThread"] = json!(t);
+                                    view["awaitBot"] = V::Null;
+                                }
+                            }
                             bots::decorate(view);
                             // a thread this phone asked the computer to start: open it once it is listed
                             if let Some(known) = view["awaitNew"].as_array() {
@@ -876,7 +888,7 @@ impl App {
         self.submitting = None;
         self.view["approval"] = V::Null;
         for k in [
-            "thread", "threads", "projects", "agents", "bots", "participants", "loading", "awaitNew", "newThread", "items", "host", "activity", "run",
+            "thread", "threads", "projects", "agents", "bots", "participants", "loading", "awaitBot", "awaitNew", "newThread", "items", "host", "activity", "run",
         ] {
             self.view[k] = V::Null
         }
@@ -1288,6 +1300,21 @@ impl App {
                     .as_mut()
                     .ok_or("请先连接电脑")?
                     .send(json!({"t":"cancel","thread":v["thread"]}))?;
+            }
+            "open_bot" => {
+                if self.view["hostVersion"].as_u64().unwrap_or(0) < 13 {
+                    return Err("请升级电脑客户端后使用机器人".into());
+                }
+                let id = s(&v["id"]).to_string();
+                let thread = rows(&self.view["bots"]).find(|b| b["id"] == id.as_str()).ok_or("机器人已不存在")?["thread"].as_str().map(str::to_string);
+                match thread {
+                    Some(thread) => self.act(json!({"op":"watch","id":thread}))?,
+                    None => {
+                        // the computer makes the bot's conversation and lists it
+                        self.link.as_mut().ok_or("请先连接电脑")?.send(json!({"t":"open_bot","bot":id}))?;
+                        self.view["awaitBot"] = json!(id);
+                    }
+                }
             }
             "watch" | "back" | "send" => {
                 let l = self.link.as_mut().ok_or("请在「设置」中连接电脑")?;

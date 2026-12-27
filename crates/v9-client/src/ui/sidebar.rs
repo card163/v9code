@@ -187,7 +187,8 @@ impl App {
             self.draft = self.bot_drafts.remove(&next).unwrap_or_default();
             self.editing = None;
             self.focus_box = true;
-            self.settings_open = false;
+            self.cli.open = false;
+                    self.settings_open = false;
             self.source_sidebar = false;
             self.teams.open = false;
             self.devices_sidebar = false;
@@ -228,12 +229,19 @@ impl App {
         let mut open = None;
         let mut edit = None;
         let mut delete = None;
-        ui.horizontal(|ui| {
+        // one row of its own height: the title centred in it on the left, the button on the right
+        let mut add = false;
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 38.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
             ui.strong(tr("Bot"));
-            if ui.button(format!("＋ {}", tr("Add"))).clicked() {
-                self.edit_bot(None);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                add = ui.add(egui::Button::new(format!("＋ {}", tr("Add"))).min_size(egui::vec2(0.0, 26.0))).clicked();
+            });
         });
+        if add {
+            self.edit_bot(None);
+        }
         if let Some(error) = &self.direct.error {
             ui.colored_label(theme::pal(ui).bad, error);
             if ui.button("重新同步").clicked() {
@@ -481,11 +489,12 @@ impl App {
                 // roomy, so that each icon is easy to hit
                 ui.spacing_mut().item_spacing.y = ACTIVITY_GAP;
                 for (code, icon, label) in [(false, Icon::Chat, "Chat"), (true, Icon::ModeCode, "Code")] {
-                    let active = self.bot_editor.is_none() && !self.settings_open && !self.source_sidebar && !self.teams.open && !self.devices_sidebar && self.state.code_mode == code && (code || !self.bot_sidebar && self.state.bot.active().is_none());
+                    let active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && !self.source_sidebar && !self.teams.open && !self.devices_sidebar && self.state.code_mode == code && (code || !self.bot_sidebar && self.state.bot.active().is_none());
                     let response = icons::activity_button(ui, icon, tr(label), active, &p);
                     if response.clicked() {
+                        self.cli.open = false;
                         self.bot_editor = None;
-                        self.settings_open = false;
+                    self.settings_open = false;
                         if !code {
                             if self.state.bot.active().is_some() {
                                 let mut bots = self.state.bot.clone();
@@ -518,13 +527,14 @@ impl App {
                     tip.push('\n');
                     tip.push_str(&trf(label, &[&count.to_string()]));
                 }
-                let source_active = self.bot_editor.is_none() && !self.settings_open && self.source_sidebar;
+                let source_active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.source_sidebar;
                 let source = icons::activity_button(ui, Icon::Branch, &tip, source_active, &p);
                 if count > 0 {
                     paint_source_count(ui, source.rect, count, &p);
                 }
                 if source.clicked() {
                     self.bot_editor = None;
+                    self.cli.open = false;
                     self.settings_open = false;
                     if source_active {
                         self.toggle_sidebar();
@@ -544,7 +554,7 @@ impl App {
                     ui.ctx().request_repaint();
                 }
                 let bot_view = (self.bot_sidebar || self.state.bot.active().is_some())
-                    && !self.state.code_mode && !self.settings_open && !self.source_sidebar
+                    && !self.state.code_mode && !self.settings_open && !self.cli.open && !self.source_sidebar
                     && !self.teams.open && !self.devices_sidebar;
                 let conversations = icons::activity_button(ui, Icon::Bot, tr("Bot"), bot_view, &p);
                 let unread = self.direct.contacts.iter().map(|c| c.unread).sum::<usize>()
@@ -555,7 +565,8 @@ impl App {
                         self.toggle_sidebar();
                     } else {
                         self.bot_editor = None;
-                        self.settings_open = false;
+                        self.cli.open = false;
+                    self.settings_open = false;
                         self.source_sidebar = false;
                         self.teams.open = false;
                         self.devices_sidebar = false;
@@ -570,9 +581,10 @@ impl App {
                     }
                 }
                 // the user's other computers
-                let devices_active = self.bot_editor.is_none() && !self.settings_open && self.devices_sidebar;
+                let devices_active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.devices_sidebar;
                 if icons::activity_button(ui, Icon::Monitor, tr("Remote devices"), devices_active, &p).clicked() {
                     self.bot_editor = None;
+                    self.cli.open = false;
                     self.settings_open = false;
                     if devices_active {
                         self.toggle_sidebar();
@@ -587,9 +599,19 @@ impl App {
                     }
                     ui.ctx().request_repaint();
                 }
-                let active = self.bot_editor.is_none() && !self.settings_open && self.teams.open;
+                for (icon, tip, view) in [(Icon::Cli, "CLI", crate::cli_manager::View::Plugins), (Icon::Clock, "Scheduled tasks", crate::cli_manager::View::Scheduler)] {
+                    let active = self.cli.open && self.cli.view == view;
+                    if icons::activity_button(ui, icon, tr(tip), active, &p).clicked() {
+                        self.cli.open = !active;
+                        self.cli.view = view;
+                        self.settings_open = false;
+                        self.bot_editor = None;
+                    }
+                }
+                let active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.teams.open;
                 if icons::activity_button(ui, Icon::Team, "团队", active, &p).clicked() {
                     self.bot_editor = None;
+                    self.cli.open = false;
                     self.settings_open = false;
                     if active {
                         self.toggle_sidebar();
@@ -606,11 +628,14 @@ impl App {
                 ui.spacing_mut().item_spacing.y = ACTIVITY_GAP;
                 let on_account = self.account_page_open();
                 if icons::activity_button(ui, Icon::Gear, tr("Settings (Cmd+,)"), self.settings_open && !on_account, &p).clicked() {
+                    self.cli.open = false;
                     self.settings_open = !self.settings_open;
                 }
                 if self.account_button(ui, &p).clicked() {
+                    self.cli.open = false;
                     if on_account {
-                        self.settings_open = false;
+                        self.cli.open = false;
+                    self.settings_open = false;
                     } else {
                         self.open_settings_page("Account");
                     }

@@ -512,6 +512,12 @@ impl App {
                 self.speaking_bot = self.state.thread_bot(thread).map(|b| b.name.trim().to_string());
                 self.send(&id);
                 self.speaking_bot = None;
+                // what comes of it is reported back to the bot (see `report_to_bot`)
+                if self.state.thread(&id).is_some_and(|t| t.bot_id.is_none()) && self.state.thread(thread).is_some_and(|t| t.bot_id.is_some()) {
+                    if let Some(t) = self.state.thread_mut(&id) {
+                        t.reported_to = Some(thread.to_string());
+                    }
+                }
                 // a conversation a bot opened is named by what it was asked, until the agent has summed it up
                 if let Some(t) = self.state.thread_mut(&id).filter(|t| (t.title == "New thread" || t.title.is_empty()) && !t.title_given) {
                     t.title = crate::model::title_from(text);
@@ -532,6 +538,24 @@ impl App {
             "dm_contacts" => Ok(self.direct.agent_contacts()),
             "dm_read" => self.direct.agent_read(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["limit"].as_u64().unwrap_or(20).min(100) as usize),
             "dm_send" => self.direct.agent_send(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["text"].as_str().ok_or("\"text\" is required")?),
+            "ask_user" => {
+                let text = args["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("\"text\" is required")?;
+                let target = match args["id"].as_str().map(str::trim).filter(|i| !i.is_empty()) {
+                    Some(id) => id.to_string(),
+                    None => self.state.thread(thread).and_then(|t| t.serves.clone()).filter(|s| self.state.thread(s).is_some()).unwrap_or_else(|| thread.to_string()),
+                };
+                if self.state.thread(&target).is_none() {
+                    return Err(format!("no thread {target}: see list_threads"));
+                }
+                let name = self.state.thread_bot(thread).map(|b| b.name.trim().to_string()).unwrap_or_else(|| "Agent".into());
+                let for_source = self.state.thread(thread).is_some_and(|t| t.serves.as_deref() == Some(target.as_str()));
+                if let Some(t) = self.state.thread_mut(thread) {
+                    t.rounds = 0;
+                    t.posted |= for_source;
+                }
+                self.hand_to_user(&target, &name, text);
+                Ok(json!({"asked": target, "note": "the user has been told and will answer there"}))
+            }
             "post_reply" => {
                 let id = args["id"].as_str().ok_or("\"id\" is required")?;
                 let text = args["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("\"text\" is required")?;
@@ -546,6 +570,11 @@ impl App {
                 // the name is put in front; one the bot wrote itself is not said twice
                 let text = text.trim_start().strip_prefix(&format!("**{name}**")).map(str::trim_start).filter(|t| !t.is_empty()).unwrap_or(text);
                 t.items.push(crate::model::Item::Agent(format!("**{name}**\n\n{text}")));
+                if let Some(me) = self.state.thread_mut(thread) {
+                    me.rounds = 0;
+                    // said where the task came from: the closing words are not copied there again
+                    me.posted |= me.serves.as_deref() == Some(id);
+                }
                 self.dirty = true;
                 self.save_soon(true);
                 Ok(json!({"posted": id}))

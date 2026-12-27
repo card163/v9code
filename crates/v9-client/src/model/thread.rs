@@ -79,6 +79,16 @@ pub struct Thread {
     /// For a bot's own conversation: the conversation it is working for now (the one that named it with an @).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serves: Option<String>,
+    /// A conversation a bot wrote into: the bot's own conversation, which gets what came of it when the turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_to: Option<String>,
+    /// For a bot's own conversation: how many conversation reports it has been given for the task it is on.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds: u8,
+    /// For a bot's own conversation: it has already put something into the conversation it works for (post_reply,
+    /// ask_user) during this task, so its closing words are not copied there again.
+    #[serde(skip)]
+    pub posted: bool,
     /// The mode, model and effort the user picked for this thread.
     #[serde(default)]
     pub chosen: Chosen,
@@ -275,4 +285,8 @@ pub(super) fn serialize_threads<S: serde::Serializer>(threads: &[Thread], s: S) 
         seq.serialize_element(&**json)?;
     }
     seq.end()
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }

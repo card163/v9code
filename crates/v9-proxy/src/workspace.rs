@@ -200,7 +200,7 @@ impl Bridge {
             "edit_file" => self.edit_file(args).await,
             "run_command" => self.run_command(args).await,
             "computer" if !self.computer.lock().unwrap().contains(MAC_TOOLS) => Err("Computer requires a macOS client".into()),
-            "documents" | "pdf" | "spreadsheets" | "computer" | "ask_user" | "browser" | "simulator" | "terminal" | "app" | "http" | "skill" => return self.device(name, args).await,
+            "cli" | "documents" | "pdf" | "spreadsheets" | "computer" | "ask_user" | "browser" | "simulator" | "terminal" | "app" | "http" | "skill" => return self.device(name, args).await,
             other => Err(format!("unknown tool {other}")),
         };
         match outcome {
@@ -360,6 +360,11 @@ fn tools(computer: &str) -> Value {
     // the skills are told once, on their own tool; the other tools carry the facts about the computer
     let (computer, skills) = split_skills(computer);
     let mut list = json!([
+        {
+            "name": "cli",
+            "description": "Manage CLI plugins and interval tasks on the user's computer. Pass argv as an array: list; register id executable; enable/disable/remove id; run id args...; schedule task plugin interval-seconds args...; pause/resume/unschedule task; tick. Desktop runs due tasks automatically while open. Permission fence: commands that only read run freely; a run that changes something (sends, creates, updates, deletes, v8ctl exec ...) is refused and becomes an approval request the user answers in V9 Code, after which you run the same command again once. Tasks that change things also need the user's authorization. register/enable/disable/remove are the user's alone. Registered programs are generally not on the PATH: a plugin id stands for its program (`dws` is plugin `dingtalk`, `v8ctl` is plugin `v8`), so a skill's `dws chat +at-me` is run as args [\"run\",\"dingtalk\",\"chat\",\"+at-me\"]. Platform login is done through a terminal. Output is capped; commands time out after 300 seconds.",
+            "inputSchema": {"type":"object","properties":{"args":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["args"]}
+        },
         {
             "name": "read_file",
             "description": "Read a text file from the user's project on their own computer. Relative paths are in the project folder. `line` (1-based) and `limit` select a range of lines.",
@@ -651,5 +656,15 @@ fn windows_document_discovery() {
         assert_eq!(has("documents"), enabled);
         assert_eq!(has("pdf"), enabled);
         assert!(!has("computer"));
+    }
+}
+
+#[test]
+fn cli_tool_accepts_argv_on_every_platform() {
+    for os in ["macOS", "Windows", "Linux"] {
+        let list = tools(&describe_computer(&json!({"os": os})));
+        let cli = list.as_array().unwrap().iter().find(|tool| tool["name"] == "cli").unwrap();
+        assert_eq!(cli["inputSchema"]["required"], json!(["args"]));
+        assert_eq!(cli["inputSchema"]["properties"]["args"]["items"]["type"], "string");
     }
 }

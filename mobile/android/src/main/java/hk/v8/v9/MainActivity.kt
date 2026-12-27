@@ -86,7 +86,7 @@ class MainActivity : Activity() {
     private lateinit var phone: EditText
     private lateinit var code: EditText
     private lateinit var draft: EditText
-    private val names = listOf("会话","项目","消息","设置")
+    private val names = listOf("会话","项目","消息","设置","机器人")
     private fun dp(n: Int) = (resources.displayMetrics.density * n).toInt()
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     private fun label(t: String, size: Int = 16, color: Int = ink) = TextView(this).apply {
@@ -229,7 +229,7 @@ class MainActivity : Activity() {
             addTextChangedListener(object:android.text.TextWatcher {
                 override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
                 override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) {}
-                override fun afterTextChanged(s:android.text.Editable?) {updateSendButton()}
+                override fun afterTextChanged(s:android.text.Editable?) {updateSendButton();updateMentions()}
             })
             background = null
         }
@@ -279,6 +279,9 @@ class MainActivity : Activity() {
         project = ""
         tab = index
         if(state.str("thread").isNotEmpty()) runOp("back") else render()
+        // the bots live on the computer, whichever way of working this phone is in: chatting with a platform agent
+        // gives way to controlling the computer (what was said there is kept)
+        if(index==4 && agentMode()) runOp("mode","value" to "computer")
     }
     private fun openThread(id:String) {
         menu?.dismiss()
@@ -332,9 +335,9 @@ class MainActivity : Activity() {
         pane.addView(ScrollView(this).apply {addView(list)},LinearLayout.LayoutParams(-1,0,1f))
         fun results(q:String) {
             list.removeAllViews()
-            if(q.isBlank()) for(i in 0..2) {
+            if(q.isBlank()) for(i in listOf(0,4,1,2)) {
                 if(agentMode() && i==1) continue
-                list.addView(label(listOf("◯    会话","▤    项目","♢    消息")[i],17).apply {
+                list.addView(label(listOf("◯    会话","▤    项目","♢    消息","","◈    机器人")[i],17).apply {
                     if(tab==i && state.str("thread").isEmpty()) background=surface(mist,14)
                     setOnClickListener {navigate(i)}
                 })
@@ -968,8 +971,47 @@ class MainActivity : Activity() {
         return if(meta.optBoolean("busy")) "" else meta.str("suggestion")
     }
     private fun idleHint()=suggestion().ifEmpty { "发消息或按住说话…" }
+    /** The list of bots over the box while an @ is being typed; filled by [updateMentions]. */
+    private var mentionBox:LinearLayout?=null
+    /** The word being typed, if it is an @ (the computer's rule: at the start of a word, then letters, digits, - or _). */
+    private fun mentionWord():String? {
+        val word=draft.text.toString().split(Regex("\\s"),limit=0).lastOrNull().orEmpty()
+        if(!word.startsWith("@") || !word.drop(1).all { it.isLetterOrDigit() || it=='-' || it=='_' }) return null
+        return word
+    }
+    /** Shows the bots the word could be: those of the computer (not the one this conversation belongs to), by the start of their name. */
+    private fun updateMentions() {
+        val box=mentionBox ?: return
+        box.removeAllViews()
+        val word=mentionWord()
+        if(word==null || attachment!=null || state.str("thread").isEmpty()) { box.visibility=View.GONE;return }
+        val query=word.drop(1).lowercase()
+        val choices=state.rows("mentionable").filter { query.isEmpty() || it.str("mention").lowercase().startsWith(query) }.take(5)
+        box.visibility=if(choices.isEmpty()) View.GONE else View.VISIBLE
+        for(bot in choices) box.addView(LinearLayout(this).apply {
+            gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(12),dp(7),dp(12),dp(7))
+            addView(BotFace(bot.optInt("avatar",-1),bot.str("name"),dp(30),true),LinearLayout.LayoutParams(dp(30),dp(30)).apply { marginEnd=dp(10) })
+            addView(label("@"+bot.str("mention"),16,ink).apply {setTypeface(null,1);setPadding(0,0,0,0);maxLines=1},LinearLayout.LayoutParams(0,-2,1f))
+            if(bot.optBoolean("working")) addView(label("工作中",12,blue).apply {setPadding(0,0,0,0)})
+            setOnClickListener {
+                val text=draft.text.toString()
+                val cut=text.length-word.length
+                draft.setText(text.substring(0,cut)+"@"+bot.str("mention")+" ")
+                draft.setSelection(draft.text.length)
+                draft.requestFocus()
+            }
+        })
+    }
     private fun composer() {
         val ready=attachment==null && !preparing && !sending
+        // the bots to pick from while an @ is being typed
+        mentionBox=column().apply {
+            background=surface(mist,14)
+            visibility=View.GONE
+            layoutParams=LinearLayout.LayoutParams(-1,-2).apply { bottomMargin=dp(4) }
+        }.also { root.addView(it) }
+        updateMentions()
         if(!state.has("approval") || state.isNull("approval")) state.optJSONObject("run")?.let { agentRunBar(it) }
         root.row {
             background=surface(Color.WHITE,22,true)
@@ -1737,6 +1779,11 @@ class MainActivity : Activity() {
                     for(i in 0 until images.length()) body.addView(Picture(images.getString(i)))
                     return body
                 }
+                if(item.optBoolean("note")) {
+                    // a plain note of the computer ("handed to a bot")
+                    body.addView(label(item.str("text"),13,muted).apply {setPadding(0,dp(6),0,dp(2))})
+                    return body
+                }
                 if(item.str("bot").isNotEmpty()) {
                     body.addView(botBubble(item))
                     return body
@@ -2083,6 +2130,33 @@ class MainActivity : Activity() {
                     }
                     if(threads.isNotEmpty()) body.addView(label("长按会话可以删除",12,muted).apply {gravity=Gravity.CENTER;setPadding(0,dp(14),0,dp(10))})
                 }
+            }
+            4 -> {
+                // The computer's bots: tap one to talk with it. What is said goes to the computer over the same encrypted
+                // channel as everything else (straight to it when the two can reach each other, else through the platform
+                // as ciphertext only), and the computer's bot answers.
+                val bots = state.rows("bots")
+                val connected = state.optBoolean("connected") && !agentMode()
+                body.addView(label(state.str("status"),14,muted))
+                if(bots.isEmpty()) {
+                    body.addView(label(if(connected) "电脑上还没有机器人" else if(agentMode()) "正在切换到电脑" else "请在「设置」中连接电脑",18).apply {gravity=Gravity.CENTER;setTypeface(null,1);setPadding(0,dp(60),0,dp(4))})
+                    if(connected) body.addView(label("在电脑的客户端里添加机器人后，会显示在这里",13,muted).apply {gravity=Gravity.CENTER})
+                }
+                for(b in bots) {
+                    val working=b.optBoolean("working")
+                    body.addView(LinearLayout(this).apply {
+                        gravity=Gravity.CENTER_VERTICAL
+                        setPadding(dp(8),dp(8),dp(8),dp(8))
+                        addView(BotFace(b.optInt("avatar",-1),b.str("name"),dp(46),true),LinearLayout.LayoutParams(dp(46),dp(46)).apply { marginEnd=dp(14) })
+                        addView(column().apply {
+                            addView(label(b.str("name"),17).apply {setTypeface(null,1);setPadding(0,0,0,dp(2));maxLines=1})
+                            addView(label(if(working) "工作中…" else if(b.str("thread").isNotEmpty()) "空闲" else "还没有对话",13,if(working) blue else muted).apply {setPadding(0,0,0,0)})
+                        },LinearLayout.LayoutParams(0,-2,1f))
+                        addView(label("›",22,muted).apply {setPadding(dp(8),0,dp(8),0)})
+                        setOnClickListener { runOp("open_bot","id" to b.str("id")) }
+                    })
+                }
+                if(bots.isNotEmpty()) body.addView(label("对话内容端到端加密，只在这台手机和电脑之间传送。能直连时不经过平台，不能直连时平台只转发密文。",12,muted).apply {setPadding(dp(8),dp(16),dp(8),0)})
             }
             2 -> {
                 val messages = state.optJSONArray("messages")

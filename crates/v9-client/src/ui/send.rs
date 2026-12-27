@@ -354,8 +354,7 @@ impl App {
             read_quota (the account quota), team_overview, read_issue and comment_issue for team issues, dm_contacts, dm_read and dm_send for private messages, and more. \
             When the task is about a project (its code, git, files, builds), do not do it in your own shell: find the project with list_projects, \
             then see its conversations with list_threads {{project: its name}} and choose the one whose topic fits the task best (not just the newest or the first; read read_thread if the titles do not tell), and give the work to it with send_message {{id, text: the prompt, with everything it needs}}. If none fits, open a new one with send_message {{project, new: true, text}}. \
-            Then poll read_thread on the id it returns until busy is false, and take the answer from there. Use your other tools (files, terminal, browser) for what is not about a project. When you have the result, put it into the conversation they \
-            wrote in with the app op post_reply {{id: \"{thread}\", text}}, and say briefly here what you did.");
+            Your last message of the task, when you have finished it, is put into the conversation they wrote in automatically, under your name: write it for them, and do not repeat it with post_reply (use post_reply only for an update on the way). Every message you write into another conversation is followed: when its turn ends, what came of it (its answer, or what went wrong) is handed back to you here, and you decide the next step: write again with send_message {{id, text}}, or, when the task is done, give the result in your last message. If you cannot decide (it needs their permission or choice, something is missing, or it keeps failing), do not guess: call the app op ask_user {{text}} and the user takes over. Meanwhile poll read_thread on the id it returns until busy is false, and take the answer from there. Use your other tools (files, terminal, browser) for what is not about a project. When you have the result, say it in your last message.");
         // the user's own words stay in this conversation; the attachments in the box stay in the box
         // (not push_user: that starts a turn, and no agent of this conversation will answer)
         if let Some(t) = self.state.thread_mut(thread) {
@@ -384,19 +383,17 @@ impl App {
                     new
                 }
             };
-            if self.state.thread(&target).is_some_and(|t| t.busy) {
-                self.state.thread_mut(thread).map(|t| t.alert(&format!("{} is still answering: try again in a moment.", bot.name.trim())));
-                continue;
+            // a bot works for one conversation at a time: another that names it meanwhile waits its turn, and keeps
+            // where it came from, so that each answer goes back to the conversation that asked
+            let waits = self.mission_active(&target);
+            let note = if waits { tr("{} is busy with another task: yours is next.") } else { tr("Passed to {} with the conversation so far. Its answer will appear here.") };
+            if waits {
+                self.missions.entry(target.clone()).or_default().push_back((message.clone(), thread.to_string()));
+            } else {
+                self.start_mission(&target, thread, message.clone());
             }
-            // the bot is working for this conversation until it has answered
-            if let Some(t) = self.state.thread_mut(&target) {
-                t.serves = Some(thread.to_string());
-            }
-            self.draft.text = message.clone();
-            self.send(&target);
-            self.draft.text.clear();
             if let Some(t) = self.state.thread_mut(thread) {
-                t.items.push(Item::Notice(format!("ℹ {}", tr("Passed to {} with the conversation so far. The answer is in its own conversation.").replace("{}", bot.name.trim()))));
+                t.items.push(Item::Notice(format!("ℹ {}", note.replace("{}", bot.name.trim()))));
             }
         }
         self.state.selected = keep;

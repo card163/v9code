@@ -37,7 +37,16 @@ fn mentions(text: &str, token: &str) -> bool {
 /// Brings `view` up to date: rows of bots get `bot` and `avatar`, `participants` lists the bots in the
 /// conversation, and each thread of a bot gets `botName` and `botAvatar`. Safe to run again on its own output.
 pub fn decorate(view: &mut V) {
+    // what follows an @ to name each bot (the computer's rule: its name without spaces); the bot a conversation
+    // belongs to is not offered in it
+    if let Some(list) = view.get_mut("bots").and_then(V::as_array_mut) {
+        for b in list {
+            b["mention"] = json!(mention(b["name"].as_str().unwrap_or("")));
+        }
+    }
     let bots: Vec<V> = rows(&view["bots"]).cloned().collect();
+    let own_bot = rows(&view["threads"]).find(|t| t["id"] == view["thread"]).map(|t| t["bot"].clone()).filter(|b| !b.is_null());
+    view["mentionable"] = json!(bots.iter().filter(|b| !b["mention"].as_str().unwrap_or("").is_empty() && own_bot.as_ref().is_none_or(|o| *o != b["id"])).collect::<Vec<_>>());
     let face = |name: &str| bots.iter().find(|b| b["name"] == name).map(|b| b["avatar"].as_i64().unwrap_or(0)).unwrap_or(-1);
     // whose conversation each thread is
     // (`get_mut`, never `view[..]` on the left: indexing a missing key for writing puts a null there, and the
@@ -129,6 +138,25 @@ mod tests {
                 {"role": "Agent", "text": "plain reply"},
             ]
         })
+    }
+
+    #[test]
+    fn the_bots_that_can_be_named_with_an_at() {
+        let mut v = view();
+        v["bots"][0]["name"] = json!("Code  Helper");
+        decorate(&mut v);
+        assert_eq!(v["bots"][0]["mention"], "CodeHelper", "its name without spaces, as on the computer");
+        // in an ordinary conversation every bot can be named
+        assert_eq!(v["mentionable"].as_array().unwrap().len(), 2);
+        // in a bot's own conversation, not that bot
+        v["thread"] = json!("tb");
+        decorate(&mut v);
+        let names: Vec<&str> = v["mentionable"].as_array().unwrap().iter().map(|b| b["mention"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["Idle"]);
+        // a bot with no name cannot be named
+        v["bots"] = json!([{"id": "x", "name": "  ", "avatar": 0}]);
+        decorate(&mut v);
+        assert!(v["mentionable"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -227,5 +255,39 @@ mod real_data {
             let participants = view["participants"].as_array().unwrap().len();
             println!("{:?}: {} rows, {} -> {} bytes, {} participants", t["title"], n, before, after, participants);
         }
+    }
+}
+
+#[cfg(test)]
+mod open_bot_tests {
+    use super::*;
+
+    #[test]
+    fn a_bot_is_opened_only_when_the_computer_can_and_it_exists() {
+        let mut app = crate::App::default();
+        app.view["bots"] = json!([{"id": "b1", "name": "Code Helper", "avatar": 1, "working": false, "thread": null}]);
+        // an older computer does not know bots
+        app.view["hostVersion"] = json!(12);
+        assert!(app.act(json!({"op": "open_bot", "id": "b1"})).unwrap_err().contains("升级"));
+        app.view["hostVersion"] = json!(13);
+        assert!(app.act(json!({"op": "open_bot", "id": "gone"})).unwrap_err().contains("不存在"));
+        // known, with no conversation yet: it has to ask the computer, which needs the link
+        assert!(app.act(json!({"op": "open_bot", "id": "b1"})).unwrap_err().contains("连接"));
+        assert!(app.view["awaitBot"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_note_of_the_computer_is_not_shown_as_a_problem() {
+        let mut history = crate::History::default();
+        let mut items = json!([{"Notice": "ℹ Passed to Code Helper."}, {"Notice": "Stopped."}]);
+        let rows = history.update(0, &mut items).unwrap();
+        assert_eq!(rows[0]["text"], "Passed to Code Helper.");
+        assert_eq!(rows[0]["note"], true);
+        assert!(rows[1]["note"].is_null(), "a problem stays one");
     }
 }

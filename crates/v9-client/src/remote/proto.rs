@@ -61,6 +61,9 @@ pub enum ToHost {
     AnswerQuestion { thread: String, title: String, text: Option<String> },
     RenameThread { thread: String, title: String },
     DeleteThread { thread: String },
+    /// Opens the conversation of one of the host's bots (`BotMeta::id`); the host makes it when the bot has none yet,
+    /// and lists it (`BotMeta::thread`). Only sent to a host that said it is version 13 or later.
+    OpenBot { bot: String },
 }
 
 /// Host to viewer.

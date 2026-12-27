@@ -449,6 +449,30 @@ impl App {
                     }
                 }
             }
+            HostCmd::OpenBot { bot } => {
+                // the bot's own conversation, made when it has none; it is listed with the bot (`BotMeta::thread`)
+                let Some(profile) = self.state.bot.profiles.iter().find(|b| b.id == bot).cloned() else { return };
+                if self.state.bot_thread(&bot).is_some() {
+                    return;
+                }
+                let connection = match &profile.connection {
+                    // never another agent than the one the bot is set to
+                    Some(c) => self.state.connection(c).map(|c| c.id.clone()),
+                    None => self.connection_for_new(),
+                };
+                let Some(connection) = connection else { return };
+                let keep = self.state.selected.clone();
+                let id = self.state.new_thread(&connection, None);
+                self.state.selected = keep;
+                if let Some(t) = self.state.thread_mut(&id) {
+                    t.bot_id = Some(bot.clone());
+                }
+                if let Some(b) = self.state.bot.profiles.iter_mut().find(|b| b.id == bot) {
+                    b.last_thread = Some(id);
+                }
+                self.dirty = true;
+                self.save_soon(true);
+            }
             HostCmd::Cancel { thread } => self.apply(Action::Stop(thread)),
             HostCmd::Answer { thread, req, option } => {
                 // A reply may race a local decision or another controller.

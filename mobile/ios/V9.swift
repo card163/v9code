@@ -187,8 +187,8 @@ struct Root: View {
     @State private var searching = false
     @State private var query = ""
     @FocusState private var searchFocus: Bool
-    let titles = ["会话","项目","消息","设置"]
-    let symbols = ["bubble.left","folder","bell","gearshape"]
+    let titles = ["会话","项目","消息","设置","机器人"]
+    let symbols = ["bubble.left","folder","bell","gearshape","pawprint"]
     var active: Bool { !v.str("thread").isEmpty }
     /// The second working mode: chatting with an agent the platform gives the user, with no computer.
     var agentMode: Bool { v.str("mode") == "agent" }
@@ -204,6 +204,9 @@ struct Root: View {
         project = ""
         tab = i
         if active { model.run("back") }
+        // the bots live on the computer, whichever way of working this phone is in: chatting with a platform agent
+        // gives way to controlling the computer (what was said there is kept)
+        if i == 4 && agentMode { model.run("mode",["value":"computer"]) }
     }
     func openThread(_ id:String) {
         drawer = false
@@ -236,7 +239,7 @@ struct Root: View {
             Spacer()
             VStack(spacing:2) {
                 Text(active ? currentTitle : (tab == 1 && !project.isEmpty ? projectName : titles[tab])).font(.headline).lineLimit(1)
-                if active || tab < 2 {
+                if active || tab < 2 || tab == 4 {
                     Text(v.str("status").count > 12 ? "正在连接" : v.str("status")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -293,7 +296,7 @@ struct Root: View {
                 // a plain stack: the lazy one mis-measured this changing list and left a blank block over the rows
                 VStack(alignment:.leading,spacing:3) {
                     if !searching {
-                        ForEach(agentMode ? [0,2] : [0,1,2],id:\.self) { i in
+                        ForEach(agentMode ? [0,4,2] : [0,4,1,2],id:\.self) { i in
                             Button { navigate(i) } label: {
                                 HStack(spacing:13) {
                                     Image(systemName:symbols[i]).frame(width:26)
@@ -548,6 +551,46 @@ struct Root: View {
         }.contextMenu { Button(role:.destructive){deleting = t} label:{Label("删除会话",systemImage:"trash")} }
         .swipeActions(edge:.trailing,allowsFullSwipe:false) { Button(role:.destructive){deleting = t} label:{Label("删除",systemImage:"trash")} }
     }
+    /// The computer's bots: tap one to talk with it. What is said goes to the computer over the same encrypted
+    /// channel as everything else (straight to it when the two can reach each other, else through the platform
+    /// as ciphertext only), and the computer's bot answers.
+    @ViewBuilder var botList:some View {
+        let bots = v.list("bots")
+        let connected = v["connected"] as? Bool == true && !agentMode
+        Section {
+            if bots.isEmpty {
+                VStack(spacing:14) {
+                    Image(systemName:"pawprint").font(.system(size:38)).foregroundStyle(.blue)
+                    if connected {
+                        Text("电脑上还没有机器人").font(.headline)
+                        Text("在电脑的客户端里添加机器人后，会显示在这里").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    } else {
+                        Text(agentMode ? "正在切换到电脑" : v.str("status")).multilineTextAlignment(.center)
+                        if !agentMode { Button("查看电脑"){ navigate(3) }.buttonStyle(.bordered) }
+                    }
+                }.frame(maxWidth:.infinity).padding(.vertical,60).listRowSeparator(.hidden)
+            }
+            ForEach(bots.indices,id:\.self) { n in
+                let b = bots[n]
+                let working = b["working"] as? Bool == true
+                Button { model.run("open_bot",["id":b.str("id")]) } label:{
+                    HStack(spacing:14) {
+                        BotFace(index:b["avatar"] as? Int ?? -1,name:b.str("name"),size:46,round:true)
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(b.str("name")).font(.headline).foregroundStyle(.primary).lineLimit(1)
+                            Text(working ? "工作中…" : (b["thread"] is String ? "空闲" : "还没有对话")).font(.caption).foregroundStyle(working ? Color.blue : .secondary)
+                        }
+                        Spacer()
+                        Image(systemName:"chevron.right").font(.caption).foregroundStyle(.tertiary)
+                    }.padding(.vertical,4)
+                }
+            }
+        } footer: {
+            if !bots.isEmpty {
+                Text("对话内容端到端加密，只在这台手机和电脑之间传送。能直连时不经过平台，不能直连时平台只转发密文。").font(.caption2)
+            }
+        }
+    }
     @ViewBuilder func content(_ i:Int)->some View {
         if i == 0 || i == 1 {
             Section {
@@ -614,6 +657,8 @@ struct Root: View {
                     }
                 }
             }
+        } else if i == 4 {
+            botList
         } else if i == 2 {
             let messages = v["messages"] as? [String] ?? []
             if messages.isEmpty { Text("暂无新消息") }
@@ -762,6 +807,9 @@ struct Root: View {
                                     .id(item.str("id")+"-"+String(n)+"-"+v.str("thread"))
                             } else if item.str("role") == "Elapsed" {
                                 Label(item.str("text"),systemImage:"clock").font(.caption).foregroundStyle(.secondary)
+                            } else if item["note"] as? Bool == true {
+                                // a plain note of the computer ("handed to a bot")
+                                Text(item.str("text")).font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
                             } else if !item.str("bot").isEmpty {
                                 // a bot of the computer speaking: its face and name, the words in a bubble
                                 BotBubble(item:item)
@@ -1394,6 +1442,24 @@ private struct Composer:View {
     private var hasContent:Bool {
         !payload.isEmpty || !model.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
     }
+    /// The word being typed, if it is an @ (the computer's rule: at the start of a word, then letters, digits, - or _).
+    private var mentionWord:String? {
+        guard let word = model.draft.split(omittingEmptySubsequences:false,whereSeparator:{$0.isWhitespace}).last,
+              word.hasPrefix("@"),
+              word.dropFirst().allSatisfy({$0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"}) else {return nil}
+        return String(word)
+    }
+    /// The bots the word could be: the ones of the computer (not the one this conversation belongs to), by the start of their name.
+    private var mentionChoices:[Row] {
+        guard payload.isEmpty, !locked, let word = mentionWord else {return []}
+        let query = word.dropFirst().lowercased()
+        return model.state.list("mentionable").filter {query.isEmpty || $0.str("mention").lowercased().hasPrefix(query)}.prefix(5).map {$0}
+    }
+    private func insertMention(_ bot:Row) {
+        guard let word = mentionWord else {return}
+        model.draft = String(model.draft.dropLast(word.count)) + "@" + bot.str("mention") + " "
+        editing = true
+    }
     private func glyph(_ symbol:String)->some View {
         Image(systemName:symbol).font(.system(size:23,weight:.medium))
             .foregroundStyle(Color.primary).frame(width:44,height:44).contentShape(Rectangle())
@@ -1477,6 +1543,23 @@ private struct Composer:View {
             }
             if let run = model.state["run"] as? Row, model.state["approval"] as? Row == nil {
                 AgentRunBar(run:run,stop:model.stopRun)
+            }
+            let choices = mentionChoices
+            if !choices.isEmpty {
+                VStack(spacing:0) {
+                    ForEach(choices.indices,id:\.self) { n in
+                        let bot = choices[n]
+                        Button {insertMention(bot)} label:{
+                            HStack(spacing:10) {
+                                BotFace(index:bot["avatar"] as? Int ?? -1,name:bot.str("name"),size:30,round:true)
+                                Text("@"+bot.str("mention")).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
+                                Spacer()
+                                if bot["working"] as? Bool == true {Text("工作中").font(.caption).foregroundStyle(.blue)}
+                            }.padding(.horizontal,12).padding(.vertical,7).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                        }
+                        if n < choices.count-1 {Divider().padding(.leading,52)}
+                    }
+                }.background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:14)).padding(.bottom,4)
             }
             inputBar
         }.padding(.horizontal,10).padding(.top,6).padding(.bottom,7)

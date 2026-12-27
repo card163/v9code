@@ -50,6 +50,8 @@ mod settings_widgets;
 mod skills_page;
 mod mobile;
 mod sidebar;
+mod cli;
+mod bot_report;
 mod direct;
 mod teams;
 mod statusbar;
@@ -263,6 +265,8 @@ pub struct App {
     greet: Vec<(String, std::time::Instant)>,
     /// The bot whose message `send` is putting into a conversation (it shows under the bot's name and face).
     speaking_bot: Option<String>,
+    /// Tasks for a bot that is busy with another one: (message, the conversation it came from), in order, by the bot's own conversation.
+    missions: HashMap<String, std::collections::VecDeque<(String, String)>>,
     bot_editor: Option<crate::model::Bots>,
     skills: SkillsView,
     probes: std::collections::HashMap<String, String>,
@@ -324,6 +328,7 @@ pub struct App {
     mobile: mobile::Pairing,
     teams: teams::Teams,
     devices_sidebar: bool,
+    cli: crate::cli_manager::Manager,
     /// The widths and animation state used by the window layout.
     side_w: f32,
     side_gen: u32,
@@ -481,6 +486,7 @@ impl App {
             bot_sidebar: false,
             greet: Vec::new(),
             speaking_bot: None,
+            missions: HashMap::new(),
             bot_editor: None,
             skills: SkillsView::default(),
             state,
@@ -523,6 +529,7 @@ impl App {
             mobile: Default::default(),
             teams,
             devices_sidebar: false,
+            cli: crate::cli_manager::Manager::default(),
             side_w: 310.0,
             side_gen: 0,
             pane_w: 480.0,
@@ -770,9 +777,15 @@ impl eframe::App for App {
 
         self.topbar(ui, &mut actions);
         self.statusbar(ui);
+        self.cli.poll();
+        self.deliver_cli_messages();
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
         self.activity_bar(ui);
         self.layout_rules(ui.ctx());
-        if self.settings_open {
+        if self.cli.open {
+            self.cli_sidebar(ui);
+            self.cli_panel(ui);
+        } else if self.settings_open {
             self.bot_editor = None;
             self.settings_sidebar(ui);
             self.settings_content(ui);

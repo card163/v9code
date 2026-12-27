@@ -2728,7 +2728,8 @@ fn the_devices_button_switches_the_sidebar_like_the_source_control_button() {
     let at = |n: f32| egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + 23.0 + n * (30.0 + 14.0));
     draw_frame(&mut app, &ctx, &mut frame, vec![]); // widgets are hit-tested against the previous frame
     // The team directory also works in code mode and gives way to devices.
-    click_at(&mut app, &ctx, &mut frame, at(5.0));
+    // (chat, code, source control, bots, devices, CLI, scheduled tasks, then the team)
+    click_at(&mut app, &ctx, &mut frame, at(7.0));
     assert!(app.teams.open && app.state.code_mode);
     // chat, code, source control, bots, then the devices
     click_at(&mut app, &ctx, &mut frame, at(4.0));
@@ -3751,4 +3752,245 @@ fn a_conversation_a_bot_wrote_into_is_named_and_asked_for_a_summary() {
       t.items.push(Item::User("again".into())); t.items.push(Item::Agent("Done".into())); }
     app.assist(&thread, None);
     assert!(!app.state.thread(&thread).unwrap().assist_owed, "asked for the title right away");
+}
+
+#[test]
+fn a_phone_opens_a_bots_conversation_and_talks_with_it() {
+    use crate::remote::manager::HostCmd;
+    let (mut app, _ctx, other) = chat_app(0, false);
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review code".into(), avatar: 3, ..Default::default() };
+    let bot_id = bot.id.clone();
+    app.state.bot.profiles.push(bot);
+    let selected = app.state.selected.clone();
+    assert!(app.state.bot_thread(&bot_id).is_none());
+    // the first time, the computer makes the conversation (and does not move its own window)
+    app.carry_out(HostCmd::OpenBot { bot: bot_id.clone() });
+    let thread = app.state.bot_thread(&bot_id).expect("the bot has a conversation now");
+    assert_ne!(thread, other);
+    assert_eq!(app.state.selected, selected);
+    assert_eq!(crate::remote::manager::bot_metas(&app.state)[0].thread.as_deref(), Some(thread.as_str()));
+    assert!(crate::remote::manager::metas(&app.state, None).iter().any(|m| m.id == thread && m.bot.as_deref() == Some(bot_id.as_str())), "listed to the phone");
+    // asked again: the same one
+    app.carry_out(HostCmd::OpenBot { bot: bot_id.clone() });
+    assert_eq!(app.state.threads.iter().filter(|t| t.bot_id.as_deref() == Some(bot_id.as_str())).count(), 1);
+    // what the phone says goes to the bot, as the bot's message
+    app.carry_out(HostCmd::Send { thread: thread.clone(), text: "pull main please".into() });
+    let t = app.state.thread(&thread).unwrap();
+    assert!(t.items.iter().any(|i| matches!(i, Item::User(x) if x == "pull main please")));
+    assert_eq!(app.state.thread_bot(&thread).unwrap().name, "Code Helper", "the bot's role is put in front of it for the agent");
+    // a bot that is not there, or has no name, is not opened
+    app.carry_out(HostCmd::OpenBot { bot: "nobody".into() });
+    assert_eq!(app.state.threads.iter().filter(|t| t.bot_id.is_some()).count(), 1);
+}
+
+#[test]
+fn an_at_in_a_message_from_the_phone_is_dispatched_by_the_computers_own_rule() {
+    use crate::remote::manager::HostCmd;
+    let (mut app, _ctx, id) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "Shop".into(), path: "/tmp".into(), extra: vec![], pinned: false });
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), ..Default::default() };
+    let bot_id = bot.id.clone();
+    app.state.bot.profiles.push(bot);
+    app.draft.text = "typed on the computer".into();
+    // the phone offers the bot by the name the computer uses, and sends the plain text
+    let offered = crate::remote::manager::bot_metas(&app.state);
+    assert_eq!(app.state.bot.profiles[0].mention(), "CodeHelper");
+    assert_eq!(offered[0].name, "Code Helper");
+    app.carry_out(HostCmd::Send { thread: id.clone(), text: "@CodeHelper pull main, then tell me".into() });
+    // the bot got the conversation with the message, and its conversation works for this one
+    let theirs = app.state.bot_thread(&bot_id).expect("the bot's conversation was made");
+    let said = app.state.thread(&theirs).unwrap().items.iter().find_map(|i| if let Item::User(x) = i { Some(x.clone()) } else { None }).unwrap();
+    assert!(said.contains("pull main, then tell me") && said.contains("question 0"), "{said}");
+    assert_eq!(app.state.thread(&theirs).unwrap().serves.as_deref(), Some(id.as_str()));
+    // this conversation shows the words and a note, and is not waiting for an agent that was never asked
+    let t = app.state.thread(&id).unwrap();
+    assert!(t.items.iter().any(|i| matches!(i, Item::User(x) if x.starts_with("@CodeHelper"))));
+    assert!(t.items.iter().any(|i| matches!(i, Item::Notice(x) if x.starts_with("ℹ "))));
+    assert!(!t.busy);
+    assert_eq!(app.greet.len(), 1);
+    assert_eq!(app.draft.text, "typed on the computer", "the computer's own box is left alone");
+    // without a bot named, the message goes to the conversation's agent as before
+    let before = app.state.threads.len();
+    app.carry_out(HostCmd::Send { thread: id.clone(), text: "an ordinary message with someone@example.com".into() });
+    assert_eq!(app.state.threads.len(), before);
+}
+
+#[test]
+fn what_comes_of_a_bots_message_goes_back_to_the_bot_and_the_user_takes_over_when_it_cannot_decide() {
+    let (mut app, _ctx, source) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "Shop".into(), path: "/tmp".into(), extra: vec![], pinned: false });
+    let bot = crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), ..Default::default() };
+    let bot_id = bot.id.clone();
+    app.state.bot.profiles.push(bot);
+    // the user names the bot in `source`; the bot writes into a project conversation
+    app.draft.text = "@CodeHelper pull main".into();
+    app.send(&source);
+    let mine = app.state.bot_thread(&bot_id).unwrap();
+    let sent = app.run_agent_op(&mine, "send_message", &serde_json::json!({"text": "git pull origin main", "project": "Shop"})).unwrap();
+    let target = sent["id"].as_str().unwrap().to_string();
+    assert_eq!(app.state.thread(&target).unwrap().reported_to.as_deref(), Some(mine.as_str()), "the message is followed");
+    // the bot's own turn is over; the project's agent answers
+    for id in [&mine, &target] {
+        let t = app.state.thread_mut(id).unwrap();
+        t.busy = false; t.connecting = false; t.live = true;
+    }
+    app.state.thread_mut(&target).unwrap().items.push(Item::Agent("Already up to date.".into()));
+    let before = app.state.thread(&mine).unwrap().items.len();
+    app.report_to_bot(&target);
+    let report = app.state.thread(&mine).unwrap().items.iter().skip(before).find_map(|i| if let Item::User(x) = i { Some(x.clone()) } else { None }).expect("the bot was told");
+    assert!(report.contains("Already up to date.") && report.contains(&target) && report.contains("ask_user") && report.contains("last message"), "{report}");
+    assert!(app.state.thread(&target).unwrap().reported_to.is_none(), "reported once");
+    assert_eq!(app.state.thread(&mine).unwrap().rounds, 1);
+    // a turn that ends again without a message of the bot is nobody's business
+    app.report_to_bot(&target);
+    assert_eq!(app.state.thread(&mine).unwrap().rounds, 1);
+
+    // the bot cannot decide: the user is asked, in the conversation the task came from, and told
+    let asked = app.run_agent_op(&mine, "ask_user", &serde_json::json!({"text": "Merge or rebase?"})).unwrap();
+    assert_eq!(asked["asked"], source.as_str());
+    let t = app.state.thread(&source).unwrap();
+    assert!(matches!(t.items.last(), Some(Item::Agent(x)) if x.starts_with("**Code Helper**") && x.contains("❓ Merge or rebase?")));
+    assert_eq!(t.unread_replies, 1);
+    assert_eq!(app.state.thread(&mine).unwrap().rounds, 0, "the user's answer starts the count again");
+
+    // a bot going round in circles is stopped for the user after the limit
+    app.state.thread_mut(&mine).unwrap().rounds = super::bot_report::MAX_ROUNDS;
+    app.state.thread_mut(&target).unwrap().reported_to = Some(mine.clone());
+    let items_before = app.state.thread(&mine).unwrap().items.len();
+    app.report_to_bot(&target);
+    assert_eq!(app.state.thread(&mine).unwrap().items.len(), items_before, "the bot is not asked again");
+    assert!(matches!(app.state.thread(&source).unwrap().items.last(), Some(Item::Agent(x)) if x.contains("back and forth")));
+    // the bot is gone: the user gets the answer
+    app.state.thread_mut(&target).unwrap().reported_to = Some("vanished".into());
+    app.report_to_bot(&target);
+    assert!(matches!(app.state.thread(&target).unwrap().items.last(), Some(Item::Agent(x)) if x.contains("Already up to date.")));
+}
+
+
+/// A bot with a conversation of its own, named in `source`, working for it.
+fn bot_on_a_task(app: &mut App, source: &str, text: &str) -> (String, String) {
+    if app.state.bot.profiles.is_empty() {
+        app.state.bot.profiles.push(crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), ..Default::default() });
+    }
+    let bot = app.state.bot.profiles[0].id.clone();
+    app.draft.text = text.into();
+    app.send(source);
+    (bot.clone(), app.state.bot_thread(&bot).unwrap())
+}
+
+fn idle(app: &mut App, id: &str) {
+    let t = app.state.thread_mut(id).unwrap();
+    t.busy = false;
+    t.connecting = false;
+    t.live = true;
+}
+
+#[test]
+fn a_bot_answers_in_the_conversation_that_named_it_without_post_reply() {
+    use super::bot_report::End;
+    let (mut app, _ctx, source) = chat_app(1, false);
+    let (_, mine) = bot_on_a_task(&mut app, &source, "@CodeHelper what is 2+2?");
+    // it answers in its own conversation, and says nothing else
+    idle(&mut app, &mine);
+    app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("It is 4.".into()));
+    app.finish_bot_turn(&mine, End::Finished);
+    let t = app.state.thread(&source).unwrap();
+    assert!(matches!(t.items.last(), Some(Item::Agent(x)) if x == "**Code Helper**\n\nIt is 4."), "the answer is where the question was");
+    assert_eq!(app.state.thread(&mine).unwrap().serves, None, "the task is over");
+    // asked again after it ended: nothing is said twice
+    app.finish_bot_turn(&mine, End::Finished);
+    assert_eq!(app.state.thread(&source).unwrap().items.iter().filter(|i| matches!(i, Item::Agent(x) if x.contains("It is 4."))).count(), 1);
+}
+
+#[test]
+fn an_explicit_post_reply_or_ask_user_is_not_repeated_by_the_closing_words() {
+    use super::bot_report::End;
+    for how in ["post_reply", "ask_user"] {
+        let (mut app, _ctx, source) = chat_app(1, false);
+        let (_, mine) = bot_on_a_task(&mut app, &source, "@CodeHelper do it");
+        idle(&mut app, &mine);
+        let args = if how == "post_reply" { serde_json::json!({"id": source, "text": "Result: done."}) } else { serde_json::json!({"text": "Which one?"}) };
+        app.run_agent_op(&mine, how, &args).unwrap();
+        app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("I have told them.".into()));
+        app.finish_bot_turn(&mine, End::Finished);
+        let said: Vec<&String> = app.state.thread(&source).unwrap().items.iter().filter_map(|i| if let Item::Agent(x) = i { Some(x) } else { None }).filter(|x| x.starts_with("**Code Helper**")).collect();
+        assert_eq!(said.len(), 1, "{how}: {said:?}");
+        assert!(!said[0].contains("I have told them."));
+        // and the same words that are already there are not put again
+        let mut app2 = app;
+        let before = app2.state.thread(&source).unwrap().items.len();
+        app2.state.thread_mut(&mine).unwrap().serves = Some(source.clone());
+        app2.state.thread_mut(&mine).unwrap().items.push(Item::User("again".into()));
+        app2.state.thread_mut(&mine).unwrap().items.push(Item::Agent(if how == "post_reply" { "Result: done.".into() } else { "x".into() }));
+        app2.finish_bot_turn(&mine, End::Finished);
+        let added = app2.state.thread(&source).unwrap().items.len() - before;
+        assert_eq!(added, if how == "post_reply" { 0 } else { 1 }, "{how}");
+    }
+}
+
+#[test]
+fn a_bot_named_from_two_conversations_answers_each_where_it_was_asked() {
+    use super::bot_report::End;
+    let (mut app, _ctx, first) = chat_app(1, false);
+    let second = app.state.new_thread("c", None);
+    app.state.thread_mut(&second).unwrap().items.push(Item::User("hello".into()));
+    let (bot, mine) = bot_on_a_task(&mut app, &first, "@CodeHelper task one");
+    assert_eq!(app.state.thread(&mine).unwrap().serves.as_deref(), Some(first.as_str()));
+    // named in the second one while it is busy: queued, with where it came from
+    app.draft.text = "@CodeHelper task two".into();
+    app.send(&second);
+    assert_eq!(app.missions.get(&mine).map(|q| q.len()), Some(1));
+    assert_eq!(app.state.thread(&mine).unwrap().serves.as_deref(), Some(first.as_str()), "the first task keeps its conversation");
+    assert!(app.state.thread(&second).unwrap().items.iter().any(|i| matches!(i, Item::Notice(x) if x.contains("next"))));
+    // the first ends: its answer goes to the first, and the second task starts for the second
+    idle(&mut app, &mine);
+    app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("Answer one.".into()));
+    app.finish_bot_turn(&mine, End::Finished);
+    assert!(matches!(app.state.thread(&first).unwrap().items.last(), Some(Item::Agent(x)) if x.contains("Answer one.")));
+    assert!(!app.state.thread(&second).unwrap().items.iter().any(|i| matches!(i, Item::Agent(x) if x.contains("Answer one."))), "not crossed");
+    assert_eq!(app.state.thread(&mine).unwrap().serves.as_deref(), Some(second.as_str()));
+    assert!(app.state.thread(&mine).unwrap().items.iter().rev().find_map(|i| if let Item::User(x) = i { Some(x.clone()) } else { None }).unwrap().contains("task two"));
+    assert!(app.missions.is_empty());
+    idle(&mut app, &mine);
+    app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("Answer two.".into()));
+    app.finish_bot_turn(&mine, End::Finished);
+    assert!(matches!(app.state.thread(&second).unwrap().items.last(), Some(Item::Agent(x)) if x.contains("Answer two.")));
+    assert!(!app.state.thread(&first).unwrap().items.iter().any(|i| matches!(i, Item::Agent(x) if x.contains("Answer two."))));
+    let _ = bot;
+}
+
+#[test]
+fn the_answer_waits_while_what_the_bot_started_is_still_out_and_failures_go_to_the_user() {
+    use super::bot_report::End;
+    let (mut app, _ctx, source) = chat_app(1, false);
+    app.state.projects.push(crate::model::Project { id: "p".into(), name: "Shop".into(), path: "/tmp".into(), extra: vec![], pinned: false });
+    let (_, mine) = bot_on_a_task(&mut app, &source, "@CodeHelper pull main");
+    idle(&mut app, &mine);
+    let sent = app.run_agent_op(&mine, "send_message", &serde_json::json!({"text": "git pull", "project": "Shop"})).unwrap();
+    let target = sent["id"].as_str().unwrap().to_string();
+    idle(&mut app, &mine);
+    app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("Asking the project.".into()));
+    app.finish_bot_turn(&mine, End::Finished);
+    assert!(!app.state.thread(&source).unwrap().items.iter().any(|i| matches!(i, Item::Agent(x) if x.contains("Asking the project."))), "not yet: what it started is still out");
+    assert_eq!(app.state.thread(&mine).unwrap().serves.as_deref(), Some(source.as_str()));
+    // the project's turn ends, the bot is told, answers, and only then does the user get the answer
+    idle(&mut app, &target);
+    app.state.thread_mut(&target).unwrap().items.push(Item::Agent("Up to date.".into()));
+    app.report_to_bot(&target);
+    app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("The project is up to date.".into()));
+    idle(&mut app, &mine);
+    app.finish_bot_turn(&mine, End::Finished);
+    assert!(matches!(app.state.thread(&source).unwrap().items.last(), Some(Item::Agent(x)) if x.contains("The project is up to date.")));
+    // a task that failed is handed to the user, and a stopped one says nothing
+    let (mut app, _ctx, source) = chat_app(1, false);
+    let (_, mine) = bot_on_a_task(&mut app, &source, "@CodeHelper try");
+    idle(&mut app, &mine);
+    app.finish_bot_turn(&mine, End::Failed);
+    assert!(matches!(app.state.thread(&source).unwrap().items.last(), Some(Item::Agent(x)) if x.contains("❓")));
+    let (mut app, _ctx, source) = chat_app(1, false);
+    let (_, mine) = bot_on_a_task(&mut app, &source, "@CodeHelper try");
+    idle(&mut app, &mine);
+    let before = app.state.thread(&source).unwrap().items.len();
+    app.finish_bot_turn(&mine, End::Stopped);
+    assert_eq!(app.state.thread(&source).unwrap().items.len(), before);
 }

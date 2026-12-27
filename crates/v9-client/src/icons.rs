@@ -21,6 +21,9 @@ pub enum Icon {
     Check,
     Close,
     Terminal,
+    Cli,
+    /// A clock: the scheduled tasks.
+    Clock,
     /// A globe: the browser.
     Globe,
     /// A phone: the iOS Simulator.
@@ -323,6 +326,15 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, color: Color32, scale: f32) {
         Icon::Close => {
             line(p, &[at(-4.5, -4.5), at(4.5, 4.5)], s);
             line(p, &[at(4.5, -4.5), at(-4.5, 4.5)], s);
+        }
+        Icon::Cli => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 12.5) * scale), 3.0 * scale, s, StrokeKind::Middle);
+            line(p, &[at(-4.5, -2.2), at(-1.8, 0.2), at(-4.5, 2.6)], s);
+            line(p, &[at(0.5, 3.0), at(4.5, 3.0)], s);
+        }
+        Icon::Clock => {
+            p.circle_stroke(c, 7.5 * scale, s);
+            line(p, &[at(0.0, -4.2), at(0.0, 0.0), at(3.4, 2.0)], s);
         }
         Icon::Terminal => {
             p.rect_stroke(Rect::from_center_size(c, vec2(15.0, 13.0)), 3.5, s, StrokeKind::Inside);
@@ -662,7 +674,7 @@ pub fn button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -
 /// An icon button with a larger glyph for the activity bar.
 pub fn activity_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, p: &Palette) -> Response {
     let scale = match icon {
-        Icon::Plus | Icon::Chat | Icon::ModeCode | Icon::Branch | Icon::Gear | Icon::Team | Icon::User | Icon::Bot | Icon::Monitor | Icon::Phone => ACTIVITY_ICON_SCALE,
+        Icon::Plus | Icon::Chat | Icon::ModeCode | Icon::Branch | Icon::Gear | Icon::Team | Icon::User | Icon::Bot | Icon::Monitor | Icon::Phone | Icon::Cli | Icon::Clock => ACTIVITY_ICON_SCALE,
         _ => 1.0,
     };
     button_with_scale(ui, icon, tip, selected, p, scale)
@@ -775,16 +787,34 @@ pub fn header(text: impl Into<egui::WidgetText>) -> egui::CollapsingHeader {
 pub enum Brand {
     Claude,
     OpenAi,
+    DingTalk,
+    Feishu,
+    Gemini,
+    /// V8, the server operations tool (`v8ctl`).
+    V8,
+    Telegram,
     Other,
 }
 
 impl Brand {
     pub fn detect(names: &[&str]) -> Brand {
         let all = names.join(" ").to_lowercase();
+        if names.iter().any(|n| n.eq_ignore_ascii_case("telegram") || n.to_lowercase().contains("tgctl") || n.rsplit('/').next().is_some_and(|b| b == "tg")) {
+            return Brand::Telegram;
+        }
+        if names.iter().any(|n| n.eq_ignore_ascii_case("v8") || n.to_lowercase().contains("v8ctl")) {
+            return Brand::V8;
+        }
         if all.contains("claude") || all.contains("anthropic") {
             Brand::Claude
         } else if ["chatgpt", "gpt", "openai", "codex"].iter().any(|k| all.contains(k)) {
             Brand::OpenAi
+        } else if ["feishu", "lark", "飞书"].iter().any(|k| all.contains(k)) {
+            Brand::Feishu
+        } else if ["dingtalk", "dws", "钉钉"].iter().any(|k| all.contains(k)) {
+            Brand::DingTalk
+        } else if all.contains("gemini") {
+            Brand::Gemini
         } else {
             Brand::Other
         }
@@ -829,7 +859,38 @@ pub fn paint_brand(p: &Painter, brand: Brand, c: Pos2, size: f32, ink: Color32) 
                 p.add(Shape::line(pts, s));
             }
         }
-        Brand::Other => {
+        Brand::DingTalk => {
+            // a blue disc with the white swallow, simplified to a wing and a tail
+            let blue = Color32::from_rgb(50, 150, 250);
+            p.circle_filled(c, r, blue);
+            let at = |x: f32, y: f32| c + vec2(x, y) * r * 0.78;
+            for poly in [
+                vec![at(-0.55, -0.55), at(0.55, -0.25), at(0.3, 0.1), at(-0.35, -0.05)],
+                vec![at(0.4, -0.02), at(0.02, 0.62), at(-0.08, 0.2)],
+            ] {
+                p.add(Shape::convex_polygon(poly, Color32::WHITE, Stroke::NONE));
+            }
+        }
+        Brand::Gemini => {
+            // the four-point spark: an astroid, filled from its centre
+            let blue = Color32::from_rgb(66, 133, 244);
+            let pts: Vec<Pos2> = (0..48).map(|i| {
+                let t = std::f32::consts::TAU * i as f32 / 48.0;
+                c + vec2(t.cos().powi(3), t.sin().powi(3)) * r
+            }).collect();
+            let mut mesh = egui::epaint::Mesh::default();
+            mesh.colored_vertex(c, blue);
+            for q in &pts { mesh.colored_vertex(*q, blue); }
+            for i in 0..pts.len() as u32 { mesh.add_triangle(0, 1 + i, 1 + (i + 1) % pts.len() as u32); }
+            p.add(Shape::mesh(mesh));
+        }
+        Brand::Telegram => {
+            p.circle_filled(c, r, Color32::from_rgb(34, 158, 217));
+            let plane = [c + vec2(-0.46, 0.0) * r, c + vec2(0.5, -0.46) * r, c + vec2(0.2, 0.5) * r, c + vec2(-0.02, 0.16) * r];
+            p.add(egui::Shape::convex_polygon(vec![plane[0], plane[1], plane[2]], Color32::WHITE, Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(vec![plane[0], plane[3], plane[1]], Color32::from_rgb(200, 218, 234), Stroke::NONE));
+        }
+        Brand::Feishu | Brand::V8 | Brand::Other => {
             p.circle_stroke(c, r * 0.7, Stroke::new(size * 0.11, ink));
             p.circle_filled(c, r * 0.22, ink);
         }
