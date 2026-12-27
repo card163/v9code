@@ -1,0 +1,47 @@
+plugins {
+ id 'com.android.application' version '8.11.1'
+ id 'org.jetbrains.kotlin.android' version '2.2.0'
+}
+android {
+ namespace 'hk.v8.v9'
+ compileSdk 35
+ defaultConfig { applicationId 'hk.v8.v9.mobile'; minSdk 26; targetSdk 35; versionCode 1; versionName '1.0' }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+dependencies { implementation 'com.journeyapps:zxing-android-embedded:4.3.0' }
+
+// Messaging token registration is opt-in. Only public client configuration belongs here.
+dependencies { implementation 'com.google.firebase:firebase-messaging:24.1.2' }
+android.defaultConfig {
+    ['app_id','sender_id','api_key','project_id'].each { key ->
+        resValue 'string', 'v9_fcm_' + key, providers.gradleProperty('V9_FCM_' + key.toUpperCase()).getOrElse('')
+    }
+}
+
+// The messaging service can start before the Activity when a notification arrives.
+android.defaultConfig {
+    def config = [google_app_id:'APP_ID',gcm_defaultSenderId:'SENDER_ID',google_api_key:'API_KEY',project_id:'PROJECT_ID']
+    if (config.values().every { providers.gradleProperty('V9_FCM_' + it).getOrElse('').trim() }) {
+        config.each { key, suffix ->
+            resValue 'string', key, providers.gradleProperty('V9_FCM_' + suffix).get()
+        }
+    }
+}
+
+dependencies {
+    def emas = '4.0.1'
+    implementation "com.aliyun.ams:alicloud-android-push:$emas"
+    implementation "com.aliyun.ams:alicloud-android-third-push:$emas"
+    ['xiaomi','huawei','honor','oppo','vivo'].each { vendor ->
+        implementation "com.aliyun.ams:alicloud-android-third-push-$vendor:$emas"
+    }
+}
+dependencies {
+    implementation 'com.google.android.gms:play-services-basement:18.3.0'
+    testImplementation 'junit:junit:4.13.2'
+}
+android.defaultConfig {
+    ['HUAWEI_APP_ID','HONOR_APP_ID','VIVO_APP_ID','VIVO_APP_KEY'].each { key ->
+        manifestPlaceholders[key] = providers.gradleProperty('V9_' + key).getOrElse('')
+    }
+}

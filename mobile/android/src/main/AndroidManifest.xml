@@ -1,0 +1,40 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<uses-permission android:name="android.permission.INTERNET"/>
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+<uses-permission android:name="android.permission.CAMERA"/>
+<uses-permission android:name="android.permission.RECORD_AUDIO"/>
+<queries><intent><action android:name="android.speech.RecognitionService"/></intent></queries>
+<uses-feature android:name="android.hardware.camera" android:required="false"/>
+<application android:name=".V9Application" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="V9 Mobile" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+<provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.capture" android:exported="false" android:grantUriPermissions="true">
+    <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/capture_paths"/>
+</provider>
+<meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false"/>
+<meta-data android:name="firebase_analytics_collection_enabled" android:value="false"/>
+<meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="teams"/>
+<meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/managed_push"/>
+<meta-data android:name="com.huawei.hms.client.appid" android:value="appid=${HUAWEI_APP_ID}"/>
+<meta-data android:name="com.hihonor.push.app_id" android:value="${HONOR_APP_ID}"/>
+<meta-data android:name="com.vivo.push.app_id" android:value="${VIVO_APP_ID}"/>
+<meta-data android:name="com.vivo.push.api_key" android:value="${VIVO_APP_KEY}"/>
+<activity android:name=".EmasPopupActivity" android:exported="true" android:theme="@android:style/Theme.Translucent.NoTitleBar">
+<intent-filter>
+<action android:name="android.intent.action.VIEW"/>
+<category android:name="android.intent.category.DEFAULT"/>
+<category android:name="android.intent.category.BROWSABLE"/>
+<data android:scheme="agoo" android:host="${applicationId}" android:path="/thirdpush"/>
+</intent-filter>
+</activity>
+<receiver android:name=".EmasReceiver" android:exported="false">
+<intent-filter>
+<action android:name="com.alibaba.sdk.android.push.RECEIVE"/>
+<action android:name="com.alibaba.push2.action.NOTIFICATION_OPENED"/>
+<action android:name="com.alibaba.push2.action.NOTIFICATION_REMOVED"/>
+</intent-filter>
+</receiver>
+<service android:name=".TeamMessages" android:exported="false">
+<intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT"/></intent-filter>
+</service>
+<activity android:name=".MainActivity" android:launchMode="singleTop" android:exported="true" android:windowSoftInputMode="adjustResize">
+<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+</activity></application></manifest>

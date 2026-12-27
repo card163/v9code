@@ -1,0 +1,8 @@
+<restrictions xmlns:android="http://schemas.android.com/apk/res/android">
+    <restriction android:key="emas_app_key" android:title="EMAS AppKey" android:restrictionType="string"/>
+    <restriction android:key="emas_app_secret" android:title="EMAS Android AppSecret" android:restrictionType="string"/>
+    <restriction android:key="xiaomi_app_id" android:title="Xiaomi App ID" android:restrictionType="string"/>
+    <restriction android:key="xiaomi_app_key" android:title="Xiaomi App Key" android:restrictionType="string"/>
+    <restriction android:key="oppo_app_key" android:title="OPPO App Key" android:restrictionType="string"/>
+    <restriction android:key="oppo_app_secret" android:title="OPPO Android App Secret" android:restrictionType="string"/>
+</restrictions>

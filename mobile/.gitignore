@@ -1,0 +1,7 @@
+core/target/
+android/.gradle/
+android/build/
+android/local.properties
+android/src/main/jniLibs/
+xcuserdata/
+.DS_Store

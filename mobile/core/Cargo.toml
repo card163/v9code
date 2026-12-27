@@ -1,0 +1,25 @@
+[workspace]
+[package]
+name="v9mobile"
+version="0.1.0"
+edition="2021"
+[lib]
+crate-type=["staticlib","cdylib"]
+[dependencies]
+v9-core = { path = "../../crates/v9-core" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = "0.13"
+if-addrs = "0.13"
+getrandom = "0.3"
+serde={version="1", features=["derive"]}
+serde_json="1"
+base64="0.23"
+snow="0.9"
+sha2="0.10"
+tokio={version="1",features=["rt","net","macros","time","sync"]}
+tokio-tungstenite={version="0.28",features=["rustls-tls-webpki-roots"]}
+rustls={version="0.23",default-features=false,features=["ring","std","tls12"]}
+futures-util="0.3"
+ureq={version="3.6",default-features=false,features=["rustls-no-provider","rustls-webpki-roots"]}
+[target.'cfg(target_os="android")'.dependencies]
+jni="0.21"
