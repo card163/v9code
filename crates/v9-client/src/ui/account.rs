@@ -191,10 +191,8 @@ impl App {
                         ui.label(RichText::new(trf("Linked: {}", &[&names.join(", ")])).color(p.weak));
                     }
                     // the way back to the picture the account came with, only when there is one
-                    if resettable && editing.is_none() {
-                        if widgets::dialog_button(ui, tr("Restore original picture"), !busy).clicked() {
-                            restore = true;
-                        }
+                    if resettable && editing.is_none() && widgets::dialog_button(ui, tr("Restore original picture"), !busy).clicked() {
+                        restore = true;
                     }
                 });
                 let measured = block.response.rect.height() - pad;

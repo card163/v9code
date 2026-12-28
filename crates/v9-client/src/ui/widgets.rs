@@ -167,7 +167,8 @@ pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, titl
 /// letter of the name in white.
 pub(super) fn letter_face(painter: &egui::Painter, rect: egui::Rect, name: &str) {
     use egui::{pos2, vec2, Color32};
-    const TONES: [((u8, u8, u8), (u8, u8, u8)); 6] = [
+    type Rgb = (u8, u8, u8);
+    const TONES: [(Rgb, Rgb); 6] = [
         ((255, 196, 112), (255, 146, 62)),
         ((132, 204, 255), (72, 132, 238)),
         ((150, 226, 176), (64, 170, 124)),

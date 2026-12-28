@@ -735,9 +735,7 @@ fn attachment(ui: &mut egui::Ui, p: &theme::Palette, path: &std::path::Path, a: 
         .unwrap_or_default();
     let size = super::artifact::file_size_text(a.size);
     let sub = if ext.is_empty() { size } else { format!("{ext} · {size}") };
-    if super::composer::attachment_card(ui, p, path, &sub, None) {
-        return;
-    }
+    super::composer::attachment_card(ui, p, path, &sub, None);
 }
 
 /// A chip for a picture or file waiting in the box, with its remove button. True when removed.
