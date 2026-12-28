@@ -362,7 +362,7 @@ fn tools(computer: &str) -> Value {
     let mut list = json!([
         {
             "name": "cli",
-            "description": "Manage CLI plugins and interval tasks on the user's computer. Pass argv as an array: list; register id executable; enable/disable/remove id; run id args...; schedule task plugin interval-seconds args...; pause/resume/unschedule task; tick. Desktop runs due tasks automatically while open. Permission fence: commands that only read run freely; a run that changes something (sends, creates, updates, deletes, v8ctl exec ...) is refused and becomes an approval request the user answers in V9 Code, after which you run the same command again once. Tasks that change things also need the user's authorization. register/enable/disable/remove are the user's alone. Registered programs are generally not on the PATH: a plugin id stands for its program (`dws` is plugin `dingtalk`, `v8ctl` is plugin `v8`), so a skill's `dws chat +at-me` is run as args [\"run\",\"dingtalk\",\"chat\",\"+at-me\"]. Platform login is done through a terminal. Output is capped; commands time out after 300 seconds.",
+            "description": "Manage CLI plugins and interval tasks on the user's computer. Pass argv as an array: list; register id executable; enable/disable/remove id; run id args...; schedule task plugin interval-seconds args...; pause/resume/unschedule task; tick. Desktop runs due tasks automatically while open. Permission fence: commands that only read run freely; a run that changes something (sends, creates, updates, deletes, v8ctl exec ...) is refused and becomes an approval request the user answers in V9 Code, after which you run the same command again once. Tasks that change things also need the user's authorization. register/enable/disable/remove are the user's alone. Registered programs are generally not on the PATH (the plugins registered on this computer are listed in the description of the computer; if unsure, run `list`): a plugin id stands for its program (`dws` is plugin `dingtalk`, `v8ctl` is plugin `v8`), so a skill's `dws chat +at-me` is run as args [\"run\",\"dingtalk\",\"chat\",\"+at-me\"]. Platform login is done through a terminal. Output is capped; commands time out after 300 seconds.",
             "inputSchema": {"type":"object","properties":{"args":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["args"]}
         },
         {
@@ -532,6 +532,31 @@ pub fn instructions(root: &str, computer: &str) -> String {
 
 /// The client's own description of its computer, turned into guidance for the agent. Only short plain
 /// strings are taken, so what a client sends cannot grow into an arbitrary prompt.
+/// The CLI plugins the user registered, one line each, with what the well-known ones are for. Empty when none.
+fn describe_cli(list: &Value) -> String {
+    let clean = |v: &Value, n: usize| -> String { v.as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(n).collect() };
+    let mut lines = String::new();
+    for item in list.as_array().into_iter().flatten().take(30) {
+        let (id, exe) = (clean(&item["id"], 60), clean(&item["executable"], 200));
+        if id.is_empty() {
+            continue;
+        }
+        let hint = match (id.as_str(), exe.rsplit('/').next().unwrap_or("")) {
+            ("xhs" | "xiaohongshu", _) | (_, "xhs") => " - Xiaohongshu (小红书, RED): `search <keyword> --json`, `read <note_id> [--comments]`, `feed`, `topics <keyword>`, `user <user_id>`, `user-posts <user_id>`, `favorites`, `status`, `whoami`; add --json for data. like/favorite/comment/post/login change things and need the user's approval.",
+            ("dingtalk", _) | (_, "dws") => " - DingTalk (钉钉)",
+            ("telegram", _) | (_, "tg") => " - Telegram (your own account)",
+            ("v8", _) | (_, "v8ctl") => " - V8 server operations",
+            _ => "",
+        };
+        let state = if item["enabled"].as_bool().unwrap_or(false) { "" } else { " (disabled: the user must enable it)" };
+        lines.push_str(&format!("- {id}{state}{hint}\n"));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("CLI plugins the user registered (run them with the `cli` tool, args [\"run\", \"<id>\", ...]; the id stands for the program, which is not on the PATH, so do not look for it with run_command or say there is no CLI):\n{lines}")
+}
+
 pub fn describe_computer(info: &Value) -> String {
     let text = |k: &str| -> String { info[k].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect() };
     let os = text("os");
@@ -573,6 +598,7 @@ pub fn describe_computer(info: &Value) -> String {
     if info["app"] == json!(true) {
         out.push_str("The `app` tool operates the V9 client's window (call op list first).\n");
     }
+    out.push_str(&describe_cli(&info["cli"]));
     out.push('\n');
     // last: `split_skills` takes everything after this line for the skills
     out.push_str(&describe_skills(&info["skills"]));
@@ -667,4 +693,21 @@ fn cli_tool_accepts_argv_on_every_platform() {
         assert_eq!(cli["inputSchema"]["required"], json!(["args"]));
         assert_eq!(cli["inputSchema"]["properties"]["args"]["items"]["type"], "string");
     }
+}
+
+#[test]
+fn the_registered_cli_plugins_are_listed_for_the_agent() {
+    let info = json!({"os": "macOS", "cli": [
+        {"id": "xhs", "executable": "/Users/a/.local/bin/xhs", "enabled": true},
+        {"id": "mine", "executable": "/opt/mine", "enabled": false},
+        {"id": "", "executable": "x", "enabled": true},
+    ], "skills": [{"name": "s", "description": "d"}]});
+    let text = describe_computer(&info);
+    assert!(text.contains("- xhs - Xiaohongshu") && text.contains("search <keyword> --json"), "{text}");
+    assert!(text.contains("- mine (disabled: the user must enable it)"), "{text}");
+    assert!(text.contains("args [\"run\", \"<id>\", ...]"), "{text}");
+    // the skills still come last
+    assert!(text.find("CLI plugins").unwrap() < text.find("- s: d").unwrap(), "{text}");
+    assert!(!describe_computer(&json!({"os": "macOS", "cli": []})).contains("CLI plugins"));
+    assert!(!describe_computer(&json!({"os": "macOS"})).contains("CLI plugins"));
 }

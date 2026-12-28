@@ -55,7 +55,19 @@ pub fn computer_info(cwd: &str, agent: Option<&str>) -> Value {
         "spreadsheets": true,
         // the enabled skills: name and description, for the agent to ask for by name
         "skills": crate::skills::announcement(cwd, agent),
+        // the CLI plugins the user registered, so the agent knows they exist and under which id
+        "cli": registered_cli(),
     })
+}
+
+/// The registered CLI plugins as `{id, executable, enabled}`, for the agent's description of this computer.
+fn registered_cli() -> Value {
+    let Ok(text) = v9_core::cli::dispatch_agent(&["list".to_string()]) else { return json!([]) };
+    let registry: Value = serde_json::from_str(&text).unwrap_or_default();
+    let list: Vec<Value> = registry["plugins"].as_object().map(|plugins| {
+        plugins.iter().map(|(id, p)| json!({"id": id, "executable": p["executable"], "enabled": p["enabled"].as_bool().unwrap_or(false)})).collect()
+    }).unwrap_or_default();
+    json!(list)
 }
 
 /// The project folder when there is one: an existing directory that is not the filesystem root.

@@ -13,6 +13,8 @@ pub struct Inner {
     pub http_github: reqwest::Client,
     pub http_google: reqwest::Client,
     pub http_sms: reqwest::Client,
+    /// Writes to object storage and fetches the pictures providers give.
+    pub http_files: reqwest::Client,
     /// A valid password hash nobody knows the password of, verified when the email is unknown so
     /// both outcomes of a sign-in take the same time.
     pub dummy_hash: String,
@@ -44,6 +46,6 @@ impl AppState {
         let http_github = http_client(cfg.github.as_ref().and_then(|a| a.proxy.as_deref()))?;
         let http_google = http_client(cfg.google.as_ref().and_then(|a| a.proxy.as_deref()))?;
         let dummy_hash = crate::auth::hash_password_sync(&crate::util::random_token("dummy"))?;
-        Ok(AppState(Arc::new(Inner { push_enabled: Default::default(), cfg, db, hub: Hub::default(), limiter: RateLimiter::default(), http_github, http_google, http_sms: http_client(None)?, dummy_hash })))
+        Ok(AppState(Arc::new(Inner { push_enabled: Default::default(), cfg, db, hub: Hub::default(), limiter: RateLimiter::default(), http_github, http_google, http_sms: http_client(None)?, http_files: http_client(None)?, dummy_hash })))
     }
 }

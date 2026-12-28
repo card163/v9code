@@ -131,8 +131,15 @@ pub struct Manager {
     pub snapshot: Snapshot,
     pub selected: String,
     pub adding: bool,
+    /// The brand picked on the add page.
+    pub pick: Option<crate::icons::Brand>,
+    /// The installation started from the add page, and the id to register once it has worked.
+    pub install: Option<crate::cli_install::Install>,
+    pub install_register: Option<String>,
     pub marks: std::collections::HashMap<&'static str, Option<eframe::egui::TextureHandle>>,
     pub new_id: String,
+    /// The keyword typed on the Xiaohongshu page.
+    pub xhs_query: String,
     pub new_exec: String,
     pub plugin: String,
     pub executable: String,
@@ -232,6 +239,10 @@ impl Default for Manager {
             snapshot: Snapshot::default(),
             selected: String::new(),
             adding: false,
+            xhs_query: String::new(),
+            pick: None,
+            install: None,
+            install_register: None,
             marks: Default::default(),
             new_id: String::new(),
             new_exec: String::new(),

@@ -17,6 +17,24 @@ pub enum SmsConfig {
     Aliyun { key_id: String, key_secret: String, sign_name: String, template: String },
 }
 
+/// Tencent Cloud COS: where the pictures of accounts are kept (a bucket that anyone may read).
+#[derive(Clone)]
+pub struct CosConfig {
+    pub bucket: String,
+    pub region: String,
+    pub secret_id: String,
+    pub secret_key: String,
+    /// Where the pictures are read from: the bucket's own address, or a CDN / custom domain in front of it.
+    pub base_url: String,
+}
+
+impl CosConfig {
+    /// The address files are written to.
+    pub fn host(&self) -> String {
+        format!("{}.cos.{}.myqcloud.com", self.bucket, self.region)
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -44,6 +62,8 @@ pub struct Config {
     pub stun_listen: Option<SocketAddr>,
     /// STUN servers (`host:port`) the devices are told to use to find their public address (`V9P_STUN_SERVERS`).
     pub stun_servers: Vec<String>,
+    /// Object storage for account pictures; None: pictures cannot be uploaded.
+    pub cos: Option<CosConfig>,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -55,6 +75,18 @@ fn flag(name: &str, default: bool) -> bool {
         Some(v) => matches!(v.as_str(), "1" | "true" | "yes" | "on"),
         None => default,
     }
+}
+
+fn cos() -> Result<Option<CosConfig>, String> {
+    let Some(bucket) = var("V9P_COS_BUCKET") else { return Ok(None) };
+    let need = |name: &str| var(name).ok_or_else(|| format!("{name} is required when V9P_COS_BUCKET is set"));
+    let region = need("V9P_COS_REGION")?;
+    let mut cfg = CosConfig { bucket, region, secret_id: need("V9P_COS_SECRET_ID")?, secret_key: need("V9P_COS_SECRET_KEY")?, base_url: String::new() };
+    cfg.base_url = var("V9P_COS_BASE_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| format!("https://{}", cfg.host()));
+    if !cfg.base_url.starts_with("https://") {
+        return Err("V9P_COS_BASE_URL must start with https://".into());
+    }
+    Ok(Some(cfg))
 }
 
 fn oauth(prefix: &str) -> Result<Option<OAuthApp>, String> {
@@ -146,6 +178,7 @@ impl Config {
                 Some(v) => Some(v.parse().map_err(|e| format!("V9P_STUN_LISTEN {v:?}: {e}"))?),
                 None => None,
             },
+            cos: cos()?,
             stun_servers: var("V9P_STUN_SERVERS").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         })
     }

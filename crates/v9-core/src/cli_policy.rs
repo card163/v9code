@@ -45,6 +45,10 @@ pub fn classify(plugin: &str, executable: &str, args: &[String]) -> Access {
         let access = tg(args);
         return if preview && access != Access::Danger { Access::Read } else { access };
     }
+    if exe == "xhs" || plugin == "xhs" || plugin == "xiaohongshu" {
+        let access = xhs(args);
+        return if preview && access != Access::Danger { Access::Read } else { access };
+    }
     if exe == "dws" || plugin == "dingtalk" {
         return if preview { Access::Read } else { dws(args) };
     }
@@ -73,6 +77,17 @@ fn tg(args: &[String]) -> Access {
         "me" | "stats" | "contacts" | "sync-contacts" | "show" | "search" | "list-msgs" | "get-msg" | "discover" | "unread" | "chats-info" | "topics-list" | "folders-list" | "folder-show"
         | "chat-pinned-list" | "chat-members" | "doctor" | "accounts-list" | "accounts-show" | "account-sessions" | "backfill" | "listen" => Access::Read,
         "delete-msg" | "ban-from-chat" | "kick" | "leave-chat" | "promote" | "demote" | "terminate-session" | "accounts-remove" | "set-permissions" | "block-user" => Access::Danger,
+        _ => Access::Write,
+    }
+}
+
+/// `xhs` (xhs-cli): your own Xiaohongshu account. Searching and reading change nothing; liking, saving, commenting,
+/// posting and logging in do, and deleting a note is dangerous. What is not listed counts as a change.
+fn xhs(args: &[String]) -> Access {
+    let command = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
+    match command {
+        "status" | "whoami" | "search" | "read" | "feed" | "topics" | "user" | "user-posts" | "followers" | "following" | "favorites" => Access::Read,
+        "delete" => Access::Danger,
         _ => Access::Write,
     }
 }
@@ -173,6 +188,20 @@ mod tests {
         assert_eq!(c("telegram", "tg", &["delete-msg", "1", "2"]), Access::Danger);
         assert_eq!(c("telegram", "tg", &["kick", "1", "2", "--help"]), Access::Danger);
         assert_eq!(c("telegram", "tg", &["new-thing"]), Access::Write);
+    }
+
+    #[test]
+    fn xhs_reads_and_writes() {
+        assert_eq!(c("xhs", "/x/xhs", &["search", "咖啡", "--json"]), Access::Read);
+        assert_eq!(c("xhs", "xhs", &["-v", "read", "abc", "--comments"]), Access::Read);
+        assert_eq!(c("xhs", "xhs", &["favorites", "--max", "10"]), Access::Read);
+        assert_eq!(c("xhs", "xhs", &["favorite", "abc"]), Access::Write);
+        assert_eq!(c("xhs", "xhs", &["like", "abc"]), Access::Write);
+        assert_eq!(c("xhs", "xhs", &["comment", "abc", "hi"]), Access::Write);
+        assert_eq!(c("xhs", "xhs", &["login"]), Access::Write);
+        assert_eq!(c("xhs", "xhs", &["delete", "abc"]), Access::Danger);
+        assert_eq!(c("xhs", "xhs", &["delete", "abc", "--help"]), Access::Danger);
+        assert_eq!(c("xhs", "xhs", &["post", "t", "--help"]), Access::Read);
     }
 
     #[test]

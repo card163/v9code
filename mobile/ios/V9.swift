@@ -3,6 +3,7 @@ import PhotosUI
 import Speech
 import ImageIO
 import VisionKit
+import Vision
 import AVFoundation
 import UserNotifications
 import Security
@@ -89,6 +90,25 @@ enum KeyStore {
         SecItemAdd(add as CFDictionary,nil)
         return made
     }
+    /// The kept sign-in (the platform's token for this phone and who is signed in), so a force quit does not sign the user out.
+    /// It stays in the Keychain of this phone; signing out, or the platform refusing it, deletes it.
+    static func session()->String {
+        var q = query; q[kSecAttrAccount as String] = "session"; q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out:AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary,&out) == errSecSuccess, let data = out as? Data else {return ""}
+        return String(decoding:data,as:UTF8.self)
+    }
+    static func saveSession(_ value:String) {
+        var q = query; q[kSecAttrAccount as String] = "session"
+        SecItemDelete(q as CFDictionary)
+        q[kSecValueData as String] = Data(value.utf8)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(q as CFDictionary,nil)
+    }
+    static func clearSession() {
+        var q = query; q[kSecAttrAccount as String] = "session"
+        SecItemDelete(q as CFDictionary)
+    }
     static func save(_ value:String) {
         SecItemDelete(query as CFDictionary)
         var q = query
@@ -98,7 +118,14 @@ enum KeyStore {
     }
 }
 final class Model: ObservableObject {
-    init() {run("identity",["saved":KeyStore.load(),"seed":KeyStore.seed(),"dir":Storage.directory()])}
+    init() {
+        run("identity",["saved":KeyStore.load(),"seed":KeyStore.seed(),"dir":Storage.directory()])
+        // signed in before the app was killed: sign in again without a code
+        let kept = KeyStore.session()
+        if !kept.isEmpty { resuming = true; run("resume",["saved":kept]) }
+    }
+    /// A kept sign-in is being taken up again: the sign-in page would only flash.
+    @Published var resuming = false
     fileprivate let clips = VoiceClips()
     @Published var state: Row = [:]
     @Published var busy = false
@@ -147,6 +174,12 @@ final class Model: ObservableObject {
                 if op == "identity" {
                     let key = result.str("identity")
                     if !key.isEmpty && key != KeyStore.load() {KeyStore.save(key)}
+                }
+                if op == "resume" {self.resuming = false}
+                if op == "logout" {KeyStore.clearSession()}
+                // the sign-in the core hands over when it is made or changes ("" when the platform refused it)
+                if let kept = result["session"] as? String {
+                    if kept.isEmpty {KeyStore.clearSession()} else {KeyStore.saveSession(kept)}
                 }
                 if op == "media" {self.mediaFinished = fields["token"] ?? ""}
                 self.pending = false
@@ -299,7 +332,10 @@ struct Root: View {
                         ForEach(agentMode ? [0,4,2] : [0,4,1,2],id:\.self) { i in
                             Button { navigate(i) } label: {
                                 HStack(spacing:13) {
-                                    Image(systemName:symbols[i]).frame(width:26)
+                                    Group {
+                                        if i == 4 { BotGlyph().stroke(style:StrokeStyle(lineWidth:1.6,lineCap:.round,lineJoin:.round)).frame(width:22,height:22) }
+                                        else { Image(systemName:symbols[i]) }
+                                    }.frame(width:26)
                                     Text(titles[i]).fontWeight(.medium)
                                     Spacer()
                                 }.padding(.horizontal,12).frame(height:48).background(!active && tab == i ? Color(.secondarySystemBackground) : .clear,in:RoundedRectangle(cornerRadius:14))
@@ -376,6 +412,11 @@ struct Root: View {
             }
             if !v.str("pairCode").isEmpty {
                 PairingView(code:v.str("pairCode")) {model.run("cancel_scan")}
+            } else if v["signed"] as? Bool != true && model.resuming {
+                VStack(spacing:20) {
+                    CodeMark().frame(width:76,height:76)
+                    Text("正在恢复登录…").font(.subheadline).foregroundStyle(.secondary)
+                }.frame(maxWidth:.infinity,maxHeight:.infinity)
             } else if v["signed"] as? Bool != true { login }
             else { workspace }
         }
@@ -503,8 +544,8 @@ struct Root: View {
         .onReceive(Timer.publish(every:1,on:.main,in:.common).autoconnect()){_ in if smsLeft > 0 {smsLeft -= 1}}
         // the countdown starts when the code is really on its way, not when the button is tapped
         .onChange(of:model.state.str("note")) { note in if note == "验证码已发送" {smsLeft = 60} }
-        .sheet(isPresented:$scan) {
-            Scanner { ticket in scan = false; model.run("scan",["ticket":ticket]) }.ignoresSafeArea()
+        .fullScreenCover(isPresented:$scan) {
+            ScanScreen(close:{scan = false}) { ticket in scan = false; model.run("scan",["ticket":ticket]) }
         }
     }
     func settingIcon(_ symbol:String,_ tint:Color)->some View {
@@ -560,7 +601,7 @@ struct Root: View {
         Section {
             if bots.isEmpty {
                 VStack(spacing:14) {
-                    Image(systemName:"pawprint").font(.system(size:38)).foregroundStyle(.blue)
+                    BotGlyph().stroke(style:StrokeStyle(lineWidth:2.2,lineCap:.round,lineJoin:.round)).foregroundStyle(.blue).frame(width:42,height:42)
                     if connected {
                         Text("电脑上还没有机器人").font(.headline)
                         Text("在电脑的客户端里添加机器人后，会显示在这里").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -914,6 +955,8 @@ struct Root: View {
     }
 }
 struct Scanner:UIViewControllerRepresentable {
+    /// Where in the view the code is looked for (the frame on the screen); empty: everywhere.
+    var region:CGRect = .zero
     let receive:(String)->Void
     class Delegate:NSObject, DataScannerViewControllerDelegate {
         let receive:(String)->Void
@@ -926,12 +969,134 @@ struct Scanner:UIViewControllerRepresentable {
     }
     func makeCoordinator()->Delegate {Delegate(receive)}
     func makeUIViewController(context:Context)->DataScannerViewController {
-        let c = DataScannerViewController(recognizedDataTypes:[.barcode(symbologies:[.qr])])
+        // no yellow box and no "Slow down." of the system: the page draws its own frame and hint
+        let c = DataScannerViewController(recognizedDataTypes:[.barcode(symbologies:[.qr])],qualityLevel:.balanced,recognizesMultipleItems:false,isHighFrameRateTrackingEnabled:false,isPinchToZoomEnabled:true,isGuidanceEnabled:false,isHighlightingEnabled:false)
         c.delegate=context.coordinator
         DispatchQueue.main.async { try? c.startScanning() }
         return c
     }
-    func updateUIViewController(_ c:DataScannerViewController,context:Context){}
+    func updateUIViewController(_ c:DataScannerViewController,context:Context){
+        if !region.isEmpty { c.regionOfInterest = region }
+    }
+}
+
+/// The scan page: the camera full screen, a back arrow and the title, a square frame with four corner brackets and a hint,
+/// a line with a trail of grid sweeping down the whole width, and two round buttons (the torch, a picture from the album).
+private struct ScanScreen:View {
+    let close:()->Void
+    let receive:(String)->Void
+    @State private var torch = false
+    @State private var album:PhotosPickerItem?
+    @State private var notice = ""
+    private func setTorch(_ on:Bool) {
+        guard let device = AVCaptureDevice.default(for:.video), device.hasTorch, (try? device.lockForConfiguration()) != nil else {return}
+        device.torchMode = on ? .on : .off
+        device.unlockForConfiguration()
+    }
+    /// The QR code in a picture of the album.
+    private func code(in image:UIImage)->String? {
+        guard let cg = image.cgImage else {return nil}
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try? VNImageRequestHandler(cgImage:cg,options:[:]).perform([request])
+        return request.results?.compactMap {$0.payloadStringValue}.first
+    }
+    private func round(_ symbol:String,_ title:String,_ on:Bool = false,_ action:@escaping ()->Void)->some View {
+        Button(action:action) {
+            VStack(spacing:8) {
+                Image(systemName:symbol).font(.system(size:21,weight:.regular)).foregroundStyle(.white)
+                    .frame(width:46,height:46).background(Circle().fill(Color.white.opacity(on ? 0.55 : 0.37)))
+                Text(title).font(.system(size:12)).foregroundStyle(.white)
+            }
+        }.buttonStyle(.plain)
+    }
+    var body:some View {
+        GeometryReader { geo in
+            let w = geo.size.width, h = geo.size.height
+            let side = min(w*0.68,300)
+            let box = CGRect(x:(w-side)/2,y:(h-side)/2,width:side,height:side)
+            ZStack {
+                Scanner(region:box,receive:receive)
+                // everything but the frame is dimmed
+                Path { p in p.addRect(CGRect(x:0,y:0,width:w,height:h)); p.addRect(box) }
+                    .fill(Color.black.opacity(0.41),style:FillStyle(eoFill:true)).allowsHitTesting(false)
+                // the scan: from the top of the frame down to above the buttons, the whole width, then again
+                TimelineView(.animation) { tick in
+                    Canvas { ctx,size in
+                        let t = CGFloat(tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy:2.6)/2.6)
+                        let from = box.minY, to = size.height*0.756
+                        let y = from+(to-from)*t
+                        let fade = min(1,t*12,(1-t)*12)
+                        let band:CGFloat = 46, cell:CGFloat = 9
+                        let top = max(from,y-band)
+                        let clip = Path(CGRect(x:0,y:top,width:size.width,height:y-top))
+                        ctx.drawLayer { l in
+                            l.clip(to:clip)
+                            l.fill(Path(CGRect(x:0,y:y-band,width:size.width,height:band)),with:.linearGradient(Gradient(colors:[.white.opacity(0),.white.opacity(0.27*fade)]),startPoint:CGPoint(x:0,y:y-band),endPoint:CGPoint(x:0,y:y)))
+                            var grid = Path()
+                            var x = cell/2
+                            while x < size.width { grid.move(to:CGPoint(x:x,y:y-band)); grid.addLine(to:CGPoint(x:x,y:y)); x += cell }
+                            var gy = y
+                            while gy > y-band { grid.move(to:CGPoint(x:0,y:gy)); grid.addLine(to:CGPoint(x:size.width,y:gy)); gy -= cell }
+                            l.stroke(grid,with:.linearGradient(Gradient(colors:[.white.opacity(0),.white.opacity(0.78*fade)]),startPoint:CGPoint(x:0,y:y-band),endPoint:CGPoint(x:0,y:y)),lineWidth:0.5)
+                        }
+                        var line = Path(); line.move(to:CGPoint(x:0,y:y)); line.addLine(to:CGPoint(x:size.width,y:y))
+                        ctx.stroke(line,with:.color(.white.opacity(fade)),lineWidth:1)
+                    }
+                }.allowsHitTesting(false)
+                // the corners
+                Path { p in
+                    let arm:CGFloat = 17, r:CGFloat = 8
+                    for (cx,cy,sx,sy) in [(box.minX,box.minY,1.0,1.0),(box.maxX,box.minY,-1.0,1.0),(box.minX,box.maxY,1.0,-1.0),(box.maxX,box.maxY,-1.0,-1.0)] as [(CGFloat,CGFloat,CGFloat,CGFloat)] {
+                        p.move(to:CGPoint(x:cx,y:cy+sy*arm)); p.addLine(to:CGPoint(x:cx,y:cy+sy*r))
+                        p.addQuadCurve(to:CGPoint(x:cx+sx*r,y:cy),control:CGPoint(x:cx,y:cy))
+                        p.addLine(to:CGPoint(x:cx+sx*arm,y:cy))
+                    }
+                }.stroke(Color.white,style:StrokeStyle(lineWidth:2.5,lineCap:.round,lineJoin:.round)).allowsHitTesting(false)
+                Text("请将二维码对准扫码框中心").font(.system(size:14)).foregroundStyle(.white)
+                    .position(x:w/2,y:box.maxY+34).allowsHitTesting(false)
+                if !notice.isEmpty {
+                    Text(notice).font(.footnote).foregroundStyle(.white).padding(.horizontal,14).padding(.vertical,9)
+                        .background(Color.black.opacity(0.6),in:Capsule()).position(x:w/2,y:box.minY-36)
+                }
+                // the top: back arrow and the title
+                ZStack {
+                    Text("扫描二维码").font(.system(size:18)).foregroundStyle(.white)
+                    HStack {
+                        Button(action:close) {
+                            Image(systemName:"chevron.left").font(.system(size:20,weight:.medium)).foregroundStyle(.white).frame(width:48,height:48).contentShape(Rectangle())
+                        }.accessibilityLabel("返回")
+                        Spacer()
+                    }
+                }.frame(height:48).frame(maxHeight:.infinity,alignment:.top).padding(.top,geo.safeAreaInsets.top)
+                // the bottom: the torch on the left, the album on the right
+                HStack(spacing:0) {
+                    round(torch ? "flashlight.on.fill" : "flashlight.off.fill","手电筒",torch) { torch.toggle(); setTorch(torch) }.frame(maxWidth:.infinity)
+                    PhotosPicker(selection:$album,matching:.images) {
+                        VStack(spacing:8) {
+                            Image(systemName:"photo").font(.system(size:21)).foregroundStyle(.white).frame(width:46,height:46).background(Circle().fill(Color.white.opacity(0.37)))
+                            Text("相册").font(.system(size:12)).foregroundStyle(.white)
+                        }
+                    }.frame(maxWidth:.infinity)
+                }.position(x:w/2,y:h*0.85)
+            }.frame(width:w,height:h)
+        }.ignoresSafeArea().background(Color.black.ignoresSafeArea()).preferredColorScheme(.dark)
+        .onChange(of:album) { item in
+            guard let item else {return}
+            Task {
+                let data = try? await item.loadTransferable(type:Data.self)
+                await MainActor.run {
+                    album = nil
+                    if let data, let image = UIImage(data:data), let text = code(in:image) { receive(text) }
+                    else {
+                        notice = "图片中没有找到二维码"
+                        DispatchQueue.main.asyncAfter(deadline:.now()+2) { notice = "" }
+                    }
+                }
+            }
+        }
+        .onDisappear { if torch { setTorch(false) } }
+    }
 }
 
 private struct ChatPicture: View {
@@ -2244,5 +2409,23 @@ private struct BotChip:View {
                 }
             }
         }.accessibilityElement(children:.combine).accessibilityLabel(name+(working ? "，工作中" : "，空闲"))
+    }
+}
+
+/// The bot mark of the computer's left bar (an antenna with a ball, a rounded head with two eyes and an ear on each
+/// side), the same drawing as the desktop's `Icon::Bot`; its filled dots are drawn as small closed circles.
+struct BotGlyph:Shape {
+    func path(in rect:CGRect)->Path {
+        let k = min(rect.width,rect.height)/24
+        func at(_ x:Double,_ y:Double)->CGPoint {CGPoint(x:rect.midX+(x-12)*k,y:rect.midY+(y-12)*k)}
+        var p = Path()
+        p.move(to:at(12,5)); p.addLine(to:at(12,8))
+        p.move(to:at(3,12)); p.addLine(to:at(3,15))
+        p.move(to:at(21,12)); p.addLine(to:at(21,15))
+        p.addRoundedRect(in:CGRect(x:at(5,8).x,y:at(5,8).y,width:14*k,height:11*k),cornerSize:CGSize(width:3*k,height:3*k))
+        for (x,y,r) in [(12.0,5.0,1.3),(9.0,13.0,1.25),(15.0,13.0,1.25)] {
+            p.addEllipse(in:CGRect(x:at(x,y).x-r*k,y:at(x,y).y-r*k,width:2*r*k,height:2*r*k))
+        }
+        return p
     }
 }

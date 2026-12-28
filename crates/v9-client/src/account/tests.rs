@@ -963,3 +963,25 @@ fn github_avatar_falls_back_and_survives_offline() {
     load_github_avatar(&path, None, &small, url, |_| None, show);
     assert_eq!(seen.get(), 2);
 }
+
+#[test]
+fn a_picked_picture_becomes_a_small_square_jpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    // noise does not compress: the picture has to be made smaller until it fits
+    let mut seed = 12345u32;
+    let noisy = image::RgbImage::from_fn(1200, 600, |_, _| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        image::Rgb([(seed >> 8) as u8, (seed >> 16) as u8, (seed >> 24) as u8])
+    });
+    let file = dir.path().join("wide.png");
+    noisy.save(&file).unwrap();
+    let jpeg = super::prepare_avatar(&file).unwrap();
+    assert!(jpeg.len() <= 100 * 1024, "{} bytes", jpeg.len());
+    assert_eq!(&jpeg[..3], &[0xff, 0xd8, 0xff]);
+    let decoded = image::load_from_memory(&jpeg).unwrap();
+    assert_eq!(decoded.width(), decoded.height());
+    let text = dir.path().join("note.txt");
+    std::fs::write(&text, "not a picture").unwrap();
+    assert!(super::prepare_avatar(&text).is_err());
+    assert_eq!(super::USER_NAME_MAX, 15);
+}

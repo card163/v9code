@@ -240,13 +240,14 @@ impl Direct {
                                     l.send(&Packet::Copy {
                                         peer,
                                         message: m.clone(),
+                                        blobs: self.history.blobs(m),
                                     });
                                 }
                             }
                         } else {
                             for m in self.history.list(user) {
                                 if (m.mine && !m.delivered) || (!m.mine && m.seen) {
-                                    l.send(&m.packet());
+                                    l.send(&m.packet(&self.history));
                                 }
                             }
                         }

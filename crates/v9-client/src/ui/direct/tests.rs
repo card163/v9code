@@ -112,7 +112,8 @@ fn direct_chat_offline_queue_and_encrypted_receipts_without_platform() {
     a.tick(Some(session), vec![], &ka, &root, &egui::Context::default());
     assert!(a.links["b"].ready());
     for _ in 0..2 {
-        a.send_to(2, &a.history.list(2)[0].packet());
+        let packet = a.history.list(2)[0].packet(&a.history);
+        a.send_to(2, &packet);
         let Change::Data(packet) = wait(b.links.get_mut("a").unwrap(), &kb, "b", "a") else {
             panic!("text")
         };
@@ -156,12 +157,14 @@ fn direct_chat_rejects_peer_mirror_and_keeps_drafts_separate() {
         at: 1,
         delivered: true,
         seen: true,
+        files: Vec::new(),
     };
     d.receive(
         2,
         Packet::Copy {
             peer: 2,
             message: m.clone(),
+            blobs: Vec::new(),
         },
     );
     assert!(d.history.list(2).is_empty());
@@ -170,6 +173,7 @@ fn direct_chat_rejects_peer_mirror_and_keeps_drafts_separate() {
         Packet::Copy {
             peer: 2,
             message: m,
+            blobs: Vec::new(),
         },
     );
     assert_eq!(d.history.list(2).len(), 1);
@@ -190,4 +194,31 @@ fn an_agent_reads_and_writes_private_messages_in_the_users_name() {
     assert!(a.agent_send(9, "x").is_err(), "only contacts");
     assert!(a.agent_send(2, "   ").is_err());
     assert!(a.agent_read(9, 5).is_err());
+}
+#[test]
+fn files_travel_with_a_message_and_are_kept_by_both_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = device(&tmp.path().join("a").join("state.json"), 1, 2);
+    let mut b = device(&tmp.path().join("b").join("state.json"), 2, 1);
+    let file = tmp.path().join("../report.txt");
+    let file = tmp.path().join(file.file_name().unwrap());
+    std::fs::write(&file, b"hello file").unwrap();
+    a.attach_paths(2, vec![file.clone(), file.clone()]);
+    assert_eq!(a.attach[&2].len(), 1, "the same file is added once");
+    a.enqueue(2);
+    assert!(a.attach.is_empty());
+    let m = a.history.list(2)[0].clone();
+    assert_eq!(m.files.len(), 1);
+    assert!(m.text.is_empty());
+    let packet = m.packet(&a.history);
+    b.receive(1, packet);
+    let got = &b.history.list(1)[0];
+    assert_eq!(got.files, m.files);
+    let kept = b.history.file_path(&got.id, 0, &got.files[0].name);
+    assert_eq!(std::fs::read(kept).unwrap(), b"hello file");
+    assert!(b.contacts[0].preview.starts_with("[文件]"));
+    // a name that tries to leave its folder is cleaned, and too many files are refused
+    assert_eq!(history::clean("../../etc/passwd"), "passwd");
+    let many: Vec<Blob> = (0..7).map(|i| Blob { name: format!("{i}"), data: String::new() }).collect();
+    assert!(b.history.store("x", &many).is_err());
 }

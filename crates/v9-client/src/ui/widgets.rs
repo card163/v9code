@@ -163,6 +163,48 @@ pub(super) fn section_head(ui: &mut egui::Ui, p: &theme::Palette, id: &str, titl
     (fold, clicked)
 }
 
+/// A person without a picture: a round face with a soft gradient (its colour follows the name) and the first
+/// letter of the name in white.
+pub(super) fn letter_face(painter: &egui::Painter, rect: egui::Rect, name: &str) {
+    use egui::{pos2, vec2, Color32};
+    const TONES: [((u8, u8, u8), (u8, u8, u8)); 6] = [
+        ((255, 196, 112), (255, 146, 62)),
+        ((132, 204, 255), (72, 132, 238)),
+        ((150, 226, 176), (64, 170, 124)),
+        ((226, 168, 255), (158, 104, 232)),
+        ((255, 160, 178), (236, 96, 126)),
+        ((134, 222, 216), (52, 164, 174)),
+    ];
+    let seed: usize = name.chars().map(|c| c as usize).sum();
+    let (top, bottom) = TONES[seed % TONES.len()];
+    let mix = |t: f32| {
+        let l = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
+        Color32::from_rgb(l(top.0, bottom.0), l(top.1, bottom.1), l(top.2, bottom.2))
+    };
+    let (c, r) = (rect.center(), rect.width().min(rect.height()) / 2.0);
+    let at = |y: f32| mix(((y - (c.y - r)) / (2.0 * r)).clamp(0.0, 1.0));
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(c, at(c.y));
+    const STEPS: u32 = 56;
+    for i in 0..=STEPS {
+        let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+        let p = pos2(c.x + a.cos() * r, c.y + a.sin() * r);
+        mesh.colored_vertex(p, at(p.y));
+    }
+    for i in 1..=STEPS {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    // the edge, drawn once more so that it is smooth
+    painter.circle_stroke(c, r - 0.4, egui::Stroke::new(0.8, at(c.y)));
+    // a bold letter: drawn twice, a hair apart
+    let letter = name.chars().next().map_or('?', |ch| ch.to_uppercase().next().unwrap_or(ch));
+    let font = egui::FontId::proportional(r * 1.0);
+    for dx in [-0.4_f32, 0.4] {
+        painter.text(c + vec2(dx, 0.0), egui::Align2::CENTER_CENTER, letter, font.clone(), Color32::WHITE);
+    }
+}
+
 /// What a sidebar thread row shows besides its title.
 #[derive(Clone, Copy)]
 pub(super) struct RowOpts {

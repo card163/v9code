@@ -364,6 +364,11 @@ pub async fn resolve_user(st: &AppState, p: Provider, profile: Profile) -> Resul
         Err(e) => return Err(internal(e)),
     };
     link(st, p, id, &profile).await?;
+    // the picture the account came with is kept (and copied to our storage), to be put back later
+    if let Some(picture) = profile.avatar.as_deref().map(|a| clip(a, 500)).filter(|a| a.starts_with("https://")) {
+        let _ = sqlx::query("UPDATE users SET avatar_original = ? WHERE id = ?").bind(&picture).bind(id).execute(&st.db).await;
+        tokio::spawn(super::profile::archive_original(st.clone(), id, picture));
+    }
     Ok(id)
 }
 

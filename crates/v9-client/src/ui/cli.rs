@@ -1,6 +1,7 @@
 use super::*;
 const DINGTALK_MARK: &[u8] = include_bytes!("../../assets/brands/dingtalk.png");
 const V8_MARK: &[u8] = include_bytes!("../../assets/brands/v8.png");
+const XHS_MARK: &[u8] = include_bytes!("../../assets/brands/xhs.png");
 const FEISHU_MARK: &[u8] = include_bytes!("../../assets/brands/feishu.png");
 
 /// Draws a CLI's brand mark `size` points across, centred on `c`: the official picture where there is one,
@@ -10,6 +11,7 @@ fn cli_mark(ui: &egui::Ui, marks: &mut std::collections::HashMap<&'static str, O
         icons::Brand::DingTalk => ("dingtalk", DINGTALK_MARK),
         icons::Brand::Feishu => ("feishu", FEISHU_MARK),
         icons::Brand::V8 => ("v8", V8_MARK),
+        icons::Brand::Xhs => ("xhs", XHS_MARK),
         icons::Brand::Other => return paint_generic(ui.painter(), c, size, ink),
         brand => return icons::paint_brand(ui.painter(), brand, c, size, ink),
     };
@@ -95,42 +97,10 @@ impl App {
                 });
             });
             ui.add_space(6.0);
-            if cli.adding || plugins.is_empty() {
-                egui::Frame::new().fill(p.bubble).corner_radius(10.0).inner_margin(10).show(ui, |ui| {
-                    ui.label(RichText::new(tr("Plugin ID")).size(12.0).color(p.weak));
-                    theme::input(ui, egui::TextEdit::singleline(&mut cli.new_id).desired_width(f32::INFINITY));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(tr("Executable path or command")).size(12.0).color(p.weak));
-                    theme::input(ui, egui::TextEdit::singleline(&mut cli.new_exec).desired_width(f32::INFINITY));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("Register")).clicked() && !cli.new_id.trim().is_empty() {
-                            cli.send(vec!["register".into(), cli.new_id.trim().into(), cli.new_exec.trim().into()]);
-                            cli.selected = cli.new_id.trim().into();
-                            cli.new_id.clear();
-                            cli.new_exec.clear();
-                            cli.adding = false;
-                        }
-                        if ui.button(tr("DingTalk dws")).clicked() {
-                            cli.new_id = "dingtalk".into();
-                            cli.new_exec = "dws".into();
-                        }
-                        if ui.button("Telegram").clicked() {
-                            cli.new_id = "telegram".into();
-                            cli.new_exec = find_tg();
-                        }
-                        if ui.button(tr("V8 ops")).clicked() {
-                            cli.new_id = "v8".into();
-                            cli.new_exec = find_v8ctl();
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-            }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for (id, plugin) in &plugins {
-                    let selected = cli.selected == *id;
+                    let selected = cli.selected == *id && !cli.adding;
                     let enabled = plugin["enabled"].as_bool().unwrap_or(false);
                     let executable = plugin["executable"].as_str().unwrap_or("");
                     let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::click());
@@ -150,6 +120,7 @@ impl App {
                     dot(ui, row, enabled, &p);
                     if response.clicked() {
                         cli.selected = id.clone();
+                        cli.adding = false;
                     }
                 }
             });
@@ -171,6 +142,7 @@ impl App {
                             ui.set_width(width);
                             self.approvals_card(ui, &p);
                             match self.cli.view {
+                                View::Plugins if self.cli.adding || self.cli.snapshot.registry["plugins"].as_object().is_none_or(|m| m.is_empty()) => self.cli_add_page(ui, &p),
                                 View::Plugins => self.cli_plugin_page(ui, &p),
                                 View::Scheduler => self.scheduler_page(ui, &p),
                             }
@@ -218,6 +190,149 @@ impl App {
         ui.add_space(12.0);
     }
 
+    /// Adding a CLI: pick its brand, check the name and command, register.
+    fn cli_add_page(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        ui.label(RichText::new(tr("Add CLI")).size(20.0).strong());
+        ui.add_space(4.0);
+        ui.label(RichText::new(tr("Choose a CLI")).size(12.5).color(p.weak));
+        ui.add_space(14.0);
+        let presets: [(icons::Brand, &str, &str); 6] = [
+            (icons::Brand::DingTalk, "DingTalk", "dingtalk"),
+            (icons::Brand::Feishu, "Feishu", "feishu"),
+            (icons::Brand::Telegram, "Telegram", "telegram"),
+            (icons::Brand::V8, "V8 ops", "v8"),
+            (icons::Brand::Xhs, "Xiaohongshu", "xhs"),
+            (icons::Brand::Other, "Custom CLI", ""),
+        ];
+        let (tile_w, tile_h, gap) = (112.0, 124.0, 12.0);
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+            for (brand, label, _) in presets {
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(tile_w, tile_h), egui::Sense::click());
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let picked = self.cli.pick == Some(brand);
+                let fill = if picked { p.line } else if response.hovered() { p.bubble } else { p.card };
+                ui.painter().rect_filled(rect, 14.0, fill);
+                let stroke = if picked { egui::Stroke::new(2.0, p.accent) } else { egui::Stroke::new(1.0, p.line) };
+                ui.painter().rect_stroke(rect, 14.0, stroke, egui::StrokeKind::Inside);
+                cli_mark(ui, &mut self.cli.marks, brand, rect.center_top() + egui::vec2(0.0, 44.0), 56.0, p.text);
+                ui.painter().text(rect.center_bottom() - egui::vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, tr(label), egui::FontId::proportional(14.0), p.text);
+                if response.clicked() {
+                    chosen = Some(brand);
+                }
+            }
+        });
+        if let Some(brand) = chosen {
+            let (id, exec) = match brand {
+                icons::Brand::DingTalk => ("dingtalk", found(brand, "dws")),
+                icons::Brand::Feishu => ("feishu", found(brand, "lark-cli")),
+                icons::Brand::Telegram => ("telegram", find_tg()),
+                icons::Brand::V8 => ("v8", find_v8ctl()),
+                icons::Brand::Xhs => ("xhs", found(brand, &find_xhs())),
+                _ => ("", String::new()),
+            };
+            self.cli.pick = Some(brand);
+            self.cli.new_id = id.into();
+            self.cli.new_exec = exec;
+        }
+        ui.add_space(18.0);
+        self.install_card(ui, p);
+        let cli = &mut self.cli;
+        card(ui, p, |ui| {
+            ui.label(RichText::new(tr("Plugin ID")).size(12.0).color(p.weak));
+            theme::input(ui, egui::TextEdit::singleline(&mut cli.new_id).desired_width(f32::INFINITY));
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr("Executable path or command")).size(12.0).color(p.weak));
+            theme::input(ui, egui::TextEdit::singleline(&mut cli.new_exec).desired_width(f32::INFINITY));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ready = !cli.new_id.trim().is_empty() && !cli.new_exec.trim().is_empty();
+                if ui.add_enabled(ready, egui::Button::new(tr("Register"))).clicked() {
+                    cli.send(vec!["register".into(), cli.new_id.trim().into(), cli.new_exec.trim().into()]);
+                    cli.selected = cli.new_id.trim().into();
+                    cli.new_id.clear();
+                    cli.new_exec.clear();
+                    cli.pick = None;
+                    cli.adding = false;
+                }
+                if !cli.snapshot.registry["plugins"].as_object().is_none_or(|m| m.is_empty()) && ui.button(tr("Cancel")).clicked() {
+                    cli.adding = false;
+                }
+            });
+        });
+    }
+
+    /// One-click install of the picked CLI: its state, the button, and the output while it runs.
+    fn install_card(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let Some(brand) = self.cli.pick else { return };
+        if let Some(i) = self.cli.install.as_mut() {
+            i.poll();
+            if i.running {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            }
+        }
+        // a finished install that was asked to register: do it now
+        let finished = self.cli.install.as_ref().and_then(|i| match &i.result { Some(Ok(bin)) => Some(bin.clone()), _ => None });
+        if let (Some(bin), Some(id)) = (finished, self.cli.install_register.take()) {
+            self.cli.send(vec!["register".into(), id.clone(), bin.to_string_lossy().into_owned()]);
+            self.cli.selected = id;
+            self.cli.install = None;
+            self.cli.new_id.clear();
+            self.cli.new_exec.clear();
+            self.cli.pick = None;
+            self.cli.adding = false;
+            return;
+        }
+        let Some(recipe) = crate::cli_install::recipe(brand) else { return };
+        let installed = crate::cli_install::installed(brand);
+        let mine = self.cli.install.as_ref().filter(|i| i.brand == brand);
+        let running = mine.is_some_and(|i| i.running);
+        let mut start: Option<bool> = None;
+        card(ui, p, |ui| {
+            title(ui, "Install");
+            ui.label(RichText::new(tr(recipe.note)).size(12.5).color(p.weak));
+            ui.add_space(6.0);
+            match &installed {
+                Some(path) => ui.label(RichText::new(format!("{}: {}", tr("Installed"), path.display())).size(12.5).color(p.ok)),
+                None => ui.label(RichText::new(tr("Not installed")).size(12.5).color(p.weak)),
+            };
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if installed.is_none() {
+                    if ui.add_enabled(!running, egui::Button::new(tr("Install and register"))).clicked() {
+                        start = Some(true);
+                    }
+                } else if ui.add_enabled(!running, egui::Button::new(tr("Update"))).clicked() {
+                    start = Some(false);
+                }
+                if running {
+                    ui.spinner();
+                    ui.label(RichText::new(tr("Installing...")).size(12.5).color(p.weak));
+                }
+            });
+            if let Some(i) = mine {
+                if let Some(Err(e)) = &i.result {
+                    ui.add_space(6.0);
+                    ui.colored_label(p.bad, format!("{}: {e}", tr("Install failed")));
+                } else if matches!(i.result, Some(Ok(_))) {
+                    ui.add_space(6.0);
+                    ui.colored_label(p.ok, tr("Installed"));
+                }
+                if !i.log.is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().id_salt("cli_install_log").max_height(180.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(i.log.join("\n")).monospace().size(11.5).color(p.weak)).wrap());
+                    });
+                }
+            }
+        });
+        if let Some(register) = start {
+            self.cli.install = crate::cli_install::Install::start(brand);
+            self.cli.install_register = register.then(|| self.cli.new_id.trim().to_string()).filter(|id| !id.is_empty());
+        }
+    }
+
     fn cli_plugin_page(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let id = self.cli.selected.clone();
         let plugin = self.cli.snapshot.registry["plugins"][id.as_str()].clone();
@@ -250,6 +365,8 @@ impl App {
             self.dingtalk_page(ui, p, enabled);
         } else if brand == icons::Brand::Telegram {
             self.telegram_page(ui, p, enabled, &id);
+        } else if brand == icons::Brand::Xhs {
+            self.xhs_page(ui, p, enabled, &id);
         } else if self.cli.v8_plugin().as_deref() == Some(id.as_str()) {
             self.v8_page(ui, p, enabled, &id);
         } else {
@@ -297,6 +414,56 @@ impl App {
                     if ui.add_enabled(enabled, egui::Button::new(tr(label))).clicked() {
                         self.cli.quick(id, &args);
                     }
+                }
+            });
+        });
+    }
+
+    /// Xiaohongshu (xhs): search and read notes freely; liking, saving, commenting and posting need approval.
+    fn xhs_page(&mut self, ui: &mut egui::Ui, p: &theme::Palette, enabled: bool, id: &str) {
+        card(ui, p, |ui| {
+            title(ui, "Permission fence");
+            for line in [
+                "This works as your own Xiaohongshu account. Searching and reading notes, profiles, feeds and favourites run freely.",
+                "Liking, saving, commenting, posting and logging in are stopped when a bot or a scheduled task asks for it, until you allow that command here. Deleting a note is marked high risk.",
+                "It signs in with your browser's cookies, not an official API. Heavy use can get the account limited by the platform.",
+            ] {
+                ui.label(RichText::new(format!("• {}", tr(line))).size(12.5).color(p.weak));
+            }
+        });
+        card(ui, p, |ui| {
+            title(ui, "Set up");
+            ui.label(RichText::new(tr("Install with `uv tool install xhs-cli`, then log in once: `xhs login` in a terminal (takes the cookies of Chrome, or `--qrcode`). Then check here.")).size(12.5).color(p.weak));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(enabled, egui::Button::new(tr("Login status"))).clicked() {
+                    self.cli.quick(id, &["status"]);
+                }
+                if ui.add_enabled(enabled, egui::Button::new(tr("Who am I"))).clicked() {
+                    self.cli.quick(id, &["whoami"]);
+                }
+            });
+        });
+        card(ui, p, |ui| {
+            title(ui, "Search and analyse");
+            ui.label(RichText::new(tr("Keyword")).size(12.0).color(p.weak));
+            let edit = theme::input(ui, egui::TextEdit::singleline(&mut self.cli.xhs_query).desired_width(f32::INFINITY));
+            let go = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let ready = enabled && !self.cli.xhs_query.trim().is_empty();
+                let query = self.cli.xhs_query.trim().to_string();
+                if (ui.add_enabled(ready, egui::Button::new(tr("Search notes"))).clicked() || (go && ready)) && !query.is_empty() {
+                    self.cli.quick(id, &["search", &query, "--json"]);
+                }
+                if ui.add_enabled(ready, egui::Button::new(tr("Search topics"))).clicked() {
+                    self.cli.quick(id, &["topics", &query, "--json"]);
+                }
+                if ui.add_enabled(enabled, egui::Button::new(tr("Recommended feed"))).clicked() {
+                    self.cli.quick(id, &["feed", "--json"]);
+                }
+                if ui.add_enabled(enabled, egui::Button::new(tr("My favourites"))).clicked() {
+                    self.cli.quick(id, &["favorites", "--max", "20", "--json"]);
                 }
             });
         });
@@ -955,6 +1122,20 @@ fn find_tg() -> String {
 }
 
 /// Where `v8ctl` is: on the PATH, or built next to the V8 project.
+/// What to register for `brand`: the program the installer left (or the one on the PATH), else `fallback`.
+fn found(brand: icons::Brand, fallback: &str) -> String {
+    crate::cli_install::installed(brand).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| fallback.to_string())
+}
+
+/// Where `xhs` is: on the PATH, or where `uv tool install` puts it.
+fn find_xhs() -> String {
+    let mut candidates: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("xhs")).collect()).unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local/bin/xhs"));
+    }
+    candidates.into_iter().find(|c| c.is_file()).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|| "xhs".into())
+}
+
 fn find_v8ctl() -> String {
     let mut candidates: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("v8ctl")).collect()).unwrap_or_default();
     if let Some(home) = dirs::home_dir() {

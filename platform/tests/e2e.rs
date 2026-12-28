@@ -65,6 +65,7 @@ async fn start_test_numbers(github: bool, password: bool, sms: Option<(v9_platfo
         test_numbers,
         stun_listen: None,
         stun_servers: vec!["stun.example.test:3478".into()],
+        cos: None,
     };
     let st = v9_platform::build_state(cfg).await.unwrap();
     let app = routes::router(st.clone());

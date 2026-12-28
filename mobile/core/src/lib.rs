@@ -471,6 +471,9 @@ fn keep_picture(key: String, data: String) {
     all.insert(key, data);
 }
 const PLATFORM: &str = "https://v9code.v8.hk";
+/// The HTTP status of the last answer of the platform (0: none came), to tell a sign-in the platform no longer knows
+/// from a platform that cannot be reached.
+static LAST_STATUS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
 struct App {
     claim: Option<(String, Instant)>,
@@ -812,9 +815,11 @@ impl App {
         } else {
             b.method("POST").body(data.to_string())
         };
+        LAST_STATUS.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut r = agent
             .run(req.map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+        LAST_STATUS.store(r.status().as_u16(), std::sync::atomic::Ordering::Relaxed);
         let v: V = serde_json::from_str(
             &r.body_mut()
                 .with_config()
@@ -972,11 +977,69 @@ impl App {
         self.retry = Some((host, Instant::now() + delay, attempt));
         self.view["status"] = json!("连接中断，正在重连");
     }
+    /// What the apps keep in their secure store to stay signed in after the process is gone: the platform's token for
+    /// this phone, who is signed in, and how the phone was working (the mode and the computer).
+    fn session_json(&self) -> String {
+        json!({
+            "token": self.token, "id": self.id, "user_id": self.user_id,
+            "name": self.view["user"], "avatar": self.view["avatar"],
+            "mode": self.view["mode"],
+            "host": if self.agent_mode() { V::Null } else { self.view["host"].clone() },
+        })
+        .to_string()
+    }
     fn act(&mut self, v: V) -> R<()> {
+        let op = s(&v["op"]).to_string();
+        let result = self.act_inner(v);
+        // handed over once, when it is made or changes (like the key); an empty one tells the apps to forget it
+        if !self.token.is_empty() && matches!(op.as_str(), "login" | "poll_login" | "resume" | "mode" | "connect") {
+            self.view["session"] = json!(self.session_json());
+        }
+        result
+    }
+    /// Signs in again with what an earlier run kept (see `session_json`), without asking for a code.
+    fn resume(&mut self, saved: &str) -> R<()> {
+        let Ok(saved) = serde_json::from_str::<V>(saved) else { return Ok(()) };
+        let (token, id, user_id) = (s(&saved["token"]), s(&saved["id"]), s(&saved["user_id"]));
+        if token.is_empty() || id.is_empty() {
+            return Ok(());
+        }
+        self.token = token.into();
+        self.id = id.into();
+        self.user_id = user_id.into();
+        self.events = Some(events::listen(PLATFORM, &self.token));
+        let avatar = saved["avatar"].as_str().filter(|u| u.starts_with("https://") && u.len() <= 500 && !u.contains(char::is_whitespace));
+        self.view = json!({"user":saved["name"],"avatar":avatar,"signed":true,"status":"未连接","server":PLATFORM,"mode":"computer"});
+        if let Err(e) = self.refresh() {
+            if LAST_STATUS.load(std::sync::atomic::Ordering::Relaxed) == 401 {
+                // the platform no longer knows this sign-in: forget it, keeping the phone's key and where files go
+                let (dir, key, device_key) = (std::mem::take(&mut self.dir), self.key.clone(), std::mem::take(&mut self.device_key));
+                *self = Self::default();
+                (self.dir, self.key, self.device_key) = (dir, key, device_key);
+                self.view["session"] = json!("");
+                return Err("登录已失效，请重新登录".into());
+            }
+            // no way to the platform now: stay signed in, the next refresh tries again
+            self.view["note"] = json!(format!("暂时连不上服务器 · {e}"));
+            return Ok(());
+        }
+        if saved["mode"] == "agent" {
+            return self.set_mode("agent");
+        }
+        let wanted = s(&saved["host"]).to_string();
+        let online = |h: &str| rows(&self.view["devices"]).any(|d| d["id"] == h && d["online"] == true && d["allow_remote"] == true);
+        let host = if !wanted.is_empty() && online(&wanted) { Some(wanted) } else { self.first_host() };
+        if let Some(h) = host {
+            self.connect(&h)?;
+        }
+        Ok(())
+    }
+    fn act_inner(&mut self, v: V) -> R<()> {
         let op = s(&v["op"]);
         if op != "identity" {
             // the private key goes to the app's secure store once, not with every poll
             self.view.as_object_mut().map(|o| o.remove("identity"));
+            self.view.as_object_mut().map(|o| o.remove("session"));
         }
         match op {
             "identity" if self.token.is_empty() => {
@@ -994,6 +1057,7 @@ impl App {
                 let seed = s(&v["seed"]).trim();
                 self.device_key = if seed.len() >= 8 { device_key(seed) } else { String::new() };
             }
+            "resume" if self.token.is_empty() => self.resume(s(&v["saved"]))?,
             "mode" => self.set_mode(s(&v["value"]))?,
             // the apps say they are going to the background: only the platform-agent mode has something to keep
             "save" if !self.agent_mode() => {}
@@ -1420,6 +1484,28 @@ pub extern "system" fn Java_hk_v8_v9_MainActivity_call(
 #[cfg(test)]
 mod mobile_tests {
     use super::*;
+    #[test]
+    fn a_missing_or_damaged_session_leaves_the_phone_signed_out() {
+        for saved in ["", "not json", "{}", "{\"token\":\"t\"}"] {
+            let mut app = App::default();
+            app.act(json!({"op":"resume","saved":saved})).unwrap();
+            assert!(app.token.is_empty());
+            assert!(app.view["signed"] != true);
+        }
+    }
+    #[test]
+    fn the_session_to_keep_names_the_token_the_user_and_the_way_of_working() {
+        let mut app = App::default();
+        app.token = "tok".into();
+        app.id = "dev1".into();
+        app.user_id = "42".into();
+        app.view = json!({"user":"Ann","avatar":null,"mode":"computer","host":"pc9"});
+        let kept: V = serde_json::from_str(&app.session_json()).unwrap();
+        assert_eq!((s(&kept["token"]), s(&kept["id"]), s(&kept["user_id"]), s(&kept["name"]), s(&kept["host"])), ("tok", "dev1", "42", "Ann", "pc9"));
+        app.view["mode"] = json!("agent");
+        let kept: V = serde_json::from_str(&app.session_json()).unwrap();
+        assert!(kept["host"].is_null() && kept["mode"] == "agent");
+    }
     #[test]
     fn the_phone_keeps_its_key_between_launches() {
         let mut first = App::default();

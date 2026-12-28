@@ -206,3 +206,10 @@ The platform's part is a STUN server and the list of servers (`GET /api/stun`): 
 firewall *and* the cloud provider's security group. Direct traffic is Noise-encrypted exactly as the
 relayed traffic is; the platform never sees keys or content either way. Set `V9_DIRECT=off` in a client's
 environment to keep it on the relay. Only IPv4 is tried.
+
+## 头像存储(腾讯云 COS)
+
+账号头像以文件形式存在腾讯云 COS,数据库只存地址。配置 `V9P_COS_BUCKET`、`V9P_COS_REGION`、`V9P_COS_SECRET_ID`、`V9P_COS_SECRET_KEY`(可选 `V9P_COS_BASE_URL`,走 CDN/自定义域名),存储桶需设为「公有读私有写」。不配置则不能上传头像。
+
+- 客户端先把图片裁成正方形并压缩到 100 KB 以内(JPEG),再上传到 `PUT /api/me/avatar`;服务端只收 JPEG/PNG、不超过 100 KB,写入 `avatars/<用户ID>/` 目录,换新头像时删除旧文件。
+- 第三方(GitHub/Google)首次注册时,服务端把对方头像下载一份存到 `avatars/<用户ID>/original.*`,并记在 `users.avatar_original`;之后用户换了头像,可用 `DELETE /api/me/avatar` 恢复原头像。老用户第一次换头像时,当时的头像会被记为原头像。

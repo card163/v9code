@@ -4,6 +4,7 @@ mod teams;
 mod messages;
 pub mod auth;
 mod gravatar;
+mod profile;
 pub mod devices;
 pub mod identities;
 pub mod phone;
@@ -11,7 +12,7 @@ pub mod tunnels;
 
 use axum::{
     extract::DefaultBodyLimit,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 
@@ -52,7 +53,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/oauth/poll", post(auth::oauth_poll))
         .route("/auth/{provider}/callback", get(auth::oauth_callback))
         .route("/api/me/gravatar", get(gravatar::get).put(gravatar::put))
-        .route("/api/me", get(devices::me))
+        .route("/api/me", get(devices::me).patch(profile::patch_me))
+        .route("/api/me/avatar", put(profile::put_avatar).delete(profile::reset_avatar).layer(DefaultBodyLimit::max(256 * 1024)))
         .route("/api/presets", get(admin::presets_for_user))
         .route("/api/admin/users", get(admin::users))
         .route("/api/admin/users/{id}", patch(admin::patch_user))

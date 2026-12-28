@@ -107,6 +107,8 @@ struct ConversationRow<'a> {
     preview: &'a str,
     timestamp: u64,
     selected: bool,
+    /// A round face (people) rather than a rounded square (bots).
+    round: bool,
 }
 
 fn conversation_row(ui: &mut egui::Ui, row: ConversationRow<'_>) -> egui::Response {
@@ -126,7 +128,9 @@ fn conversation_row(ui: &mut egui::Ui, row: ConversationRow<'_>) -> egui::Respon
     }
     let avatar = egui::Rect::from_min_size(pos2(rect.left()+10.0, y-19.0), vec2(38.0,38.0));
     if let Some(image) = &row.avatar {
-        image.clone().corner_radius(7.0).paint_at(ui, avatar);
+        image.clone().corner_radius(if row.round { 19.0 } else { 7.0 }).paint_at(ui, avatar);
+    } else if row.round {
+        widgets::letter_face(&painter, avatar, row.name);
     } else {
         painter.rect_filled(avatar, 7.0, Color32::from_rgb(68,108,173));
         painter.text(avatar.center(), egui::Align2::CENTER_CENTER, row.name.chars().next().unwrap_or('?'), FontId::proportional(18.), Color32::WHITE);
@@ -224,7 +228,6 @@ impl App {
     }
 
     fn bot_list(&mut self, ui: &mut egui::Ui) {
-        self.teams.sync_contact_pictures(ui.ctx(), &self.direct.contacts);
         let mut member = None;
         let mut open = None;
         let mut edit = None;
@@ -273,17 +276,9 @@ impl App {
                         preview,
                         timestamp: thread.map_or(0, |t| t.last_message_at),
                         selected: selected && self.direct.peer.is_none(),
+                        round: false,
                     };
                     rows.push((row, Some(index), unread.map(|t| t.id.clone()), None));
-                }
-                for c in &self.direct.contacts {
-                    let row = ConversationRow {
-                        avatar: c.picture.as_deref().and_then(|url| self.teams.contact_picture(url)),
-                        name: &c.name, timestamp: c.at, unread: c.unread,
-                        preview: c.preview.lines().next().unwrap_or("团队成员"),
-                        selected: self.direct.peer == Some(c.id),
-                    };
-                    rows.push((row, None, None, Some(c.id)));
                 }
                 rows.sort_by_key(|r| std::cmp::Reverse(r.0.timestamp));
                 for (row, bot, thread, peer) in rows {
@@ -491,6 +486,10 @@ impl App {
                 for (code, icon, label) in [(false, Icon::Chat, "Chat"), (true, Icon::ModeCode, "Code")] {
                     let active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && !self.source_sidebar && !self.teams.open && !self.devices_sidebar && self.state.code_mode == code && (code || !self.bot_sidebar && self.state.bot.active().is_none());
                     let response = icons::activity_button(ui, icon, tr(label), active, &p);
+                    let people_unread: usize = self.direct.contacts.iter().map(|c| c.unread).sum();
+                    if !code && people_unread > 0 {
+                        paint_unread(ui, response.rect.shrink(9.), people_unread);
+                    }
                     if response.clicked() {
                         self.cli.open = false;
                         self.bot_editor = None;
@@ -557,13 +556,13 @@ impl App {
                     && !self.state.code_mode && !self.settings_open && !self.cli.open && !self.source_sidebar
                     && !self.teams.open && !self.devices_sidebar;
                 let conversations = icons::activity_button(ui, Icon::Bot, tr("Bot"), bot_view, &p);
-                let unread = self.direct.contacts.iter().map(|c| c.unread).sum::<usize>()
-                    + self.state.threads.iter().filter(|t| t.bot_id.is_some()).map(|t| t.unread_replies).sum::<usize>();
+                let unread = self.state.threads.iter().filter(|t| t.bot_id.is_some()).map(|t| t.unread_replies).sum::<usize>();
                 if unread > 0 { paint_unread(ui, conversations.rect.shrink(9.), unread); }
                 if conversations.clicked() {
                     if bot_view && self.bot_editor.is_none() {
                         self.toggle_sidebar();
                     } else {
+                        self.direct.select(None);
                         self.bot_editor = None;
                         self.cli.open = false;
                     self.settings_open = false;
@@ -747,8 +746,18 @@ impl App {
     /// The threads: loose chats, then each project with its threads, filtered by the search.
     fn thread_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, has_connection: bool) {
         let needle = self.draft.search.trim().to_lowercase();
+        self.teams.sync_contact_pictures(ui.ctx(), &self.direct.contacts);
+        let actions_before = actions.len();
+        // the people of the teams to talk to: their rows come first under "Chats"
+        let people: Vec<(u64, String, Option<egui::Image<'static>>, usize, String, u64)> = self.direct.contacts.iter()
+            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
+            .map(|c| (c.id, c.name.clone(), c.picture.as_deref().and_then(|url| self.teams.contact_picture(url)), c.unread, c.preview.lines().next().unwrap_or("团队成员").to_string(), c.at))
+            .collect();
+        let peer = self.direct.peer;
+        let mut picked = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
-            let selected_id = self.state.selected.clone();
+            // while a person is open, no thread is the open one
+            let selected_id = if peer.is_some() { None } else { self.state.selected.clone() };
             // loose chats
             let (mut fold, add) = section_head(ui, p, "chats", tr("Chats"), Some(tr("New thread")));
             if add {
@@ -761,11 +770,26 @@ impl App {
             }
             let chats: Vec<_> = self.state.threads.iter().filter(|t| self.state.visible_thread(t) && thread_matches(&self.state.threads, t, &None, &needle)).rev().collect();
             fold.show_body_unindented(ui, |ui| {
+                if !people.is_empty() {
+                    for (id, name, face, unread, preview, at) in &people {
+                        let row = ConversationRow { avatar: face.clone(), name, preview, timestamp: *at, unread: *unread, selected: peer == Some(*id), round: true };
+                        if ui.push_id(("team_chat", id), |ui| conversation_row(ui, row)).inner.clicked() {
+                            picked = Some(*id);
+                        }
+                    }
+                }
                 thread_rows(ui, &chats, &self.state, &needle, actions, selected_id.as_deref(), p);
             });
             ui.add_space(6.0);
             self.projects_section(ui, actions, p, &needle, selected_id.as_deref(), has_connection);
         });
+        if let Some(id) = picked {
+            self.direct.select(Some(id));
+            ui.ctx().request_repaint();
+        } else if actions.len() > actions_before {
+            // a thread was opened, or a new one begun: the conversation with a person gives way to it
+            self.direct.select(None);
+        }
     }
 
     /// The "Projects" section: a folder row each, its threads underneath.

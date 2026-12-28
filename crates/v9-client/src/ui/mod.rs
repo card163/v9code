@@ -797,13 +797,17 @@ impl eframe::App for App {
                 self.source_sidebar = false;
                 self.show_sidebar();
             }
-            if self.state.code_mode || self.teams.open || self.devices_sidebar || self.source_sidebar || !self.bot_sidebar {
+            if self.state.code_mode || self.teams.open || self.devices_sidebar || self.source_sidebar || self.bot_sidebar || self.state.bot.active().is_some() {
                 self.direct.select(None);
             }
             self.sidebar(ui, &mut actions);
             if self.bot_editor.is_some() {
                 self.bot_panel(ui);
             } else if self.direct.peer.is_some() {
+                self.direct.face = self.direct.peer
+                    .and_then(|id| self.direct.contacts.iter().find(|c| c.id == id))
+                    .and_then(|c| c.picture.as_deref())
+                    .and_then(|url| self.teams.contact_picture(url));
                 self.direct.panel(ui);
             } else if self.teams.open && self.teams.has_project() {
                 self.teams.panel(ui, &self.state.projects, &self.avatar_tex, self.account.session());

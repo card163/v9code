@@ -81,6 +81,8 @@ pub struct UserOut {
     pub role: String,
     /// The reasoning efforts the user may pick; empty: any.
     pub allowed_efforts: Vec<String>,
+    /// The picture the account came with can be put back (the user has chosen another).
+    pub avatar_resettable: bool,
     pub created_at: String,
 }
 
@@ -182,6 +184,10 @@ pub async fn user_out(pool: &MySqlPool, u: &UserRow) -> Result<UserOut, sqlx::Er
         phone: phone_of(pool, u.id).await?.map(|p| crate::sms::mask_phone(&p)),
         role: u.role.clone(),
         allowed_efforts: limit_list(&u.allowed_efforts),
+        avatar_resettable: {
+            let original: Option<String> = sqlx::query_scalar("SELECT avatar_original FROM users WHERE id = ?").bind(u.id).fetch_optional(pool).await?.flatten();
+            original.is_some() && original != u.avatar_url
+        },
         created_at: iso(u.created_at),
     })
 }

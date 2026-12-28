@@ -113,6 +113,13 @@ impl App {
             Some(u) => (u.display_name.clone(), u.email.clone().unwrap_or_default(), u.providers.clone(), u.phone.clone()),
             None => return,
         };
+        // the name being edited lives here between frames
+        let edit_id = egui::Id::NULL.with("account_name_edit");
+        let mut editing: Option<String> = ui.data(|d| d.get_temp(edit_id));
+        let (mut save, mut cancel, mut start, mut pick) = (false, false, false, false);
+        let busy = self.account.is_updating_phone();
+        let resettable = self.account.user().is_some_and(|u| u.avatar_resettable);
+        let mut restore = false;
         row_frame(ui, p, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
@@ -130,11 +137,49 @@ impl App {
                         icons::paint_scaled(ui.painter(), Icon::User, rect.center(), p.weak, 2.4);
                     }
                 }
+                let face = ui.interact(rect, egui::Id::NULL.with("account_picture_click"), egui::Sense::click());
+                let face = face.on_hover_cursor(if busy { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand });
+                // under the pointer: a dark band across the lower part of the picture, with a pencil
+                if face.hovered() && !busy {
+                    let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + rect.height() * 0.66), rect.right_bottom());
+                    let painter = ui.painter().with_clip_rect(band);
+                    painter.circle_filled(rect.center(), PAGE_PICTURE / 2.0, egui::Color32::from_black_alpha(125));
+                    icons::paint_scaled(ui.painter(), Icon::Edit, egui::pos2(rect.center().x, band.center().y), egui::Color32::WHITE, 1.0);
+                }
+                if face.tip(tr("Change picture")).clicked() && !busy {
+                    pick = true;
+                }
                 let pad = (row_height - text_height) / 2.0;
                 let block = ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.add_space(pad);
-                    ui.label(RichText::new(&name).size(18.0).bold());
+                    if let Some(draft) = editing.as_mut() {
+                        ui.horizontal(|ui| {
+                            let r = theme::input(ui, egui::TextEdit::singleline(draft).char_limit(crate::account::USER_NAME_MAX).desired_width(FIELD_W).margin(Margin::symmetric(8, 6)));
+                            if !r.has_focus() && !ui.data(|d| d.get_temp::<bool>(edit_id.with("focused")).unwrap_or(false)) {
+                                r.request_focus();
+                                ui.data_mut(|d| d.insert_temp(edit_id.with("focused"), true));
+                            }
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (widgets::dialog_button(ui, tr("Save"), !draft.trim().is_empty() && !busy).clicked() || enter) && !draft.trim().is_empty() {
+                                save = true;
+                            }
+                            if widgets::dialog_button(ui, tr("Cancel"), true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                cancel = true;
+                            }
+                        });
+                    } else {
+                        // the name is the way in: a click turns it into a field
+                        let label = ui.add(egui::Label::new(RichText::new(&name).size(18.0).bold()).sense(egui::Sense::click()));
+                        let label = label.on_hover_cursor(if busy { egui::CursorIcon::Default } else { egui::CursorIcon::Text }).tip(tr("Click to edit the name"));
+                        if label.hovered() && !busy {
+                            let r = label.rect;
+                            ui.painter().hline(r.x_range(), r.bottom() + 1.0, egui::Stroke::new(1.0, p.weak));
+                        }
+                        if label.clicked() && !busy {
+                            start = true;
+                        }
+                    }
                     if !email.is_empty() {
                         ui.label(RichText::new(&email).color(p.weak));
                     }
@@ -145,6 +190,12 @@ impl App {
                         let names: Vec<&str> = providers.iter().map(|id| provider_name(id)).collect();
                         ui.label(RichText::new(trf("Linked: {}", &[&names.join(", ")])).color(p.weak));
                     }
+                    // the way back to the picture the account came with, only when there is one
+                    if resettable && editing.is_none() {
+                        if widgets::dialog_button(ui, tr("Restore original picture"), !busy).clicked() {
+                            restore = true;
+                        }
+                    }
                 });
                 let measured = block.response.rect.height() - pad;
                 if (measured - text_height).abs() > 0.5 {
@@ -153,6 +204,34 @@ impl App {
                 }
             });
         });
+        if start {
+            editing = Some(name.clone());
+            ui.data_mut(|d| d.remove::<bool>(edit_id.with("focused")));
+        }
+        if save {
+            if let Some(draft) = editing.take() {
+                self.account.set_display_name(&draft);
+            }
+        }
+        if cancel {
+            editing = None;
+        }
+        match editing {
+            Some(draft) => ui.data_mut(|d| {
+                d.insert_temp(edit_id, draft);
+            }),
+            None => ui.data_mut(|d| {
+                d.remove::<String>(edit_id);
+            }),
+        }
+        if restore {
+            self.account.reset_avatar();
+        }
+        if pick {
+            if let Some(file) = rfd::FileDialog::new().set_title(tr("Choose a picture")).add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_file() {
+                self.account.set_avatar_file(file);
+            }
+        }
         self.account_security(ui, p);
         setting_row(ui, p, tr("Device icon"), "", |ui| {
             if let Some(icon) = device_icon::picker(ui, p, self.account.device_icon()) {

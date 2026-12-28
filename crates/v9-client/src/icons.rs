@@ -793,6 +793,8 @@ pub enum Brand {
     /// V8, the server operations tool (`v8ctl`).
     V8,
     Telegram,
+    /// Xiaohongshu (RED), the `xhs` tool.
+    Xhs,
     Other,
 }
 
@@ -801,6 +803,9 @@ impl Brand {
         let all = names.join(" ").to_lowercase();
         if names.iter().any(|n| n.eq_ignore_ascii_case("telegram") || n.to_lowercase().contains("tgctl") || n.rsplit('/').next().is_some_and(|b| b == "tg")) {
             return Brand::Telegram;
+        }
+        if names.iter().any(|n| n.eq_ignore_ascii_case("xhs") || n.rsplit('/').next().is_some_and(|b| b == "xhs") || n.contains("小红书") || n.to_lowercase().contains("xiaohongshu")) {
+            return Brand::Xhs;
         }
         if names.iter().any(|n| n.eq_ignore_ascii_case("v8") || n.to_lowercase().contains("v8ctl")) {
             return Brand::V8;
@@ -889,6 +894,10 @@ pub fn paint_brand(p: &Painter, brand: Brand, c: Pos2, size: f32, ink: Color32) 
             let plane = [c + vec2(-0.46, 0.0) * r, c + vec2(0.5, -0.46) * r, c + vec2(0.2, 0.5) * r, c + vec2(-0.02, 0.16) * r];
             p.add(egui::Shape::convex_polygon(vec![plane[0], plane[1], plane[2]], Color32::WHITE, Stroke::NONE));
             p.add(egui::Shape::convex_polygon(vec![plane[0], plane[3], plane[1]], Color32::from_rgb(200, 218, 234), Stroke::NONE));
+        }
+        Brand::Xhs => {
+            // the picture is used where there is one; this is the plain red tile
+            p.rect_filled(Rect::from_center_size(c, vec2(size, size)), size * 0.22, Color32::from_rgb(255, 36, 66));
         }
         Brand::Feishu | Brand::V8 | Brand::Other => {
             p.circle_stroke(c, r * 0.7, Stroke::new(size * 0.11, ink));

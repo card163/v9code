@@ -247,9 +247,9 @@ fn permission_card(
                 ui.horizontal_wrapped(|ui| {
                     for (index, option) in options.iter().enumerate() {
                         let response = if Some(index) == primary {
-                            ui.add(egui::Button::new(RichText::new(&option.name).color(Color32::WHITE)).fill(p.accent))
+                            ui.add(egui::Button::new(RichText::new(tr(&option.name)).color(Color32::WHITE)).fill(p.accent))
                         } else {
-                            dialog_button(ui, &option.name, true)
+                            dialog_button(ui, tr(&option.name), true)
                         };
                         if response.clicked() {
                             actions.push(Action::Answer {

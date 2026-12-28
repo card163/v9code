@@ -13,22 +13,71 @@ pub(super) struct Message {
     pub at: u64,
     pub delivered: bool,
     pub seen: bool,
+    /// Pictures and files that came with the message; their bytes are kept beside the history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Attached>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Attached {
+    pub name: String,
+    pub size: u64,
+}
+
+/// A file on the wire: its name and its bytes in base64.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Blob {
+    pub name: String,
+    pub data: String,
+}
+
+pub(super) const MAX_FILES: usize = 6;
+pub(super) const MAX_FILE: u64 = 10 << 20;
+pub(super) const MAX_TOTAL: u64 = 16 << 20;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub(super) enum Packet {
-    Text { id: String, text: String, at: u64 },
+    Text {
+        id: String,
+        text: String,
+        at: u64,
+        #[serde(default)]
+        files: Vec<Blob>,
+    },
     Receipt { id: String, seen: bool },
-    Copy { peer: u64, message: Message },
+    Copy {
+        peer: u64,
+        message: Message,
+        #[serde(default)]
+        blobs: Vec<Blob>,
+    },
+}
+
+/// A file name that is safe to keep on disk: no folders, no odd characters.
+pub(super) fn clean(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let s: String = base
+        .chars()
+        .map(|c| if c.is_control() || ":*?\"<>|".contains(c) { '_' } else { c })
+        .take(100)
+        .collect();
+    let s = s.trim().trim_start_matches('.').to_string();
+    if s.is_empty() { "file".into() } else { s }
+}
+
+pub(super) fn is_image(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| n.ends_with(e))
 }
 
 impl Message {
-    pub fn packet(&self) -> Packet {
+    pub fn packet(&self, history: &History) -> Packet {
         if self.mine {
             Packet::Text {
                 id: self.id.clone(),
                 text: self.text.clone(),
                 at: self.at,
+                files: history.blobs(self),
             }
         } else {
             Packet::Receipt {
@@ -83,6 +132,58 @@ impl History {
             let _ = std::fs::remove_file(tmp);
         }
         result
+    }
+    fn files_dir(&self) -> PathBuf {
+        self.path.with_extension("files")
+    }
+    /// Where the `index`-th file of a message is kept.
+    pub fn file_path(&self, id: &str, index: usize, name: &str) -> PathBuf {
+        self.files_dir().join(id).join(format!("{index}-{}", clean(name)))
+    }
+    /// Decodes and keeps the files of a message; the list of what was kept.
+    pub fn store(&self, id: &str, blobs: &[Blob]) -> io::Result<Vec<Attached>> {
+        use base64::Engine;
+        let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+        if blobs.len() > MAX_FILES {
+            return Err(bad("too many files"));
+        }
+        let mut total = 0;
+        let mut out = Vec::new();
+        let mut data = Vec::new();
+        for b in blobs {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&b.data)
+                .map_err(|_| bad("bad file data"))?;
+            total += bytes.len() as u64;
+            if bytes.len() as u64 > MAX_FILE || total > MAX_TOTAL {
+                return Err(bad("file too large"));
+            }
+            out.push(Attached { name: clean(&b.name), size: bytes.len() as u64 });
+            data.push(bytes);
+        }
+        for (i, (a, bytes)) in out.iter().zip(&data).enumerate() {
+            let path = self.file_path(id, i, &a.name);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, bytes)?;
+        }
+        Ok(out)
+    }
+    /// The files of a message as they go over the wire (those still on disk).
+    pub fn blobs(&self, m: &Message) -> Vec<Blob> {
+        use base64::Engine;
+        m.files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let bytes = std::fs::read(self.file_path(&m.id, i, &a.name)).ok()?;
+                Some(Blob {
+                    name: a.name.clone(),
+                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
+            })
+            .collect()
     }
     pub fn list(&self, peer: u64) -> &[Message] {
         self.chats.get(&peer).map(Vec::as_slice).unwrap_or_default()

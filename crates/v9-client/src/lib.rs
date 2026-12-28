@@ -43,5 +43,6 @@ pub mod termview;
 pub mod theme;
 pub mod ui;
 
+pub mod cli_install;
 pub mod cli_manager;
 pub mod cli_store;

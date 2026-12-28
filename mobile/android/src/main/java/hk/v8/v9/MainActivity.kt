@@ -19,7 +19,6 @@ import android.graphics.Canvas
 import android.util.Base64
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
-import com.google.zxing.integration.android.IntentIntegrator
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -79,9 +78,10 @@ class MainActivity : Activity() {
     @Volatile private var lastTick = ""
     private var toBottom:View? = null
     private var showChoices = false
-    private val blue = Color.rgb(12, 92, 244)
-    private val ink = Color.rgb(31, 38, 53)
-    private val muted = Color.rgb(102, 112, 133)
+    // the system colours the iOS app uses: blue, label, secondary label
+    private val blue = Color.rgb(0, 122, 255)
+    private val ink = Color.BLACK
+    private val muted = Color.rgb(138, 138, 142)
     private lateinit var root: LinearLayout
     private lateinit var phone: EditText
     private lateinit var code: EditText
@@ -122,7 +122,7 @@ class MainActivity : Activity() {
                 handler.postDelayed({ if(!isDestroyed && sending && requestToken==fields.toMap()["token"]) runOp(op,*fields) },150)
                 return
             }
-            if (op in listOf("push","logout","cancel_scan","watch","back","refresh","answer","cancel","voice","choose","switch_agent","new_thread","dictate","answer_question")) {
+            if (op in listOf("resume","push","logout","cancel_scan","watch","back","refresh","answer","cancel","voice","choose","switch_agent","new_thread","dictate","answer_question")) {
                 handler.postDelayed({ if (!isDestroyed) runOp(op,*fields) },200)
             }
             return
@@ -143,7 +143,14 @@ class MainActivity : Activity() {
                 if (isDestroyed) return@runOnUiThread
                 pending = false
                 if (parsed!=null) {
-                    if (op == "logout") optedIn = false
+                    if (op == "resume") resuming=false
+                    if (op == "logout") { optedIn = false; SessionStore.clear(this) }
+                    // the sign-in the core hands over when it is made or changes ("" when the platform refused it)
+                    if (parsed.has("session")) {
+                        val kept = parsed.optString("session")
+                        if (kept.isEmpty()) SessionStore.clear(this) else SessionStore.save(this,kept)
+                        parsed.remove("session")
+                    }
                     if (op == "identity" && parsed.str("identity").isNotEmpty()) {
                         getSharedPreferences("device",MODE_PRIVATE).edit().putString("key",parsed.str("identity")).apply()
                     }
@@ -233,6 +240,11 @@ class MainActivity : Activity() {
             })
             background = null
         }
+        for(f in listOf(phone,code)) f.addTextChangedListener(object:android.text.TextWatcher {
+            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) {}
+            override fun afterTextChanged(s:android.text.Editable?) {refreshLogin()}
+        })
         setContentView(root)
         render()
         // the phone keeps its key between launches, so the computer sees the same device and does not ask again
@@ -241,6 +253,8 @@ class MainActivity : Activity() {
             "seed" to (android.provider.Settings.Secure.getString(contentResolver,android.provider.Settings.Secure.ANDROID_ID).orEmpty()),
             // the app's private folder (the manifest turns backup off): the conversations with platform agents are kept there
             "dir" to filesDir.absolutePath)
+        // signed in before the process was killed: sign in again without a code
+        SessionStore.load(this).takeIf { it.isNotEmpty() }?.let { resuming=true;runOp("resume","saved" to it);render() }
         runOp("tick")
     }
     override fun onActivityResult(requestCode: Int,resultCode: Int,data: Intent?) {
@@ -261,16 +275,23 @@ class MainActivity : Activity() {
             else data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let {draft.append(it)}
             return
         }
-        val scan = IntentIntegrator.parseActivityResult(requestCode,resultCode,data)
-        if (scan != null) scan.contents?.let { runOp("scan","ticket" to it) }
-        else super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode==204) {
+            if(resultCode==RESULT_OK) data?.getStringExtra(ScanActivity.RESULT_TEXT)?.takeIf { it.isNotEmpty() }?.let { runOp("scan","ticket" to it) }
+            return
+        }
+        super.onActivityResult(requestCode,resultCode,data)
     }
     private fun surface(color:Int, radius:Int, border:Boolean=false) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radius).toFloat()
         if(border) setStroke(dp(1),Color.rgb(231,232,236))
     }
-    private val mist = Color.rgb(246,247,249)
+    private val mist = Color.rgb(242,242,247)
+    private val orange = Color.rgb(255,149,0)
+    private val green = Color.rgb(52,199,89)
+    private val red = Color.rgb(255,59,48)
+    private val tertiary = Color.rgb(196,196,199)
+    private fun medium(t:TextView)=t.apply { typeface=android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL) }
     private var menu: PopupWindow? = null
     /** The second working mode: chatting with an agent the platform gives the user, with no computer. */
     private fun agentMode()=state.str("mode")=="agent"
@@ -298,12 +319,112 @@ class MainActivity : Activity() {
         background = surface(Color.WHITE,24,true)
         layoutParams = LinearLayout.LayoutParams(dp(44),dp(44))
     }
-    private fun showDrawer() {
+    /** A symbol button as in the iOS bars: the drawable tinted [tint], 44 dp square. */
+    private fun glyph(res:Int, description:String, tint:Int=Color.BLACK, click:()->Unit) = ImageButton(this).apply {
+        setImageResource(res)
+        setColorFilter(tint)
+        background = null
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        setPadding(dp(13),dp(13),dp(13),dp(13))
+        contentDescription = description
+        layoutParams = LinearLayout.LayoutParams(dp(44),dp(44))
+        setOnClickListener { click() }
+    }
+    /** The pill that groups the bar buttons (iOS: thin material with a hairline). */
+    private fun capsule(vararg views:View) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.argb(235,247,247,249)); cornerRadius = dp(22).toFloat(); setStroke(dp(1),Color.argb(20,0,0,0))
+        }
+        views.forEach { addView(it) }
+    }
+    /** A round 44 dp button on the secondary background (the sidebar's compose and search buttons). */
+    private fun roundGlyph(res:Int, description:String, click:(View)->Unit) = glyph(res,description) {}.apply {
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(mist) }
+        layoutParams = LinearLayout.LayoutParams(dp(44),dp(44)).apply { marginStart = dp(8) }
+        setOnClickListener { click(this) }
+    }
+    private fun hairline(inset:Int=0) = View(this).apply {
+        setBackgroundColor(Color.argb(74,60,60,67))
+        layoutParams = LinearLayout.LayoutParams(-1,maxOf(1,dp(1)/2)).apply { marginStart = dp(inset) }
+    }
+    /** Section header of a grouped list: small, secondary. */
+    private fun sectionHeader(t:String) = label(t,13,muted).apply { setPadding(dp(16),dp(22),dp(16),dp(6)) }
+    private fun sectionFooter(t:String) = label(t,12,muted).apply { setPadding(dp(16),dp(6),dp(16),0) }
+    /** The empty page: a big blue symbol, a headline and a hint, as in the iOS lists. */
+    private fun emptyState(res:Int, title:String, hintText:String?=null, action:Pair<String,()->Unit>?=null) = column().apply {
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(dp(16),dp(60),dp(16),dp(60))
+        addView(ImageView(this@MainActivity).apply { setImageResource(res); setColorFilter(blue) },LinearLayout.LayoutParams(dp(42),dp(42)))
+        addView(label(title,17,if(hintText==null) ink else ink).apply { gravity=Gravity.CENTER; if(hintText!=null) setTypeface(null,1); setPadding(dp(8),dp(14),dp(8),dp(4)) })
+        if(hintText!=null) addView(label(hintText,13,muted).apply { gravity=Gravity.CENTER; setPadding(dp(8),0,dp(8),0) })
+        if(action!=null) addView(button(action.first) { action.second() }.apply {
+            textSize=15f; setPadding(dp(18),dp(8),dp(18),dp(8))
+            background=surface(Color.argb(30,0,122,255),8)
+            layoutParams=LinearLayout.LayoutParams(-2,-2).apply { topMargin=dp(14) }
+        })
+    }
+    private fun tile(res:Int, tint:Int, size:Int=30, radius:Int=8) = FrameLayout(this).apply {
+        background = surface(tint,radius)
+        addView(ImageView(this@MainActivity).apply { setImageResource(res); setColorFilter(Color.WHITE) },
+            FrameLayout.LayoutParams(dp(size*3/5),dp(size*3/5),Gravity.CENTER))
+    }
+    /** The cards over the message box that ask for an approval or an answer: symbol, two lines, an action on the right. */
+    private fun banner(res:Int, tint:Int, title:String, sub:String, trailing:View, bg:Int, click:()->Unit) = LinearLayout(this).apply {
+        gravity=Gravity.CENTER_VERTICAL
+        background=surface(bg,14)
+        setPadding(dp(12),dp(12),dp(12),dp(12))
+        addView(ImageView(this@MainActivity).apply { setImageResource(res);setColorFilter(tint) },LinearLayout.LayoutParams(dp(22),dp(22)).apply { marginEnd=dp(10) })
+        addView(column().apply {
+            addView(label(title,15).apply {setTypeface(null,1);setPadding(0,0,0,0)})
+            addView(label(sub,12,muted).apply {setPadding(0,dp(3),0,0);maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END})
+        },LinearLayout.LayoutParams(0,-2,1f))
+        addView(trailing)
+        setOnClickListener { click() }
+        layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(4);bottomMargin=dp(2) }
+    }
+    /** The bar over every page once signed in. */
+    private fun header(chat:Boolean):View {
+        val title = if(chat) state.rows("threads").find {it.str("id")==state.str("thread")}?.str("title").orEmpty().ifBlank {"V9 Code"}
+            else if(tab==1 && project.isNotEmpty()) state.rows("projects").find { it.str("id")==project }?.str("name").orEmpty().ifBlank {names[tab]} else names[tab]
+        return LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0,dp(6),0,dp(6))
+            addView(capsule(*listOfNotNull(
+                glyph(R.drawable.ic_menu,"菜单") {showDrawer()},
+                if(chat || tab==0) glyph(R.drawable.ic_search,"搜索会话") {showDrawer(true)} else null).toTypedArray()))
+            addView(column().apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(label(title,17).apply {
+                    gravity=Gravity.CENTER; setTypeface(null,1); maxLines=1
+                    ellipsize=android.text.TextUtils.TruncateAt.END
+                    setPadding(dp(6),0,dp(6),0)
+                })
+                val status=state.str("status")
+                if((chat || tab<2 || tab==4) && status.isNotEmpty()) addView(label(if(status.length>12) "正在连接" else status,11,muted).apply {
+                    gravity=Gravity.CENTER; maxLines=1; setPadding(dp(6),dp(2),dp(6),0)
+                })
+            },LinearLayout.LayoutParams(0,-2,1f))
+            addView(capsule(*listOfNotNull(
+                if(chat) glyph(R.drawable.ic_sliders,"Agent 与模型") {showChoices=!showChoices;render()} else null,
+                if(chat) glyph(R.drawable.ic_chats,"全部会话") {navigate(0)} else null,
+                if(!chat && tab==1 && project.isNotEmpty() && state.rows("agents").isNotEmpty()) glyph(R.drawable.ic_compose,"在此项目中新建会话") {runOp("new_thread","project_id" to project)} else null,
+                if(!chat) glyph(R.drawable.ic_refresh,"刷新") {runOp("refresh")} else null,
+                if(!chat && tab==0 && agentMode()) glyph(R.drawable.ic_compose,"新建对话") {runOp("new_thread")} else null,
+                if(!chat && tab==0 && !agentMode()) glyph(R.drawable.ic_desktop,"连接电脑") {navigate(3)} else null).toTypedArray()))
+        }
+    }
+    /** A kept sign-in is being taken up again: the sign-in page would only flash. */
+    private var resuming=false
+    private var loginButton:View?=null
+    /** The sign-in button is dimmed until the number and the code are complete (iOS: 35 % opacity). */
+    private fun refreshLogin() { loginButton?.alpha=if(phone.text.length==11 && code.text.length==6) 1f else 0.35f }
+    private fun showDrawer(searching:Boolean=false) {
         if(menu?.isShowing == true) return
         hideKeyboard()  // an open keyboard would shrink the menu and leave a blank block over the list
         val pane = column().apply {
             setBackgroundColor(Color.WHITE)
-            setPadding(dp(12),root.paddingTop,dp(12),root.paddingBottom)
+            setPadding(0,root.paddingTop,0,root.paddingBottom)
         }
         val popup = PopupWindow(pane,minOf(dp(360),root.width*4/5),-1,true)
         menu = popup
@@ -311,15 +432,65 @@ class MainActivity : Activity() {
         popup.isOutsideTouchable = true
         popup.elevation = dp(12).toFloat()
         popup.setOnDismissListener { menu=null }
+        var searchOn=searching
+        val search = input("搜索会话或项目",InputType.TYPE_CLASS_TEXT).apply { background=surface(mist,14);setPadding(dp(12),dp(12),dp(12),dp(12)) }
+        val list = column().apply { setPadding(dp(10),dp(10),dp(10),dp(10)) }
+        var searchButton:ImageButton?=null
+        fun results(q:String) {
+            list.removeAllViews()
+            if(!searchOn) for(i in listOf(0,4,1,2)) {
+                if(agentMode() && i==1) continue
+                val symbol=intArrayOf(R.drawable.ic_bubble,R.drawable.ic_folder,R.drawable.ic_bell,0,R.drawable.ic_bot)[i]
+                list.addView(LinearLayout(this).apply {
+                    gravity=Gravity.CENTER_VERTICAL
+                    setPadding(dp(12),0,dp(12),0)
+                    if(tab==i && state.str("thread").isEmpty()) background=surface(mist,14)
+                    addView(ImageView(this@MainActivity).apply { setImageResource(symbol);setColorFilter(ink) },LinearLayout.LayoutParams(dp(24),dp(24)).apply { marginStart=dp(1);marginEnd=dp(14) })
+                    addView(label(names[i],17).apply { setTypeface(null,1);setPadding(0,0,0,0) })
+                    setOnClickListener {navigate(i)}
+                },LinearLayout.LayoutParams(-1,dp(48)).apply { bottomMargin=dp(3) })
+            }
+            list.addView(label(if(searchOn) "搜索结果" else "最近会话",13,muted).apply { setPadding(dp(14),dp(18),dp(14),dp(6)) })
+            val threads = state.rows("threads").filter { (it.str("title")+" "+it.str("project")).contains(q,true) }
+            if(threads.isEmpty()) list.addView(label(if(q.isEmpty()) "暂无会话" else "没有匹配的会话",16,muted).apply { setPadding(dp(16),dp(16),dp(16),dp(16)) })
+            for(t in threads) list.addView(LinearLayout(this).apply {
+                gravity=Gravity.CENTER_VERTICAL
+                setPadding(dp(12),0,dp(12),0)
+                if(t.str("botName").isNotEmpty()) addView(BotFace(t.optInt("botAvatar",-1),t.str("botName"),dp(30),true),LinearLayout.LayoutParams(dp(30),dp(30)).apply { marginEnd=dp(12) })
+                else addView(FrameLayout(this@MainActivity).apply {
+                    background=surface(mist,15)
+                    addView(AgentMark(listOf(t.str("agent"),t.str("agent_kind")),dp(20)),FrameLayout.LayoutParams(dp(20),dp(20),Gravity.CENTER))
+                },LinearLayout.LayoutParams(dp(30),dp(30)).apply { marginEnd=dp(12) })
+                if(t.optInt("pending_approvals")>0) addView(label("待审批 · "+t.optInt("pending_approvals"),12,Color.rgb(255,149,0)).apply {
+                    setTypeface(null,1);setPadding(0,0,dp(12),0);maxLines=1
+                })
+                addView(label(t.str("title").ifBlank {"新会话"},17).apply {
+                    maxLines=1
+                    ellipsize=android.text.TextUtils.TruncateAt.END
+                    setPadding(0,0,0,0)
+                },LinearLayout.LayoutParams(0,-2,1f))
+                if(state.str("thread")==t.str("id")) background=surface(mist,12)
+                setOnClickListener {openThread(t.str("id"))}
+                setOnLongClickListener { confirmDelete(t);true }
+            },LinearLayout.LayoutParams(-1,dp(46)).apply { bottomMargin=dp(3) })
+        }
+        fun showSearch(on:Boolean) {
+            searchOn=on
+            search.visibility=if(on) View.VISIBLE else View.GONE
+            searchButton?.setImageResource(if(on) R.drawable.ic_close else R.drawable.ic_search)
+            searchButton?.contentDescription=if(on) "取消搜索" else "搜索会话"
+            search.setText("")
+            results("")
+            if(on) { search.requestFocus(); search.post { (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(search,0) } }
+        }
         pane.row {
-            fill(label("V9 Code",23).apply { setTypeface(null,1) })
-            if(state.rows("agents").isNotEmpty()) addView(action("＋","新建会话"){}.apply {
-                setOnClickListener { v ->
-                    if(agentMode()) {
-                        val agents=state.rows("agents")
-                        pickMenu(v,agents.map { Triple("新建对话 · "+it.str("name"),null as List<String>?,false) }) { i -> runOp("new_thread","agent" to agents[i].str("id")) }
-                        return@setOnClickListener
-                    }
+            setPadding(dp(18),dp(10),dp(18),dp(10))
+            fill(label("V9 Code",22).apply { setTypeface(null,1);setPadding(0,0,0,0) })
+            if(state.rows("agents").isNotEmpty()) addView(roundGlyph(R.drawable.ic_compose,"新建会话") { v ->
+                if(agentMode()) {
+                    val agents=state.rows("agents")
+                    pickMenu(v,agents.map { Triple("新建对话 · "+it.str("name"),null as List<String>?,false) }) { i -> runOp("new_thread","agent" to agents[i].str("id")) }
+                } else {
                     val projects=state.rows("projects")
                     val entries=listOf(Triple("新建会话",null as List<String>?,false))+projects.map { Triple("新建会话 · "+it.str("name"),null as List<String>?,false) }
                     pickMenu(v,entries) { i ->
@@ -327,52 +498,30 @@ class MainActivity : Activity() {
                     }
                 }
             })
-            addView(action("×","关闭菜单"){popup.dismiss()})
+            searchButton=roundGlyph(R.drawable.ic_search,"搜索会话") { showSearch(!searchOn) } as ImageButton
+            addView(searchButton)
         }
-        val search = input("搜索会话或项目",InputType.TYPE_CLASS_TEXT).apply { background=surface(mist,16) }
-        pane.addView(search)
-        val list = column()
+        pane.addView(search,LinearLayout.LayoutParams(-1,-2).apply { marginStart=dp(16);marginEnd=dp(16) })
+        search.visibility=if(searchOn) View.VISIBLE else View.GONE
         pane.addView(ScrollView(this).apply {addView(list)},LinearLayout.LayoutParams(-1,0,1f))
-        fun results(q:String) {
-            list.removeAllViews()
-            if(q.isBlank()) for(i in listOf(0,4,1,2)) {
-                if(agentMode() && i==1) continue
-                list.addView(label(listOf("◯    会话","▤    项目","♢    消息","","◈    机器人")[i],17).apply {
-                    if(tab==i && state.str("thread").isEmpty()) background=surface(mist,14)
-                    setOnClickListener {navigate(i)}
-                })
-            }
-            list.addView(label(if(q.isBlank()) "最近会话" else "搜索结果",13,muted))
-            val threads = state.rows("threads").filter { (it.str("title")+" "+it.str("project")).contains(q,true) }
-            if(threads.isEmpty()) list.addView(label("暂无会话",15,muted))
-            for(t in threads) list.addView(LinearLayout(this).apply {
-                gravity=Gravity.CENTER_VERTICAL
-                setPadding(dp(12),0,0,0)
-                if(t.str("botName").isNotEmpty()) addView(BotFace(t.optInt("botAvatar",-1),t.str("botName"),dp(28),true),LinearLayout.LayoutParams(dp(28),dp(28)).apply { marginEnd=dp(8) })
-                else addView(markView(listOf(t.str("agent"),t.str("agent_kind")),20))
-                addView(label(approvalPrefix(t)+t.str("title").ifBlank {"新会话"}).apply {
-                    maxLines=1
-                    ellipsize=android.text.TextUtils.TruncateAt.END
-                    setPadding(0,dp(13),dp(14),dp(13))
-                },LinearLayout.LayoutParams(0,-2,1f))
-                if(state.str("thread")==t.str("id")) background=surface(mist,12)
-                setOnClickListener {openThread(t.str("id"))}
-                setOnLongClickListener { confirmDelete(t);true }
-            })
-        }
         search.addTextChangedListener(object:android.text.TextWatcher {
             override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
             override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) {results(s.toString())}
             override fun afterTextChanged(s:android.text.Editable?) {}
         })
+        searchButton?.setImageResource(if(searchOn) R.drawable.ic_close else R.drawable.ic_search)
         results("")
+        pane.addView(hairline())
         pane.row {
-            addView(Avatar(dp(36)).apply { layoutParams=LinearLayout.LayoutParams(dp(36),dp(36)).apply { marginStart=dp(8) };setOnClickListener {navigate(3)} })
-            fill(label(state.str("user"),17).apply {maxLines=1;setOnClickListener {navigate(3)}})
-            addView(action("⚙","设置"){navigate(3)})
+            setPadding(dp(14),dp(10),dp(14),dp(10))
+            addView(Avatar(dp(40)).apply { layoutParams=LinearLayout.LayoutParams(dp(40),dp(40)).apply { marginEnd=dp(10) };setOnClickListener {navigate(3)} })
+            fill(label(state.str("user"),17).apply {maxLines=1;setPadding(0,0,0,0);setOnClickListener {navigate(3)}})
+            addView(glyph(R.drawable.ic_bell,"消息") {navigate(2)})
+            addView(glyph(R.drawable.ic_gear,"设置") {navigate(3)})
         }
         popup.softInputMode=WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         popup.showAtLocation(root,Gravity.START or Gravity.TOP,0,0)
+        if(searchOn) showSearch(true)
         val decor = pane.rootView
         (decor.layoutParams as? WindowManager.LayoutParams)?.let {
             it.flags = it.flags or WindowManager.LayoutParams.FLAG_DIM_BEHIND
@@ -615,8 +764,8 @@ class MainActivity : Activity() {
      *  on, a ring turns round it (the bot is working). */
     private inner class BotFace(val index:Int,val who:String,val px:Int,val round:Boolean,val ring:Boolean=false,val rim:Boolean=false):View(this@MainActivity) {
         private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-        private val pad=if(rim) dp(3) else 0
-        private val room=dp(if(rim) 7 else 0)
+        // iOS: the face (px) on a white disc 3 dp wider all round; the ring turns 6 dp out from the face (56 dp for a 44 dp face)
+        private val room=dp(if(rim) (if(ring) 6 else 3) else 0)
         override fun onMeasure(w:Int,h:Int)=setMeasuredDimension(px+2*room,px+2*room)
         override fun onDraw(canvas:Canvas) {
             val c=(px+2*room)/2f
@@ -626,13 +775,12 @@ class MainActivity : Activity() {
                 paint.color=Color.WHITE
                 paint.setShadowLayer(dp(4).toFloat(),0f,dp(2).toFloat(),Color.argb(60,0,0,0))
                 setLayerType(LAYER_TYPE_SOFTWARE,null)
-                canvas.drawCircle(c,c,px/2f,paint)
+                canvas.drawCircle(c,c,px/2f+dp(3),paint)
                 paint.clearShadowLayer()
                 paint.style=android.graphics.Paint.Style.STROKE
                 paint.strokeWidth=dp(1).toFloat()
                 paint.color=Color.argb(26,0,0,0)
-                canvas.drawCircle(c,c,px/2f,paint)
-                face.inset(pad.toFloat(),pad.toFloat())
+                canvas.drawCircle(c,c,px/2f+dp(3),paint)
             }
             val radius=if(round) face.width()/2 else face.width()*0.25f
             val clip=android.graphics.Path().apply { addRoundRect(face,radius,radius,android.graphics.Path.Direction.CW) }
@@ -653,11 +801,11 @@ class MainActivity : Activity() {
             canvas.restore()
             if(ring) {
                 paint.style=android.graphics.Paint.Style.STROKE
-                paint.strokeWidth=dp(3).toFloat()
+                paint.strokeWidth=dp(2).toFloat()+dp(1)/2f
                 paint.strokeCap=android.graphics.Paint.Cap.ROUND
                 paint.color=blue
-                val r=px/2f+dp(2)
-                canvas.drawArc(c-r,c-r,c+r,c+r,(System.currentTimeMillis()%1000)*0.36f,240f,false,paint)
+                val r=px/2f+dp(6)
+                canvas.drawArc(c-r,c-r,c+r,c+r,SystemClock.uptimeMillis()%1565*0.23f,237.6f,false,paint)
                 if(isAttachedToWindow) postInvalidateOnAnimation()
             }
         }
@@ -667,7 +815,7 @@ class MainActivity : Activity() {
         val name=item.str("bot")
         val bubble=column().apply {
             background=surface(mist,14)
-            setPadding(dp(12),dp(10),dp(12),dp(10))
+            setPadding(dp(12),dp(12),dp(12),dp(12))
         }
         val blocks=item.optJSONArray("blocks")
         if(blocks!=null && blocks.length()>0) {
@@ -685,10 +833,10 @@ class MainActivity : Activity() {
         }
         return LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL
-            layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(12);bottomMargin=dp(4) }
+            layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(7);bottomMargin=dp(7) }
             addView(BotFace(item.optInt("avatar",-1),name,dp(36),false),LinearLayout.LayoutParams(dp(36),dp(36)).apply { marginEnd=dp(10) })
             addView(column().apply {
-                addView(label(name,13,ink).apply { setTypeface(null,1);setPadding(0,0,0,dp(4)) })
+                addView(label(name,12,ink).apply { setTypeface(null,1);setPadding(0,0,0,dp(4)) })
                 addView(bubble)
             },LinearLayout.LayoutParams(0,-2,1f))
         }
@@ -703,15 +851,15 @@ class MainActivity : Activity() {
             val name=bot.str("name")
             addView(FrameLayout(this@MainActivity).apply {
                 val card=column().apply {
-                    background=surface(Color.WHITE,16,true)
-                    elevation=dp(4).toFloat()
+                    background=GradientDrawable().apply { setColor(Color.WHITE);cornerRadius=dp(16).toFloat();setStroke(dp(1),Color.argb(18,0,0,0)) }
+                    elevation=dp(5).toFloat()
                     gravity=Gravity.CENTER_HORIZONTAL
                     setPadding(dp(14),dp(30),dp(14),dp(8))
                     minimumWidth=dp(88)
                     addView(label(name+" ›",15,ink).apply { setTypeface(null,1);setPadding(0,0,0,0);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END })
-                    addView(label(if(working) "工作中…" else "空闲",12,if(working) blue else muted).apply { setPadding(0,dp(1),0,0) })
+                    addView(label(if(working) "工作中…" else "空闲",11,if(working) blue else muted).apply { setPadding(0,dp(1),0,0) })
                 }
-                addView(card,FrameLayout.LayoutParams(-2,-2).apply { topMargin=dp(22) })
+                addView(card,FrameLayout.LayoutParams(-2,-2).apply { topMargin=dp(22+(if(working) 3 else 0)) })
                 val face=BotFace(bot.optInt("avatar",-1),name,dp(44),true,working,true)
                 addView(face,FrameLayout.LayoutParams(-2,-2,Gravity.CENTER_HORIZONTAL or Gravity.TOP))
                 contentDescription=name+(if(working) "，工作中" else "，空闲")
@@ -869,24 +1017,33 @@ class MainActivity : Activity() {
         val busy=t.optBoolean("busy")
         val approvals=t.optInt("pending_approvals")
         val questions=t.optJSONArray("questions")?.length() ?: 0
-        val place=listOf(if(showProject) t.str("project") else "",t.str("agent")).filter { it.isNotEmpty() }.joinToString(" · ")
+        val place=listOf(if(showProject) t.str("project") else "",t.str("botName").ifEmpty { t.str("agent") }).filter { it.isNotEmpty() }.joinToString(" · ")
         return LinearLayout(this).apply {
             gravity=Gravity.CENTER_VERTICAL
-            setPadding(dp(12),dp(6),dp(12),dp(6))
+            setPadding(dp(4),dp(9),dp(4),dp(9))
+            minimumHeight=dp(60)
             addView(FrameLayout(this@MainActivity).apply {
-                background=surface(mist,21)
-                addView(AgentMark(listOf(t.str("agent"),t.str("agent_kind")),dp(22)),FrameLayout.LayoutParams(dp(22),dp(22),Gravity.CENTER))
-                if(busy) addView(View(this@MainActivity).apply { background=surface(blue,7) },FrameLayout.LayoutParams(dp(13),dp(13),Gravity.BOTTOM or Gravity.END))
+                clipChildren=false
+                if(t.str("botName").isNotEmpty()) addView(BotFace(t.optInt("botAvatar",-1),t.str("botName"),dp(42),true),FrameLayout.LayoutParams(dp(42),dp(42)))
+                else {
+                    addView(FrameLayout(this@MainActivity).apply {
+                        background=surface(mist,21)
+                        addView(AgentMark(listOf(t.str("agent"),t.str("agent_kind")),dp(22)),FrameLayout.LayoutParams(dp(22),dp(22),Gravity.CENTER))
+                    },FrameLayout.LayoutParams(dp(42),dp(42)))
+                }
+                if(busy) addView(View(this@MainActivity).apply {
+                    background=GradientDrawable().apply { shape=GradientDrawable.OVAL;setColor(blue);setStroke(dp(2)+dp(1)/2,Color.WHITE) }
+                },FrameLayout.LayoutParams(dp(18),dp(18),Gravity.BOTTOM or Gravity.END).apply { marginEnd=-dp(2);bottomMargin=-dp(2) })
             },LinearLayout.LayoutParams(dp(42),dp(42)).apply { marginEnd=dp(12) })
             addView(column().apply {
-                addView(label(t.str("title").ifBlank { "新会话" },16).apply {setTypeface(null,1);setPadding(0,0,0,dp(1));maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
+                addView(medium(label(t.str("title").ifBlank { "新会话" },17)).apply {setPadding(0,0,0,0);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
                 val sub=if(busy) t.str("operation").ifBlank { "正在运行…" } else place
-                if(sub.isNotEmpty()) addView(label(sub,13,if(busy) blue else muted).apply {setPadding(0,0,0,0);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
-            },LinearLayout.LayoutParams(0,-2,1f))
-            val badge=when { approvals>0 -> "待审批 $approvals" to Color.rgb(245,124,0); questions>0 -> "待回答" to blue; else -> null }
+                if(sub.isNotEmpty()) addView(label(sub,12,if(busy) blue else muted).apply {setPadding(0,dp(4),0,0);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
+            },LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=dp(8) })
+            val badge=when { approvals>0 -> "待审批 $approvals" to orange; questions>0 -> "待回答" to blue; else -> null }
             if(badge!=null) addView(label(badge.first,12,Color.WHITE).apply {
                 setTypeface(null,1);background=surface(badge.second,12);setPadding(dp(8),dp(3),dp(8),dp(3))
-            }) else addView(label("›",22,muted).apply {setPadding(dp(8),0,dp(4),0)})
+            }) else addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_chevron_right);setColorFilter(tertiary) },LinearLayout.LayoutParams(dp(14),dp(14)).apply { marginEnd=dp(2) })
             setOnClickListener { openThread(t.str("id")) }
             setOnLongClickListener { confirmDelete(t);true }
         }
@@ -904,14 +1061,15 @@ class MainActivity : Activity() {
         layoutParams=LinearLayout.LayoutParams(dp(size),dp(size)).apply { marginEnd=dp(8) }
     }
     private fun pickMenu(anchor:View,entries:List<Triple<String,List<String>?,Boolean>>,onPick:(Int)->Unit) {
-        val pane=column().apply { background=surface(Color.WHITE,14,true);setPadding(dp(4),dp(4),dp(4),dp(4)) }
+        val pane=column().apply { background=surface(Color.WHITE,14);setPadding(dp(4),dp(4),dp(4),dp(4));minimumWidth=dp(200) }
         val popup=PopupWindow(pane,-2,-2,true)
         entries.forEachIndexed { i,(text,marks,on) ->
             pane.addView(LinearLayout(this).apply {
                 gravity=Gravity.CENTER_VERTICAL
                 setPadding(dp(12),0,dp(16),0)
                 if(marks!=null) addView(markView(marks,18))
-                addView(label(text,16,if(on) blue else ink).apply { setPadding(0,dp(12),0,dp(12)); if(on) setTypeface(null,1) })
+                addView(label(text,17,ink).apply { setPadding(0,dp(12),dp(20),dp(12)) },LinearLayout.LayoutParams(0,-2,1f))
+                if(on) addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_check);setColorFilter(ink) },LinearLayout.LayoutParams(dp(16),dp(16)))
                 setOnClickListener { popup.dismiss(); onPick(i) }
             })
         }
@@ -920,15 +1078,18 @@ class MainActivity : Activity() {
         pane.measure(0,0)
         popup.showAsDropDown(anchor,0,0)
     }
-    private fun chip(text:String,marks:List<String>?,arrow:Boolean,click:(View)->Unit)=LinearLayout(this).apply {
+    private fun chip(text:String,marks:List<String>?,arrow:Boolean,symbol:Int=0,click:(View)->Unit)=LinearLayout(this).apply {
         gravity=Gravity.CENTER_VERTICAL
         setPadding(dp(8),0,dp(8),0)
-        minimumHeight=dp(34)
+        minimumHeight=dp(30)
         if(marks!=null) addView(markView(marks,16).apply { (layoutParams as LinearLayout.LayoutParams).marginEnd=dp(4) })
-        addView(label(text+(if(arrow) " ▾" else ""),13,muted).apply {
-            setPadding(0,dp(6),0,dp(6)); maxLines=1; maxWidth=dp(150)
+        if(symbol!=0) addView(ImageView(this@MainActivity).apply { setImageResource(symbol);setColorFilter(muted) },LinearLayout.LayoutParams(dp(15),dp(15)).apply { marginEnd=dp(4) })
+        addView(label(text,13,muted).apply {
+            setPadding(0,0,0,0); maxLines=1; maxWidth=dp(150)
             ellipsize=android.text.TextUtils.TruncateAt.END
         })
+        if(arrow) addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_chevron_down);setColorFilter(muted) },LinearLayout.LayoutParams(dp(10),dp(10)).apply { marginStart=dp(4) })
+        layoutParams=LinearLayout.LayoutParams(-2,-2).apply { marginEnd=dp(6) }
         setOnClickListener { click(this) }
     }
     /** Under the message box: agent and project on the left; model, effort and mode on the right. */
@@ -939,7 +1100,8 @@ class MainActivity : Activity() {
         val choices=meta.optJSONObject("choices")
         val busy=meta.optBoolean("busy")
         root.row {
-            setPadding(dp(4),dp(4),dp(4),0)
+            setPadding(0,0,0,dp(6))
+            setBackgroundColor(Color.argb(240,249,249,249))
             if(agents.isNotEmpty()) {
                 val cur=agents.find { it.str("id")==meta.str("connection") }
                 val name=cur?.str("name")?.ifBlank { null } ?: meta.str("agent").ifBlank { "Agent" }
@@ -950,7 +1112,7 @@ class MainActivity : Activity() {
                     }
                 }.apply { alpha=if(busy) 0.4f else 1f })
             }
-            if(meta.str("project").isNotEmpty()) addView(chip("▤ "+meta.str("project"),null,false) {})
+            if(meta.str("project").isNotEmpty()) addView(chip(meta.str("project"),null,false,R.drawable.ic_folder) {})
             addView(View(this@MainActivity),LinearLayout.LayoutParams(0,1,1f))
             for((kind,title) in listOf("model" to "模型","effort" to "推理强度","mode" to "模式")) {
                 val c=choices?.optJSONObject(kind) ?: continue
@@ -988,11 +1150,13 @@ class MainActivity : Activity() {
         val query=word.drop(1).lowercase()
         val choices=state.rows("mentionable").filter { query.isEmpty() || it.str("mention").lowercase().startsWith(query) }.take(5)
         box.visibility=if(choices.isEmpty()) View.GONE else View.VISIBLE
-        for(bot in choices) box.addView(LinearLayout(this).apply {
+        for((n,bot) in choices.withIndex()) {
+          if(n>0) box.addView(hairline(52))
+          box.addView(LinearLayout(this).apply {
             gravity=Gravity.CENTER_VERTICAL
             setPadding(dp(12),dp(7),dp(12),dp(7))
             addView(BotFace(bot.optInt("avatar",-1),bot.str("name"),dp(30),true),LinearLayout.LayoutParams(dp(30),dp(30)).apply { marginEnd=dp(10) })
-            addView(label("@"+bot.str("mention"),16,ink).apply {setTypeface(null,1);setPadding(0,0,0,0);maxLines=1},LinearLayout.LayoutParams(0,-2,1f))
+            addView(medium(label("@"+bot.str("mention"),17,ink)).apply {setPadding(0,0,0,0);maxLines=1},LinearLayout.LayoutParams(0,-2,1f))
             if(bot.optBoolean("working")) addView(label("工作中",12,blue).apply {setPadding(0,0,0,0)})
             setOnClickListener {
                 val text=draft.text.toString()
@@ -1001,7 +1165,8 @@ class MainActivity : Activity() {
                 draft.setSelection(draft.text.length)
                 draft.requestFocus()
             }
-        })
+          })
+        }
     }
     private fun composer() {
         val ready=attachment==null && !preparing && !sending
@@ -1014,7 +1179,8 @@ class MainActivity : Activity() {
         updateMentions()
         if(!state.has("approval") || state.isNull("approval")) state.optJSONObject("run")?.let { agentRunBar(it) }
         root.row {
-            background=surface(Color.WHITE,22,true)
+            background=GradientDrawable().apply { setColor(Color.WHITE);cornerRadius=dp(22).toFloat();setStroke(dp(1),Color.argb(26,0,0,0)) }
+            elevation=dp(3).toFloat()
             gravity=Gravity.BOTTOM
             setPadding(dp(5),dp(5),dp(5),dp(5))
             if(ready)addView(composerIcon(R.drawable.composer_camera,"拍照"){mediaAction(0)})
@@ -1485,79 +1651,142 @@ class MainActivity : Activity() {
         }
     }
     private fun approvalPrefix(t:JSONObject)=if(t.optInt("pending_approvals")>0)"[待审批] " else ""
-    private var questionDialog:android.app.AlertDialog?=null
+    private var questionDialog:android.app.Dialog?=null
     private var questionKey=""
     private fun pendingQuestions():List<JSONObject> =
         state.rows("threads").find { it.str("id")==state.str("thread") }?.rows("questions") ?: emptyList()
+    /** A sheet that rises from the bottom (iOS: a medium/large detent): a title, "稍后处理" on the right, the content under them. */
+    private fun bottomSheet(title:String, content:View):android.app.Dialog {
+        val dialog=android.app.Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val sheet=column().apply {
+            background=GradientDrawable().apply { setColor(Color.WHITE);cornerRadii=floatArrayOf(dp(20).toFloat(),dp(20).toFloat(),dp(20).toFloat(),dp(20).toFloat(),0f,0f,0f,0f) }
+            addView(View(this@MainActivity).apply { background=surface(Color.rgb(209,209,214),3) },LinearLayout.LayoutParams(dp(36),dp(5)).apply { gravity=Gravity.CENTER_HORIZONTAL;topMargin=dp(8) })
+            addView(FrameLayout(this@MainActivity).apply {
+                addView(label(title,17).apply {gravity=Gravity.CENTER;setTypeface(null,1);setPadding(dp(80),dp(14),dp(80),dp(14));maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END},FrameLayout.LayoutParams(-1,-2))
+                addView(label("稍后处理",16,blue).apply {setPadding(dp(16),dp(14),dp(16),dp(14));setOnClickListener {dialog.dismiss()}},FrameLayout.LayoutParams(-2,-2,Gravity.END))
+            })
+            addView(ScrollView(this@MainActivity).apply { addView(content) },LinearLayout.LayoutParams(-1,-2))
+        }
+        dialog.setContentView(sheet)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT,WindowManager.LayoutParams.WRAP_CONTENT)
+            setDimAmount(0.3f)
+            setWindowAnimations(android.R.style.Animation_InputMethod)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        // never taller than 85 % of the screen: the content scrolls
+        val limit=resources.displayMetrics.heightPixels*85/100
+        sheet.getChildAt(2).let { scroll ->
+            scroll.viewTreeObserver.addOnGlobalLayoutListener {
+                val room=limit-(sheet.height-scroll.height)
+                if(scroll.height>room && room>0) scroll.layoutParams=(scroll.layoutParams as LinearLayout.LayoutParams).apply { height=room }
+            }
+        }
+        return dialog
+    }
+    /** A filled blue button (iOS borderedProminent) or a tinted one (bordered). */
+    private fun sheetButton(text:String, tint:Int, filled:Boolean, click:()->Unit) = label(text,17,if(filled) Color.WHITE else tint).apply {
+        gravity=Gravity.CENTER
+        setPadding(dp(14),dp(12),dp(14),dp(12))
+        background=surface(if(filled) tint else Color.argb(36,Color.red(tint),Color.green(tint),Color.blue(tint)),10)
+        setOnClickListener { click() }
+        layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(12) }
+    }
     /** The agent's question: its options, a box for an own answer, and submit, skip or ignore. */
     private fun showQuestion(q:JSONObject,count:Int) {
         questionKey=state.str("thread")+"|"+q.str("title")
         val thread=state.str("thread")
         val options=q.optJSONArray("options")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
         var selected=-1
-        val content=column().apply { setPadding(dp(8),dp(4),dp(8),0) }
+        val content=column().apply { setPadding(dp(16),dp(4),dp(16),dp(20)) }
         val own=input("或输入自己的回答",InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE).apply {
-            setSingleLine(false);background=surface(mist,12)
+            setSingleLine(false);maxLines=5;background=surface(mist,12);setPadding(dp(12),dp(12),dp(12),dp(12))
         }
-        val rows=mutableListOf<TextView>()
-        fun paint() = rows.forEachIndexed { i,r -> r.background=surface(if(i==selected) Color.rgb(222,232,255) else mist,12,i==selected) }
-        content.addView(label(q.str("title"),17).apply { setTypeface(null,1) })
+        val cards=mutableListOf<View>()
+        val badges=mutableListOf<TextView>()
+        var submit:TextView?=null
+        fun answer()=if(selected>=0) options[selected] else own.text.toString().trim()
+        fun paint() {
+            cards.forEachIndexed { i,c -> c.background=GradientDrawable().apply { setColor(mist);cornerRadius=dp(12).toFloat();if(i==selected) setStroke(dp(1)+dp(1)/2,blue) } }
+            badges.forEachIndexed { i,b -> b.setTextColor(if(i==selected) Color.WHITE else ink);b.background=surface(if(i==selected) blue else Color.WHITE,8) }
+            submit?.alpha=if(answer().isEmpty()) 0.4f else 1f
+        }
+        content.addView(label(q.str("title"),17).apply { setTypeface(null,1);setPadding(0,dp(6),0,dp(6)) })
         options.forEachIndexed { i,o ->
             val parts=o.split("\n",limit=2)
-            rows+=label((i+1).toString()+"   "+parts[0].trim()+(if(parts.size>1) "\n"+parts[1].trim() else ""),15).apply {
+            val card=LinearLayout(this).apply {
+                setPadding(dp(12),dp(12),dp(12),dp(12))
+                val badge=TextView(this@MainActivity).apply { text=(i+1).toString();textSize=15f;gravity=Gravity.CENTER;typeface=android.graphics.Typeface.MONOSPACE }
+                badges+=badge
+                addView(badge,LinearLayout.LayoutParams(dp(26),dp(26)).apply { marginEnd=dp(12) })
+                addView(column().apply {
+                    addView(label(parts[0].trim(),15).apply {setTypeface(null,1);setPadding(0,0,0,0)})
+                    if(parts.size>1 && parts[1].isNotBlank()) addView(label(parts[1].trim(),13,muted).apply {setPadding(0,dp(3),0,0)})
+                },LinearLayout.LayoutParams(0,-2,1f))
                 setOnClickListener { selected=i;own.setText("");paint() }
-            }.also { content.addView(it,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(6) }) }
+            }
+            cards+=card
+            content.addView(card,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(12) })
         }
-        paint()
         own.addTextChangedListener(object:android.text.TextWatcher {
             override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
-            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) { if(!s.isNullOrEmpty() && selected>=0){selected=-1;paint()} }
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) { if(!s.isNullOrEmpty() && selected>=0) selected=-1;paint() }
             override fun afterTextChanged(s:android.text.Editable?) {}
         })
-        content.addView(own,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(10) })
+        content.addView(own,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(12) })
         fun reply(text:String?) {
             questionDialog?.dismiss()
             if(text==null) runOp("answer_question","thread" to thread,"title" to q.str("title"),"dismiss" to "1")
             else runOp("answer_question","thread" to thread,"title" to q.str("title"),"text" to text)
         }
-        questionDialog=android.app.AlertDialog.Builder(this)
-            .setTitle(if(count>1) "智能体提问 · 共 $count 个" else "智能体提问")
-            .setView(ScrollView(this).apply { addView(content) })
-            .setPositiveButton("提交回答",null)
-            .setNeutralButton("跳过") { _,_ -> reply("") }
-            .setNegativeButton("忽略") { _,_ -> reply(null) }
-            .show().also { d ->
-                d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                    val text=if(selected>=0) options[selected] else own.text.toString().trim()
-                    if(text.isEmpty()) hint("请选择或输入回答") else reply(text)
-                }
-            }
+        submit=sheetButton("提交回答",blue,true) { val t=answer(); if(t.isEmpty()) hint("请选择或输入回答") else reply(t) }
+        content.addView(submit)
+        paint()
+        content.addView(LinearLayout(this).apply {
+            addView(label("跳过",15,blue).apply {setPadding(0,dp(14),dp(14),dp(4));setOnClickListener {reply("")}},LinearLayout.LayoutParams(0,-2,1f))
+            addView(label("忽略这个问题",15,red).apply {gravity=Gravity.END;setPadding(dp(14),dp(14),0,dp(4));setOnClickListener {reply(null)}},LinearLayout.LayoutParams(0,-2,1f))
+        })
+        questionDialog=bottomSheet(if(count>1) "智能体提问 · 共 $count 个" else "智能体提问",content).also { it.show() }
     }
-    private var approvalDialog:android.app.AlertDialog?=null
+    private var approvalDialog:android.app.Dialog?=null
     private var approvalKey=""
     private fun approvalIdentity()=listOf(state.str("host"),state.str("thread"),state.optJSONObject("approval")?.str("req")).joinToString("|")
     private fun showApproval(p:JSONObject){
         val thread=state.str("thread")
         val host=state.str("host")
         approvalKey=approvalIdentity()
-        val content=column()
+        val content=column().apply { setPadding(dp(16),dp(4),dp(16),dp(20)) }
         val device=if(agentMode()) state.rows("threads").find {it.str("id")==thread}?.str("agent")?.ifBlank { null } ?: "平台智能体"
             else state.rows("devices").find {it.str("id")==host}?.str("name") ?: "已连接电脑"
-        content.addView(label(device,14,muted))
-        content.addView(label(p.str("title")).apply {setTextIsSelectable(true)})
+        content.addView(LinearLayout(this).apply {
+            gravity=Gravity.CENTER_VERTICAL
+            addView(ImageView(this@MainActivity).apply { setImageResource(if(agentMode()) R.drawable.ic_bubble else R.drawable.ic_desktop);setColorFilter(muted) },LinearLayout.LayoutParams(dp(18),dp(18)).apply { marginEnd=dp(6) })
+            addView(label(device,15,muted).apply {setPadding(0,0,0,0)})
+        })
+        content.addView(label(p.str("title"),17).apply {
+            setTextIsSelectable(true);background=surface(mist,14);setPadding(dp(16),dp(16),dp(16),dp(16))
+            layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(16) }
+        })
         fun reply(option:String?){
             approvalDialog?.dismiss()
             runOp("answer","thread" to thread,"host" to host,"title" to p.str("title"),"req" to p.str("req"),
                 "option" to (option?:""),"decline" to if(option==null)"yes" else "no")
         }
-        for(o in p.rows("options")){
-            content.addView(button(o.str("name")){reply(o.str("id"))}.apply {
-                if(o.str("kind").startsWith("reject"))setTextColor(Color.rgb(191,46,46))
+        if(p.optBoolean("waiting")) content.addView(LinearLayout(this).apply {
+            gravity=Gravity.CENTER_VERTICAL
+            setPadding(0,dp(16),0,0)
+            addView(ProgressBar(this@MainActivity,null,android.R.attr.progressBarStyleSmall))
+            addView(label("等待电脑确认",15,muted).apply {setPadding(dp(10),0,0,0)})
+        }) else {
+            for(o in p.rows("options")) content.addView(sheetButton(o.str("name"),if(o.str("kind").startsWith("reject")) red else blue,false) { reply(o.str("id")) })
+            content.addView(label("拒绝并取消本次操作",17,red).apply {
+                gravity=Gravity.CENTER;setPadding(0,dp(18),0,dp(6));setOnClickListener {reply(null)}
             })
         }
-        content.addView(button("拒绝并取消本次操作"){reply(null)}.apply {setTextColor(Color.rgb(191,46,46))})
-        approvalDialog=android.app.AlertDialog.Builder(this).setTitle(if(agentMode()) "审批智能体操作" else "审批电脑操作")
-            .setView(ScrollView(this).apply {addView(content)}).setNegativeButton("稍后处理",null).show()
+        approvalDialog=bottomSheet(if(agentMode()) "审批智能体操作" else "审批电脑操作",content).also { it.show() }
     }
     private val expandedSteps=mutableSetOf<String>()
     private fun stepCard(item:JSONObject,index:Int):View {
@@ -1717,32 +1946,32 @@ class MainActivity : Activity() {
         for(n in 0 until blocks.length()) {
             val b=blocks.getJSONObject(n)
             when(b.str("k")) {
-                "h" -> add(text(inline(b.str("t")),when(b.optInt("l",3)){1->21;2->19;3->17;else->16}).apply {setTypeface(null,1)},12)
+                "h" -> add(text(inline(b.str("t")),when(b.optInt("l",3)){1->22;2->20;3->17;else->15}).apply {setTypeface(null,1)},12)
                 "li" -> add(LinearLayout(this).apply {
                     setPadding(dp(b.optInt("d")*16),0,0,0)
                     addView(text(b.str("m"),17,muted).apply { minWidth=dp(20) })
                     addView(text(inline(b.str("t"))),LinearLayout.LayoutParams(0,-2,1f))
                 },4)
                 "code" -> add(HorizontalScrollView(this).apply {
-                    background=surface(Color.rgb(228,231,238),10)
+                    background=surface(Color.WHITE,10)
                     isHorizontalScrollBarEnabled=false
                     addView(text(b.str("t"),13).apply { typeface=android.graphics.Typeface.MONOSPACE;setPadding(dp(10),dp(10),dp(10),dp(10)) })
                 })
                 "quote" -> add(LinearLayout(this).apply {
-                    addView(View(this@MainActivity).apply { setBackgroundColor(Color.argb(100,102,112,133)) },LinearLayout.LayoutParams(dp(3),-1))
+                    addView(View(this@MainActivity).apply { setBackgroundColor(Color.argb(102,138,138,142)) },LinearLayout.LayoutParams(dp(3),-1))
                     addView(text(inline(b.str("t")),17,muted).apply { setPadding(dp(8),0,0,0) },LinearLayout.LayoutParams(0,-2,1f))
                 })
                 "table" -> {
                     val rows=b.optJSONArray("rows")?:org.json.JSONArray()
                     add(HorizontalScrollView(this).apply {
-                        background=surface(Color.rgb(228,231,238),10)
+                        background=surface(Color.WHITE,10)
                         isHorizontalScrollBarEnabled=false
                         addView(TableLayout(this@MainActivity).apply {
                             setPadding(dp(10),dp(8),dp(10),dp(8))
                             for(r in 0 until rows.length()) {
                                 val cells=rows.getJSONArray(r)
                                 addView(TableRow(this@MainActivity).apply {
-                                    for(c in 0 until cells.length()) addView(text(inline(cells.getString(c)),14).apply {
+                                    for(c in 0 until cells.length()) addView(text(inline(cells.getString(c)),13).apply {
                                         setPadding(0,dp(3),dp(14),dp(3)); if(r==0) setTypeface(null,1)
                                     })
                                 })
@@ -1772,7 +2001,15 @@ class MainActivity : Activity() {
             }
                 when(item.str("role")){
                     "Tool","Plan" -> return body.apply {minimumHeight=0}  // shown live in the run bar, not in the list
-                    "Elapsed" -> {body.addView(label(item.str("text"),13,muted));return body}
+                    "Elapsed" -> {
+                        body.addView(LinearLayout(this@MainActivity).apply {
+                            gravity=Gravity.CENTER_VERTICAL
+                            setPadding(0,dp(7),0,dp(7))
+                            addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_clock);setColorFilter(muted) },LinearLayout.LayoutParams(dp(14),dp(14)).apply { marginEnd=dp(5) })
+                            addView(label(item.str("text"),12,muted).apply {setPadding(0,0,0,0)})
+                        })
+                        return body
+                    }
                 }
                 val images = item.optJSONArray("images")
                 if(images!=null) {
@@ -1781,7 +2018,7 @@ class MainActivity : Activity() {
                 }
                 if(item.optBoolean("note")) {
                     // a plain note of the computer ("handed to a bot")
-                    body.addView(label(item.str("text"),13,muted).apply {setPadding(0,dp(6),0,dp(2))})
+                    body.addView(label(item.str("text"),12,muted).apply {setPadding(0,dp(7),0,dp(7))})
                     return body
                 }
                 if(item.str("bot").isNotEmpty()) {
@@ -1796,8 +2033,8 @@ class MainActivity : Activity() {
                             for(k in 0 until files.length()) addView(fileCard(files.getJSONObject(k)),LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) })
                         }
                         background = surface(mist,19)
-                        setPadding(dp(14),dp(12),dp(14),dp(12))
-                        layoutParams = LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(12);bottomMargin=dp(4) }
+                        setPadding(dp(15),dp(15),dp(15),dp(15))
+                        layoutParams = LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(7);bottomMargin=dp(7) }
                         setOnLongClickListener {
                             (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("V9",item.str("text")))
                             hint("已复制");true
@@ -1805,12 +2042,13 @@ class MainActivity : Activity() {
                     })
                 } else
                 body.addView(label(item.str("text"),17,if(mine) Color.WHITE else ink).apply {
-                    background = surface(if(mine) blue else mist,19)
+                    background = surface(if(mine) Color.rgb(5,87,250) else mist,19)
+                    setPadding(dp(15),dp(15),dp(15),dp(15))
                     setLineSpacing(dp(4).toFloat(),1f)
                     layoutParams = LinearLayout.LayoutParams(-2,-2).apply {
                         gravity=if(mine) Gravity.END else Gravity.START
-                        topMargin=dp(12)
-                        bottomMargin=dp(4)
+                        topMargin=dp(7)
+                        bottomMargin=dp(7)
                         if(mine) marginStart=dp(46)
                     }
                     setOnLongClickListener {
@@ -1819,7 +2057,7 @@ class MainActivity : Activity() {
                     }
                 })
                 item.optJSONObject("permission")?.let { p ->
-                    if(p.str("answer").isNotEmpty()) body.addView(label("已处理 · "+p.str("answer"),14,muted))
+                    if(p.str("answer").isNotEmpty()) body.addView(label("已处理 · "+p.str("answer"),13,muted))
                 }
             
             return body
@@ -1859,25 +2097,9 @@ class MainActivity : Activity() {
         val chat = state.str("thread").isNotEmpty()
         val logged = state.optBoolean("signed")
         root.setBackgroundColor(if(logged && !chat && tab==3) mist else Color.WHITE)
-        if (logged) root.row {
-            addView(action("☰","菜单"){showDrawer()})
-            val title = if(chat) state.rows("threads").find {it.str("id")==state.str("thread")}?.str("title").orEmpty().ifBlank {"V9 Code"}
-                else if(tab==1 && project.isNotEmpty()) state.rows("projects").find { it.str("id")==project }?.str("name").orEmpty().ifBlank {names[tab]} else names[tab]
-            fill(column().apply {
-                addView(label(title,17).apply {
-                    gravity=Gravity.CENTER; setTypeface(null,1); maxLines=1
-                    ellipsize=android.text.TextUtils.TruncateAt.END
-                    setPadding(dp(6),dp(8),dp(6),dp(5))
-                })
-                if(chat) addView(label(state.str("status"),12,muted).apply {gravity=Gravity.CENTER;setPadding(0,0,0,dp(6))})
-            })
-            if(chat) addView(action("⋯","Agent 与模型"){showChoices=!showChoices;render()})
-            else if(tab==1 && project.isNotEmpty() && state.rows("agents").isNotEmpty()) addView(action("✎","在此项目中新建会话"){runOp("new_thread","project_id" to project)})
-            else if(agentMode() && tab==0) addView(action("✎","新建对话"){runOp("new_thread")})
-            addView(if(chat) action("‹","全部会话"){navigate(0)} else action("↻","刷新"){runOp("refresh")})
-        }
+        if (logged) root.addView(header(chat),LinearLayout.LayoutParams(-1,-2))
         if(logged && !chat && tab==3) {
-            body.setPadding(dp(10),dp(10),dp(10),dp(10))
+            body.setPadding(dp(4),dp(10),dp(4),dp(10))
         }
         if (logged && state.str("thread").isNotEmpty() && showChoices) choiceBar()
         if (state.str("note").isNotEmpty() && logged) root.addView(label(state.str("note"),14,Color.rgb(177,86,5)))
@@ -1890,16 +2112,21 @@ class MainActivity : Activity() {
             fun center(t:String,size:Int,color:Int=ink,bold:Boolean=false)=label(t,size,color).apply {
                 gravity=Gravity.CENTER;if(bold) setTypeface(null,1)
             }
-            body.addView(TextView(this).apply {
-                text="▯  ···  ▭";textSize=22f;setTextColor(Color.WHITE);gravity=Gravity.CENTER
-                background=surface(blue,22);elevation=dp(6).toFloat()
-            },LinearLayout.LayoutParams(dp(150),dp(76)).apply { gravity=Gravity.CENTER_HORIZONTAL })
+            body.addView(LinearLayout(this).apply {
+                gravity=Gravity.CENTER
+                setPadding(dp(22),0,dp(22),0)
+                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(Color.rgb(51,150,255),blue)).apply { cornerRadius=dp(22).toFloat() }
+                elevation=dp(6).toFloat()
+                for((i,res) in listOf(R.drawable.ic_phone,R.drawable.ic_ellipsis,R.drawable.ic_desktop).withIndex()) addView(ImageView(this@MainActivity).apply {
+                    setImageResource(res);setColorFilter(if(i==1) Color.argb(180,255,255,255) else Color.WHITE)
+                },LinearLayout.LayoutParams(dp(if(i==1) 22 else 30),dp(if(i==1) 22 else 30)).apply { if(i!=2) marginEnd=dp(12) })
+            },LinearLayout.LayoutParams(-2,dp(76)).apply { gravity=Gravity.CENTER_HORIZONTAL })
             body.addView(center("请在电脑上确认登录",22,ink,true).apply {setPadding(0,dp(22),0,0)})
-            body.addView(center("核对下面的数字与电脑上显示的是否一致，一致再在电脑上点「允许」",14,muted).apply {setPadding(dp(8),dp(8),dp(8),dp(24))})
+            body.addView(center("核对下面的数字与电脑上显示的是否一致，一致再在电脑上点「允许」",15,muted).apply {setPadding(dp(14),dp(8),dp(14),dp(30))})
             body.addView(LinearLayout(this).apply {
                 gravity=Gravity.CENTER
                 for(part in listOf(code.take(3),code.drop(3))) addView(TextView(this@MainActivity).apply {
-                    text=part;textSize=36f;typeface=android.graphics.Typeface.MONOSPACE;setTypeface(typeface,1)
+                    text=part;textSize=42f;typeface=android.graphics.Typeface.MONOSPACE;setTypeface(typeface,1)
                     setTextColor(ink);gravity=Gravity.CENTER;setPadding(dp(18),dp(12),dp(18),dp(12))
                     background=surface(mist,16)
                 },LinearLayout.LayoutParams(-2,-2).apply { marginStart=dp(6);marginEnd=dp(6) })
@@ -1910,41 +2137,54 @@ class MainActivity : Activity() {
                 val left=(90-(SystemClock.elapsedRealtime()-pairStart)/1000).toInt().coerceAtLeast(0)
                 bar.progress=left
                 timeText.text=if(left>0) "$left 秒后失效" else "已失效，请重新扫码"
-                timeText.setTextColor(if(left<20) Color.rgb(245,124,0) else muted)
+                timeText.setTextColor(if(left<20) orange else muted)
                 if(left>0 && state.str("pairCode")==code) handler.postDelayed({ if(!isDestroyed) refresh() },1000)
             }
             refresh()
             body.addView(bar,LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(24);marginStart=dp(50);marginEnd=dp(50) })
             body.addView(timeText)
-            body.addView(center("⚠ 数字不一致，请马上取消：这不是你要连接的电脑",13,Color.rgb(245,124,0)).apply {setPadding(dp(8),dp(20),dp(8),dp(20))})
+            body.addView(LinearLayout(this).apply {
+                gravity=Gravity.CENTER
+                setPadding(dp(14),dp(22),dp(14),dp(30))
+                addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_shield_alert);setColorFilter(orange) },LinearLayout.LayoutParams(dp(18),dp(18)).apply { marginEnd=dp(6) })
+                addView(label("数字不一致，请马上取消：这不是你要连接的电脑",13,orange).apply {gravity=Gravity.CENTER;setPadding(0,0,0,0)},LinearLayout.LayoutParams(0,-2,1f))
+            })
             body.addView(button("取消配对"){runOp("cancel_scan")}.apply {
-                setTextColor(Color.rgb(211,46,52));textSize=15f;setTypeface(null,1);setPadding(0,dp(12),0,dp(12))
+                setTextColor(red);textSize=17f;setPadding(0,0,0,0)
                 background=surface(mist,12)
+                layoutParams=LinearLayout.LayoutParams(-1,dp(46))
             })
             return
         }
-        if (!logged) {
+        if (!logged && resuming) {
             root.setBackgroundColor(Color.WHITE)
-            body.setPadding(dp(24),dp(24),dp(24),dp(32))
+            body.setPadding(0,dp(160),0,0)
+            body.addView(codeMark(),LinearLayout.LayoutParams(dp(76),dp(76)).apply { gravity=Gravity.CENTER_HORIZONTAL })
+            body.addView(label("正在恢复登录…",15,muted).apply {gravity=Gravity.CENTER;setPadding(0,dp(20),0,0)})
+            return
+        }
+        if (!logged) {
+            // a faint blue wash at the top that fades out by the middle of the page, as on iOS
+            root.background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(Color.rgb(235,244,255),Color.WHITE,Color.WHITE)).apply { setGradientCenter(0f,0.5f) }
+            body.setPadding(dp(16),dp(24),dp(16),dp(32))
             // the message of the last try, as a small banner over the page rather than a band above it
             if(state.str("note").isNotEmpty()) body.addView(label(state.str("note"),13,Color.rgb(177,86,5)).apply {
                 gravity=Gravity.CENTER;setTypeface(null,1)
                 background=surface(Color.rgb(255,243,224),12)
                 layoutParams=LinearLayout.LayoutParams(-1,-2).apply { bottomMargin=dp(16) }
             })
-            body.setPadding(dp(24),dp(24),dp(24),dp(32))
-            body.addView(View(this),LinearLayout.LayoutParams(-1,dp(if(state.str("note").isNotEmpty()) 8 else 24)))
+            body.addView(View(this),LinearLayout.LayoutParams(-1,dp(if(state.str("note").isNotEmpty()) 8 else 28)))
             fun center(v:View)=v.apply { (this as? TextView)?.gravity=Gravity.CENTER }
             body.addView(codeMark(),LinearLayout.LayoutParams(dp(76),dp(76)).apply { gravity=Gravity.CENTER_HORIZONTAL })
-            body.addView(center(label("V9 Code",30).apply {setTypeface(null,1);setPadding(0,dp(16),0,0)}))
-            body.addView(center(label("在手机上控制电脑里的智能体",14,muted).apply {setPadding(0,dp(4),0,dp(28))}))
+            body.addView(center(label("V9 Code",32).apply {setTypeface(null,1);setPadding(0,dp(18),0,0)}))
+            body.addView(center(label("在手机上控制电脑里的智能体",15,muted).apply {setPadding(0,dp(6),0,dp(34))}))
             // the two fields in one rounded card
             for(f in listOf(phone,code)) (f.parent as? ViewGroup)?.removeView(f)
-            phone.hint="手机号";phone.background=null;phone.setPadding(dp(8),dp(16),dp(8),dp(16))
+            phone.hint="手机号";phone.background=null;phone.setPadding(dp(8),dp(16),dp(8),dp(16));phone.minimumHeight=dp(54);phone.textSize=17f
             phone.filters=arrayOf(android.text.InputFilter.LengthFilter(11))
-            code.hint="短信验证码";code.background=null;code.setPadding(dp(16),dp(16),dp(8),dp(16))
+            code.hint="短信验证码";code.background=null;code.setPadding(dp(16),dp(16),dp(8),dp(16));code.minimumHeight=dp(54);code.textSize=17f
             code.filters=arrayOf(android.text.InputFilter.LengthFilter(6))
-            smsButton=label(smsText(),14,blue).apply {
+            smsButton=label(smsText(),15,blue).apply {
                 setTypeface(null,1);setPadding(dp(12),dp(8),dp(16),dp(8))
                 setOnClickListener {
                     if(phone.text.length!=11) hint("请输入 11 位手机号")
@@ -1973,9 +2213,11 @@ class MainActivity : Activity() {
                 if(phone.text.length!=11 || code.text.length!=6) hint("请输入 11 位手机号和 6 位验证码")
                 else runOp("login","phone" to phone.text.toString(),"code" to code.text.toString())
             }.apply {
-                textSize=15f;setTypeface(null,1);setPadding(0,dp(12),0,dp(12))
+                textSize=17f;setTypeface(null,1);setPadding(0,0,0,0)
                 background=surface(blue,12)
-                layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(16) }
+                layoutParams=LinearLayout.LayoutParams(-1,dp(46)).apply { topMargin=dp(16) }
+                loginButton=this
+                refreshLogin()
             })
             body.addView(LinearLayout(this).apply {
                 gravity=Gravity.CENTER_VERTICAL
@@ -1984,11 +2226,11 @@ class MainActivity : Activity() {
                 addView(View(this@MainActivity).apply { setBackgroundColor(Color.argb(60,102,112,133)) },LinearLayout.LayoutParams(0,1,1f))
             },LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(16);bottomMargin=dp(6) })
             body.addView(button("扫码登录"){
-                IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-                    .setPrompt("扫描电脑上的 V9 配对二维码").setBeepEnabled(false).initiateScan()
+                startActivityForResult(Intent(this,ScanActivity::class.java),204)
             }.apply {
-                textSize=15f;setTypeface(null,1);setPadding(0,dp(12),0,dp(12))
+                textSize=17f;setTypeface(null,1);setPadding(0,0,0,0)
                 background=surface(mist,12)
+                layoutParams=LinearLayout.LayoutParams(-1,dp(46))
             })
             body.addView(center(label("在电脑上点击用户头像上方的手机图标，会显示登录二维码",12,muted).apply {setPadding(dp(8),dp(12),dp(8),0)}))
             return
@@ -2009,10 +2251,12 @@ class MainActivity : Activity() {
             }
             conversation=list
             val jump=ImageButton(this).apply {
-                setImageResource(android.R.drawable.arrow_down_float)
+                setImageResource(R.drawable.ic_arrow_down)
                 setColorFilter(ink)
+                setPadding(dp(10),dp(10),dp(10),dp(10))
+                scaleType=ImageView.ScaleType.CENTER_INSIDE
                 contentDescription="回到最新消息"
-                background=surface(Color.WHITE,20,true)
+                background=GradientDrawable().apply { shape=GradientDrawable.OVAL;setColor(Color.argb(240,247,247,249));setStroke(dp(1),Color.argb(26,0,0,0)) }
                 elevation=dp(4).toFloat()
                 visibility=View.GONE
                 setOnClickListener {list.smoothScrollToPosition(list.count-1);list.postDelayed({list.setSelection(list.count-1)},350)}
@@ -2041,30 +2285,35 @@ class MainActivity : Activity() {
             val approval=state.optJSONObject("approval")
             if(approval!=null){
                 val waiting=approval.optBoolean("waiting")
-                root.addView(label(if(waiting)"正在等待电脑确认" else (if(agentMode()) "智能体请求执行操作" else "电脑操作待审批")+" · 查看  ›  "+approval.str("title"),15,Color.rgb(144,75,6)).apply {
-                    background=surface(Color.rgb(255,245,226),14)
-                    maxLines=2
-                    ellipsize=android.text.TextUtils.TruncateAt.END
-                    if(!waiting)setOnClickListener {showApproval(approval)}
-                })
+                root.addView(banner(R.drawable.ic_shield_half,orange,
+                    if(waiting)"正在等待电脑确认" else if(agentMode())"智能体请求执行操作" else "电脑操作待审批",approval.str("title"),
+                    if(waiting) ProgressBar(this,null,android.R.attr.progressBarStyleSmall) else label("查看",15,blue).apply {setPadding(dp(8),0,0,0)},
+                    Color.argb(26,255,149,0)) { if(!waiting) showApproval(approval) })
             }
             pendingQuestions().firstOrNull()?.let { q ->
-                root.addView(label("智能体在等你回答 · 回答  ›  "+q.str("title"),15,blue).apply {
-                    background=surface(Color.rgb(232,240,255),14)
-                    maxLines=2
-                    ellipsize=android.text.TextUtils.TruncateAt.END
-                    setOnClickListener { questionDialog?.dismiss();showQuestion(q,pendingQuestions().size) }
+                val n=pendingQuestions().size
+                root.addView(banner(R.drawable.ic_question_circle,blue,
+                    if(n>1)"智能体有 $n 个问题待回答" else "智能体在等你回答",q.str("title"),
+                    label("回答",15,blue).apply {setPadding(dp(8),0,0,0)},Color.argb(20,0,122,255)) {
+                    questionDialog?.dismiss();showQuestion(q,pendingQuestions().size)
                 })
             }
             if(preparing || attachment!=null || sending) root.row {
+                background=surface(mist,15)
+                setPadding(dp(10),dp(10),dp(10),dp(10))
                 if(photoPreview!=null) addView(ImageView(this@MainActivity).apply {
                     setImageBitmap(photoPreview)
-                    layoutParams=LinearLayout.LayoutParams(dp(86),dp(76))
+                    scaleType=ImageView.ScaleType.FIT_CENTER
+                    adjustViewBounds=true
+                    maxWidth=dp(120);maxHeight=dp(84)
+                    clipToOutline=true
+                    outlineProvider=object:android.view.ViewOutlineProvider(){ override fun getOutline(v:View,o:android.graphics.Outline){o.setRoundRect(0,0,v.width,v.height,dp(10).toFloat())} }
                 })
-                if(sending || preparing) fill(label(if(sending)"正在发送…" else "正在准备图片…",14,muted))
-                else if(audioFile!=null) fill(button("试听语音"){playVoice()})
-                else fill(label("图片",14,muted))
-                if(!sending) addView(action("×","删除附件"){clearMedia();render()})
+                if(sending || preparing) fill(label(if(sending)"正在发送" else "正在准备",15,ink).apply {setPadding(dp(10),0,0,0)})
+                else if(audioFile!=null) fill(label("试听",15,blue).apply {setPadding(0,dp(6),0,dp(6));setOnClickListener {playVoice()}})
+                else fill(View(this@MainActivity))
+                if(!sending) addView(glyph(R.drawable.ic_close,"取消附件",muted){clearMedia();render()}.apply { setPadding(dp(10),dp(10),dp(10),dp(10)) })
+                layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(4) }
             }
             composer()
             if (focused) draft.requestFocus()
@@ -2082,53 +2331,64 @@ class MainActivity : Activity() {
         }
         when(tab) {
             0,1 -> {
-                body.addView(label(state.str("status"),14,muted))
                 if (tab == 1 && project.isEmpty()) {
                     val projects = state.rows("projects")
-                    if(projects.isEmpty()) {
-                        body.addView(label("暂无项目",18).apply {gravity=Gravity.CENTER;setTypeface(null,1);setPadding(0,dp(60),0,dp(4))})
-                        body.addView(label("在电脑上添加项目后，会显示在这里",13,muted).apply {gravity=Gravity.CENTER})
-                    }
+                    if(projects.isEmpty()) body.addView(emptyState(R.drawable.ic_folder_plus,"暂无项目","在电脑上添加项目后，会显示在这里"))
                     val all=state.rows("threads")
-                    val palette=intArrayOf(Color.rgb(12,92,244),Color.rgb(88,86,214),Color.rgb(0,150,136),Color.rgb(245,124,0),Color.rgb(142,68,173),Color.rgb(216,67,125))
-                    for(p in projects.sortedBy { if(it.optBoolean("pinned")) 0 else 1 }) {
+                    val palette=intArrayOf(blue,Color.rgb(88,86,214),Color.rgb(48,176,199),orange,Color.rgb(175,82,222),Color.rgb(255,45,85))
+                    val sorted=projects.sortedBy { if(it.optBoolean("pinned")) 0 else 1 }
+                    for((n,p) in sorted.withIndex()) {
                         val mine=all.filter { it.str("project_id")==p.str("id") }
                         val busy=mine.count { it.optBoolean("busy") }
+                        // the same colour for the same name as on iOS
+                        val tint=palette[p.str("name").codePoints().toArray().fold(0) { h,c -> (h*31+c)%9973 }%6]
                         body.addView(LinearLayout(this).apply {
                             gravity=Gravity.CENTER_VERTICAL
-                            setPadding(dp(8),dp(8),dp(8),dp(8))
-                            addView(TextView(this@MainActivity).apply {
-                                text="▤";textSize=20f;setTextColor(Color.WHITE);gravity=Gravity.CENTER
-                                background=surface(palette[Math.abs(p.str("name").hashCode())%palette.size],12)
-                            },LinearLayout.LayoutParams(dp(42),dp(42)).apply { marginEnd=dp(12) })
+                            setPadding(dp(4),dp(9),dp(4),dp(9))
+                            minimumHeight=dp(60)
+                            addView(tile(R.drawable.ic_folder,tint,42,12),LinearLayout.LayoutParams(dp(42),dp(42)).apply { marginEnd=dp(14) })
                             addView(column().apply {
-                                addView(label(p.str("name")+(if(p.optBoolean("pinned")) "  📌" else ""),17).apply {setTypeface(null,1);setPadding(0,0,0,dp(2));maxLines=1})
-                                addView(label(if(mine.isEmpty()) "还没有会话" else "${mine.size} 个会话"+(if(busy>0) " · $busy 个进行中" else ""),13,if(busy>0) blue else muted).apply {setPadding(0,0,0,0)})
+                                addView(LinearLayout(this@MainActivity).apply {
+                                    gravity=Gravity.CENTER_VERTICAL
+                                    addView(label(p.str("name"),17).apply {setTypeface(null,1);setPadding(0,0,0,0);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
+                                    if(p.optBoolean("pinned")) addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_pin);setColorFilter(orange) },LinearLayout.LayoutParams(dp(12),dp(12)).apply { marginStart=dp(6) })
+                                })
+                                addView(label(if(mine.isEmpty()) "还没有会话" else "${mine.size} 个会话"+(if(busy>0) " · $busy 个进行中" else ""),12,if(busy>0) blue else muted).apply {setPadding(0,dp(4),0,0)})
                             },LinearLayout.LayoutParams(0,-2,1f))
-                            addView(label("›",22,muted).apply {setPadding(dp(8),0,dp(8),0)})
+                            addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_chevron_right);setColorFilter(tertiary) },LinearLayout.LayoutParams(dp(14),dp(14)).apply { marginEnd=dp(2) })
                             setOnClickListener {project=p.str("id");render()}
                         })
+                        if(n<sorted.size-1) body.addView(hairline(20))
                     }
                 } else {
-                    if(tab == 1) body.addView(label("‹  全部项目",15,blue).apply {setOnClickListener {project="";render()}})
+                    if(tab == 1) body.addView(LinearLayout(this).apply {
+                        gravity=Gravity.CENTER_VERTICAL
+                        setPadding(dp(4),dp(10),dp(4),dp(10))
+                        addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_chevron_left);setColorFilter(blue) },LinearLayout.LayoutParams(dp(14),dp(14)).apply { marginEnd=dp(6) })
+                        addView(label("全部项目",15,blue).apply {setPadding(0,0,0,0)})
+                        setOnClickListener {project="";render()}
+                    })
                     val threads = state.rows("threads").filter { tab==0 || it.str("project_id")==project }
                     if(threads.isEmpty()) {
                         if(agentMode()) {
                             val any=state.rows("platformAgents").isNotEmpty()
-                            body.addView(label(if(any) "还没有对话" else "管理员还没有给你分配平台智能体"))
-                            if(any) body.addView(button("新建对话"){runOp("new_thread")})
-                        } else body.addView(label(if(state.optBoolean("connected")) "暂无会话" else "请在「设置」中连接电脑"))
+                            body.addView(emptyState(R.drawable.ic_chats,if(any) "还没有对话" else "管理员还没有给你分配平台智能体",null,if(any) "新建对话" to {runOp("new_thread")} else null))
+                        } else if(state.optBoolean("connected")) body.addView(emptyState(R.drawable.ic_chats,"暂无会话"))
+                        else body.addView(emptyState(R.drawable.ic_chats,state.str("status"),null,"查看电脑" to {navigate(3)}))
                     }
                     fun waiting(t:JSONObject)=t.optInt("pending_approvals")>0 || (t.optJSONArray("questions")?.length()?:0)>0
                     val needs=threads.filter { waiting(it) }
                     val running=threads.filter { it.optBoolean("busy") && !waiting(it) }
                     val rest=threads.filter { !waiting(it) && !it.optBoolean("busy") }
-                    for((heading,group) in listOf("需要你处理" to needs,"进行中" to running,(if(needs.isEmpty()&&running.isEmpty()) "" else "最近会话") to rest)) {
+                    for((g,pair) in listOf("需要你处理" to needs,"进行中" to running,(if(needs.isEmpty()&&running.isEmpty()) "" else "最近会话") to rest).withIndex()) {
+                        val (heading,group)=pair
                         if(group.isEmpty()) continue
-                        if(heading.isNotEmpty()) body.addView(label(heading,13,muted).apply {setTypeface(null,1);setPadding(dp(14),dp(12),dp(14),dp(2))})
-                        for(t in group) body.addView(sessionRow(t,tab==0))
+                        if(heading.isNotEmpty()) body.addView(label(heading,13,muted).apply {setTypeface(null,1);setPadding(dp(4),dp(if(g==0) 8 else 16),dp(4),dp(6))})
+                        for((n,t) in group.withIndex()) {
+                            body.addView(sessionRow(t,tab==0))
+                            if(n<group.size-1) body.addView(hairline(58))
+                        }
                     }
-                    if(threads.isNotEmpty()) body.addView(label("长按会话可以删除",12,muted).apply {gravity=Gravity.CENTER;setPadding(0,dp(14),0,dp(10))})
                 }
             }
             4 -> {
@@ -2137,108 +2397,126 @@ class MainActivity : Activity() {
                 // as ciphertext only), and the computer's bot answers.
                 val bots = state.rows("bots")
                 val connected = state.optBoolean("connected") && !agentMode()
-                body.addView(label(state.str("status"),14,muted))
                 if(bots.isEmpty()) {
-                    body.addView(label(if(connected) "电脑上还没有机器人" else if(agentMode()) "正在切换到电脑" else "请在「设置」中连接电脑",18).apply {gravity=Gravity.CENTER;setTypeface(null,1);setPadding(0,dp(60),0,dp(4))})
-                    if(connected) body.addView(label("在电脑的客户端里添加机器人后，会显示在这里",13,muted).apply {gravity=Gravity.CENTER})
+                    if(connected) body.addView(emptyState(R.drawable.ic_bot,"电脑上还没有机器人","在电脑的客户端里添加机器人后，会显示在这里"))
+                    else body.addView(emptyState(R.drawable.ic_bot,if(agentMode()) "正在切换到电脑" else state.str("status"),null,if(agentMode()) null else "查看电脑" to {navigate(3)}))
                 }
-                for(b in bots) {
+                for((n,b) in bots.withIndex()) {
                     val working=b.optBoolean("working")
                     body.addView(LinearLayout(this).apply {
                         gravity=Gravity.CENTER_VERTICAL
-                        setPadding(dp(8),dp(8),dp(8),dp(8))
+                        setPadding(dp(4),dp(10),dp(4),dp(10))
+                        minimumHeight=dp(66)
                         addView(BotFace(b.optInt("avatar",-1),b.str("name"),dp(46),true),LinearLayout.LayoutParams(dp(46),dp(46)).apply { marginEnd=dp(14) })
                         addView(column().apply {
-                            addView(label(b.str("name"),17).apply {setTypeface(null,1);setPadding(0,0,0,dp(2));maxLines=1})
-                            addView(label(if(working) "工作中…" else if(b.str("thread").isNotEmpty()) "空闲" else "还没有对话",13,if(working) blue else muted).apply {setPadding(0,0,0,0)})
+                            addView(label(b.str("name"),17).apply {setTypeface(null,1);setPadding(0,0,0,0);maxLines=1})
+                            addView(label(if(working) "工作中…" else if(b.str("thread").isNotEmpty()) "空闲" else "还没有对话",12,if(working) blue else muted).apply {setPadding(0,dp(4),0,0)})
                         },LinearLayout.LayoutParams(0,-2,1f))
-                        addView(label("›",22,muted).apply {setPadding(dp(8),0,dp(8),0)})
+                        addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_chevron_right);setColorFilter(tertiary) },LinearLayout.LayoutParams(dp(14),dp(14)).apply { marginEnd=dp(2) })
                         setOnClickListener { runOp("open_bot","id" to b.str("id")) }
                     })
+                    if(n<bots.size-1) body.addView(hairline(20))
                 }
-                if(bots.isNotEmpty()) body.addView(label("对话内容端到端加密，只在这台手机和电脑之间传送。能直连时不经过平台，不能直连时平台只转发密文。",12,muted).apply {setPadding(dp(8),dp(16),dp(8),0)})
+                if(bots.isNotEmpty()) body.addView(sectionFooter("对话内容端到端加密，只在这台手机和电脑之间传送。能直连时不经过平台，不能直连时平台只转发密文。"))
             }
             2 -> {
                 val messages = state.optJSONArray("messages")
                 val count = messages?.length() ?: 0
-                if(count == 0) body.addView(label("暂无新消息"))
-                for(i in 0 until count) body.addView(label(messages!!.getString(i)))
+                if(count == 0) body.addView(label("暂无新消息",17).apply {setPadding(dp(4),dp(12),dp(4),dp(12))})
+                for(i in 0 until count) {
+                    body.addView(LinearLayout(this).apply {
+                        gravity=Gravity.CENTER_VERTICAL
+                        setPadding(dp(4),dp(12),dp(4),dp(12))
+                        addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_bell);setColorFilter(ink) },LinearLayout.LayoutParams(dp(22),dp(22)).apply { marginEnd=dp(10) })
+                        addView(label(messages!!.getString(i),17).apply {setPadding(0,0,0,0)},LinearLayout.LayoutParams(0,-2,1f))
+                    })
+                    if(i<count-1) body.addView(hairline(20))
+                }
             }
             3 -> {
-                fun heading(t:String)=body.addView(label(t,13,muted).apply {setTypeface(null,1);setPadding(dp(8),dp(18),dp(8),dp(6))})
-                fun card(block:LinearLayout.()->Unit)=body.addView(column().apply {
-                    background=surface(Color.WHITE,16,true);setPadding(dp(4),dp(4),dp(4),dp(4));block()
-                })
-                fun row(icon:String,tint:Int,title:String,sub:String,trailing:View?,click:(()->Unit)?,lead:View?=null):View=LinearLayout(this).apply {
+                fun heading(t:String)=body.addView(sectionHeader(t))
+                fun footer(t:String)=body.addView(sectionFooter(t))
+                /** One white rounded group; the rows get a hairline between them. */
+                fun card(block:LinearLayout.()->Unit) {
+                    val rows=column().apply(block)
+                    val views=(0 until rows.childCount).map { rows.getChildAt(it) }
+                    rows.removeAllViews()
+                    views.forEachIndexed { i,v -> if(i>0) rows.addView(hairline(16)); rows.addView(v) }
+                    rows.background=surface(Color.WHITE,10)
+                    body.addView(rows)
+                }
+                fun row(res:Int,tint:Int,title:String,sub:String,trailing:View?,click:(()->Unit)?,lead:View?=null):View=LinearLayout(this).apply {
                     gravity=Gravity.CENTER_VERTICAL
-                    setPadding(dp(10),dp(10),dp(10),dp(10))
-                    addView(lead ?: TextView(this@MainActivity).apply {
-                        text=icon;textSize=15f;setTextColor(Color.WHITE);gravity=Gravity.CENTER
-                        background=surface(tint,8)
-                    },LinearLayout.LayoutParams(dp(32),dp(32)).apply { marginEnd=dp(12) })
+                    setPadding(dp(16),dp(11),dp(16),dp(11))
+                    minimumHeight=dp(52)
+                    addView(lead ?: tile(res,tint),LinearLayout.LayoutParams(dp(if(lead!=null) 36 else 30),dp(if(lead!=null) 32 else 30)).apply { marginEnd=dp(12) })
                     addView(column().apply {
-                        addView(label(title,16).apply {setPadding(0,0,0,0)})
-                        if(sub.isNotEmpty()) addView(label(sub,12,muted).apply {setPadding(0,dp(2),0,0)})
+                        addView(label(title,17).apply {setPadding(0,0,0,0)})
+                        if(sub.isNotEmpty()) addView(label(sub,12,muted).apply {setPadding(0,dp(2),0,0);maxLines=if(sub.length>30) 3 else 2})
                     },LinearLayout.LayoutParams(0,-2,1f))
                     if(trailing!=null) addView(trailing)
                     if(click!=null) setOnClickListener {click()}
                 }
                 // the account
-                body.addView(LinearLayout(this).apply {
-                    gravity=Gravity.CENTER_VERTICAL
-                    setPadding(dp(8),dp(8),dp(8),dp(8))
-                    addView(Avatar(dp(58)),LinearLayout.LayoutParams(dp(58),dp(58)).apply { marginEnd=dp(14) })
-                    addView(column().apply {
-                        addView(label(state.str("user"),21).apply {setTypeface(null,1);setPadding(0,0,0,0);maxLines=1})
+                card {
+                    addView(LinearLayout(this@MainActivity).apply {
+                        gravity=Gravity.CENTER_VERTICAL
+                        setPadding(dp(16),dp(8),dp(16),dp(8))
+                        addView(Avatar(dp(58)),LinearLayout.LayoutParams(dp(58),dp(58)).apply { marginEnd=dp(14) })
+                        addView(label(state.str("user"),20).apply {setTypeface(null,1);setPadding(0,0,0,0);maxLines=1})
                     })
-                })
-                // the working mode
+                }
+                // the working mode: a segmented control
                 heading("工作模式")
                 card {
-                    val group=android.widget.RadioGroup(this@MainActivity).apply { orientation=LinearLayout.HORIZONTAL;setPadding(dp(8),dp(6),dp(8),dp(6)) }
-                    for((value,title) in listOf("computer" to "控制电脑","agent" to "平台智能体")) group.addView(android.widget.RadioButton(this@MainActivity).apply {
-                        text=title;textSize=15f;setTextColor(ink)
-                        isChecked=(if(agentMode()) "agent" else "computer")==value
-                        setOnClickListener { if((if(agentMode()) "agent" else "computer")!=value){project="";runOp("mode","value" to value)} }
-                    },LinearLayout.LayoutParams(0,-2,1f))
-                    addView(group)
+                    val now=if(agentMode()) "agent" else "computer"
+                    addView(LinearLayout(this@MainActivity).apply {
+                        setPadding(dp(2),dp(2),dp(2),dp(2))
+                        background=surface(Color.argb(31,118,118,128),9)
+                        for((value,title) in listOf("computer" to "控制电脑","agent" to "平台智能体")) addView(label(title,14,ink).apply {
+                            gravity=Gravity.CENTER;setPadding(0,dp(6),0,dp(6))
+                            if(now==value) { setTypeface(null,1);background=surface(Color.WHITE,7).apply { } ;elevation=dp(1).toFloat() }
+                            setOnClickListener { if(now!=value){project="";runOp("mode","value" to value)} }
+                        },LinearLayout.LayoutParams(0,-2,1f))
+                    }.also { it.layoutParams=LinearLayout.LayoutParams(-1,-2).apply { setMargins(dp(16),dp(8),dp(16),dp(8)) } })
                 }
-                body.addView(label(if(agentMode()) "直接和平台提供的智能体对话，不需要电脑在线。" else "连接你的电脑，在手机上操作电脑里的智能体。",12,muted).apply {setPadding(dp(8),dp(6),dp(8),0)})
+                footer(if(agentMode()) "直接和平台提供的智能体对话，不需要电脑在线。" else "连接你的电脑，在手机上操作电脑里的智能体。")
                 if(agentMode()) {
                     heading("平台智能体")
                     val agents=state.rows("platformAgents")
                     card {
-                        if(agents.isEmpty()) addView(label("管理员还没有给你分配平台智能体。",13,muted))
-                        for(a in agents) addView(row("",blue,a.str("name"),"新建对话",
-                            label("＋",20,blue).apply {setPadding(dp(6),0,dp(6),0)},
+                        if(agents.isEmpty()) addView(label("管理员还没有给你分配平台智能体。",13,muted).apply {setPadding(dp(16),dp(12),dp(16),dp(12))})
+                        for(a in agents) addView(row(0,blue,a.str("name"),"新建对话",
+                            ImageView(this@MainActivity).apply { setImageResource(R.drawable.composer_plus);setColorFilter(blue) }.also { it.layoutParams=LinearLayout.LayoutParams(dp(24),dp(24)) },
                             {tab=0;runOp("new_thread","agent" to a.str("id"))},
                             markView(listOf(a.str("name"),a.str("agent")),22)))
                     }
-                    body.addView(label("对话数据经平台转发给智能体，不显示服务器地址。暂不支持图片和语音，请输入文字。",12,muted).apply {setPadding(dp(8),dp(6),dp(8),0)})
+                    footer("对话数据经平台转发给智能体，不显示服务器地址。暂不支持图片和语音，请输入文字。")
                 } else {
                 // the connection and the computers
                 heading("我的电脑")
                 val mode=state.str("status")
                 val direct=mode.endsWith("直连")
                 val linked=direct || mode=="平台中继"
-                val tint=if(direct) Color.rgb(46,160,67) else Color.rgb(245,124,0)
+                val tint=if(direct) green else orange
                 card {
-                    addView(row(if(direct) "⚡" else "◉",if(linked) tint else Color.GRAY,"连接状态",
+                    addView(row(if(direct) R.drawable.ic_bolt else R.drawable.ic_signal,if(linked) tint else Color.GRAY,"连接状态",
                         if(linked) (if(direct) "数据在手机和电脑之间直接传输" else "数据经平台加密转发") else mode.ifBlank { "未连接" },
-                        if(linked) label(mode,12,tint).apply {setTypeface(null,1);background=surface(Color.argb(30,Color.red(tint),Color.green(tint),Color.blue(tint)),12);setPadding(dp(9),dp(4),dp(9),dp(4))} else null,null))
+                        if(linked) label(mode,12,tint).apply {setTypeface(null,1);background=surface(Color.argb(31,Color.red(tint),Color.green(tint),Color.blue(tint)),12);setPadding(dp(9),dp(4),dp(9),dp(4))} else null,null))
                     val devices=state.rows("devices")
-                    if(devices.isEmpty()) addView(label("没有可连接的电脑。请在电脑上登录同一账号并开启远程控制。",13,muted))
+                    if(devices.isEmpty()) addView(label("没有可连接的电脑。请在电脑上登录同一账号并开启远程控制。",13,muted).apply {setPadding(dp(16),dp(12),dp(16),dp(12))})
                     for(d in devices) {
                         val online=d.optBoolean("online") && d.optBoolean("allow_remote")
                         val current=state.str("host")==d.str("id")
-                        addView(row("▭",if(online) blue else Color.GRAY,d.str("name"),
+                        addView(row(0,blue,d.str("name"),
                             if(online) (if(current) "已连接" else "在线") else if(d.optBoolean("online")) "未开启远程控制" else "离线",
-                            label(if(current) "✓" else if(online) "连接" else "",if(current) 18 else 14,if(current) Color.rgb(46,160,67) else blue).apply {setPadding(dp(6),0,dp(6),0)},
+                            if(current) ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_check_circle);setColorFilter(green) }.also { it.layoutParams=LinearLayout.LayoutParams(dp(22),dp(22)) }
+                            else if(online) label("连接",15,blue).apply {setPadding(0,0,0,0)} else null,
                             if(online) {{ project="";runOp("connect","id" to d.str("id")) }} else null,
                             DeviceMark(d.str("device_icon"),d.str("platform"),dp(32)).apply { alpha=if(online) 1f else 0.45f }))
                     }
                 }
-                body.addView(label("可连接已登录同一账号、在线且允许远程控制的电脑。",12,muted).apply {setPadding(dp(8),dp(6),dp(8),0)})
+                footer("可连接已登录同一账号、在线且允许远程控制的电脑。")
                 }
                 // notifications
                 heading("通知")
@@ -2246,6 +2524,9 @@ class MainActivity : Activity() {
                     val on=state.str("push").isNotEmpty()
                     val toggle=android.widget.Switch(this@MainActivity).apply {
                         isChecked=on
+                        // the app tint (blue), not the system green
+                        trackTintList=android.content.res.ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf()),intArrayOf(blue,Color.rgb(209,209,214)))
+                        thumbTintList=android.content.res.ColorStateList.valueOf(Color.WHITE)
                         setOnCheckedChangeListener { v,checked ->
                             if(!v.isPressed) return@setOnCheckedChangeListener
                             if(checked) enablePush() else {
@@ -2256,18 +2537,26 @@ class MainActivity : Activity() {
                             }
                         }
                     }
-                    addView(row("🔔",Color.rgb(211,46,52),"后台通知",
+                    addView(row(R.drawable.ic_bell,red,"后台通知",
                         PushManager.status.ifBlank { if(on) "已开启 · 团队 @、待办、审批会推送到此设备" else "未开启" },toggle,null))
                 }
                 // about
                 heading("关于")
                 card {
-                    addView(row("i",Color.GRAY,"版本","",label(runCatching { packageManager.getPackageInfo(packageName,0).let { "${it.versionName} (${it.longVersionCode})" } }.getOrDefault("1.0"),15,muted),null))
+                    addView(LinearLayout(this@MainActivity).apply {
+                        gravity=Gravity.CENTER_VERTICAL
+                        setPadding(dp(16),dp(12),dp(16),dp(12))
+                        minimumHeight=dp(48)
+                        addView(label("版本",17).apply {setPadding(0,0,0,0)},LinearLayout.LayoutParams(0,-2,1f))
+                        addView(label(runCatching { packageManager.getPackageInfo(packageName,0).let { "${it.versionName} (${it.longVersionCode})" } }.getOrDefault("1.0"),17,muted).apply {setPadding(0,0,0,0)})
+                    })
                 }
-                body.addView(button("退出登录"){runOp("logout")}.apply {
-                    setTextColor(Color.rgb(211,46,52));background=surface(Color.WHITE,16,true)
-                    layoutParams=LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(20);bottomMargin=dp(20) }
+                body.addView(Space(this),LinearLayout.LayoutParams(-1,dp(22)))
+                body.addView(column().apply {
+                    background=surface(Color.WHITE,10)
+                    addView(label("退出登录",17,red).apply {gravity=Gravity.CENTER;setPadding(0,dp(13),0,dp(13));setOnClickListener {runOp("logout")}})
                 })
+                body.addView(Space(this),LinearLayout.LayoutParams(-1,dp(24)))
             }
         }
 

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::remote::secure::Identity;
 
 mod admin;
@@ -39,6 +39,10 @@ const POLL_FAILURES: u32 = 8;
 /// The avatar is kept as a square of this many pixels.
 const AVATAR_PX: u32 = 96;
 const AVATAR_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// The picture sent to the platform is at most this many bytes (the platform refuses more).
+const AVATAR_UPLOAD_MAX: usize = 100 * 1024;
+/// The longest account name, in characters.
+pub const USER_NAME_MAX: usize = 15;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct User {
@@ -49,6 +53,9 @@ pub struct User {
     pub display_name: String,
     #[serde(default)]
     pub avatar_url: Option<String>,
+    /// The picture the account came with can be put back.
+    #[serde(default)]
+    pub avatar_resettable: bool,
     /// Third-party sign-ins linked to the account (`github`, `google`).
     #[serde(default)]
     pub providers: Vec<String>,
@@ -550,6 +557,46 @@ impl Account {
         });
     }
 
+    /// Gives the account another name (1 to `USER_NAME_MAX` characters) and tells the platform.
+    pub fn set_display_name(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > USER_NAME_MAX {
+            self.error = Some(trf("The name must be 1 to {} characters", &[&USER_NAME_MAX.to_string()]).to_string());
+            return;
+        }
+        if self.user().is_some_and(|u| u.display_name == name) {
+            return;
+        }
+        self.update_phone("PATCH", "/api/me".into(), Some(json!({ "display_name": name })));
+    }
+
+    /// Makes the picture in this file the account's picture: cut to a square, sent to the platform, shown here
+    /// once it is accepted (the platform gives it an address everyone in a team can fetch it from).
+    pub fn set_avatar_file(&mut self, file: PathBuf) {
+        if self.phone_busy || !self.is_signed_in() {
+            return;
+        }
+        self.error = None;
+        self.phone_busy = true;
+        let (net, token) = (self.net.clone(), self.saved.token.clone());
+        std::thread::spawn(move || {
+            let result = prepare_avatar(&file).and_then(|png| {
+                let body = json!({ "data": base64_of(&png) });
+                match request(&net.base, "PUT", "/api/me/avatar", Some(&token), Some(&body)) {
+                    Ok(r) if r.status == 200 => serde_json::from_value::<User>(r.body["user"].clone()).map_err(|_| tr("The platform sent an answer this version does not understand").to_string()),
+                    Ok(r) => Err(api_error(&r)),
+                    Err(message) => Err(message),
+                }
+            });
+            net.send(Msg::Profile { token, result });
+        });
+    }
+
+    /// Puts back the picture the account came with (from GitHub or Google, kept by the platform).
+    pub fn reset_avatar(&mut self) {
+        self.update_phone("DELETE", "/api/me/avatar".into(), None);
+    }
+
     /// Takes GitHub or Google off the account (not when it is the only way to sign in: the platform refuses).
     pub fn remove_provider(&mut self, provider: Provider) {
         self.update_phone("DELETE", format!("/api/me/identities/{}", provider.id()), None);
@@ -780,9 +827,13 @@ impl Account {
                     self.phone_busy = false;
                     match result {
                         Ok(user) => {
+                            let new_picture = self.saved.user.as_ref().map(|u| &u.avatar_url) != Some(&user.avatar_url);
                             self.saved.user = Some(user);
                             self.code = None;
                             self.save();
+                            if new_picture {
+                                self.load_avatar();
+                            }
                         }
                         Err(message) => self.error = Some(message),
                     }
@@ -1204,6 +1255,42 @@ fn download(url: &str) -> Option<Vec<u8>> {
     response.body_mut().with_config().limit(AVATAR_MAX_BYTES).read_to_vec().ok()
 }
 
+fn base64_of(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    STANDARD.encode(bytes)
+}
+
+/// The picture in a file as a square JPEG of at most `AVATAR_UPLOAD_MAX` bytes, cut from its middle: made smaller
+/// (in size, then in quality) until it fits.
+fn prepare_avatar(file: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(file).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > AVATAR_MAX_BYTES {
+        return Err(tr("Pick a picture of at most 5 MB").to_string());
+    }
+    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+    let image = image::load_from_memory(&bytes).map_err(|_| tr("This is not a picture this app can read").to_string())?;
+    for side in [256u32, 192, 128] {
+        let square = image.resize_to_fill(side, side, image::imageops::FilterType::Lanczos3).to_rgba8();
+        // a JPEG has no transparency: what is clear shows white
+        let mut flat = image::RgbImage::new(side, side);
+        for (x, y, px) in square.enumerate_pixels() {
+            let a = u32::from(px[3]);
+            let mix = |c: u8| ((u32::from(c) * a + 255 * (255 - a)) / 255) as u8;
+            flat.put_pixel(x, y, image::Rgb([mix(px[0]), mix(px[1]), mix(px[2])]));
+        }
+        for quality in [88u8, 78, 68, 55, 40] {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+                .encode_image(&flat)
+                .map_err(|e| e.to_string())?;
+            if jpeg.len() <= AVATAR_UPLOAD_MAX {
+                return Ok(jpeg);
+            }
+        }
+    }
+    Err(tr("This picture cannot be made small enough").to_string())
+}
+
 /// A square, `AVATAR_PX` on a side: the picture cut from its middle.
 fn decode_avatar(bytes: &[u8]) -> Option<Avatar> {
     let image = image::load_from_memory(bytes).ok()?;
@@ -1216,7 +1303,7 @@ impl Account {
     /// A signed-in account without any network (interface tests).
     pub(crate) fn pretend_signed_in(&mut self, name: &str, avatar: Option<Avatar>) {
         self.saved.token = "v9p_test".into();
-        self.saved.user = Some(User { id: 1, email: Some("me@example.com".into()), display_name: name.into(), avatar_url: None, providers: vec!["github".into()], phone: None, role: "user".into(), allowed_efforts: Vec::new() });
+        self.saved.user = Some(User { id: 1, email: Some("me@example.com".into()), display_name: name.into(), avatar_url: None, avatar_resettable: false, providers: vec!["github".into()], phone: None, role: "user".into(), allowed_efforts: Vec::new() });
         self.avatar = avatar.map(Arc::new);
         self.avatar_gen += 1;
     }
@@ -1234,6 +1321,10 @@ impl Account {
     }
 
     /// The account signs in with this (masked) phone number (interface tests).
+    pub(crate) fn pretend_presets(&mut self, list: Vec<Preset>) {
+        self.on_presets(list);
+    }
+
     pub(crate) fn pretend_phone(&mut self, masked: &str) {
         if let Some(user) = self.saved.user.as_mut() {
             user.phone = Some(masked.into());
@@ -1255,10 +1346,6 @@ impl Account {
         self.saved.device_id = this_device.into();
         self.link_online = online;
         self.devices = devices;
-    }
-
-    pub(crate) fn pretend_presets(&mut self, list: Vec<Preset>) {
-        self.on_presets(list);
     }
 }
 
