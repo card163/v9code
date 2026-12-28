@@ -1259,7 +1259,10 @@ impl App {
         }
         for chat in due {
             self.cli.waiting.remove(&chat);
-            let (before, new) = crate::cli_store::chat_batch(&chat, 10, 60);
+            // a group in which the user was @ mentioned hands over what came after that @, with ten messages before it as context;
+            // the talk from before (which nobody was told about) is not dumped on the bot
+            let since = if self.cli.engaged.contains(&chat) { crate::cli_store::follow_since(&chat) } else { 0 };
+            let (before, new) = crate::cli_store::chat_batch(&chat, 10, 60, since);
             if new.is_empty() {
                 continue;
             }

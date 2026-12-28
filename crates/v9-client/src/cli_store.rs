@@ -64,7 +64,7 @@ fn open() -> rusqlite::Result<Connection> {
             UNIQUE(source, event_id)
         );
         CREATE INDEX IF NOT EXISTS cli_messages_time ON cli_messages(time DESC);
-        CREATE TABLE IF NOT EXISTS cli_follows (chat_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS cli_follows (chat_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL, since INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS cli_assignments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             chat_id TEXT NOT NULL,
@@ -85,6 +85,7 @@ fn open() -> rusqlite::Result<Connection> {
     let _ = c.execute("ALTER TABLE cli_messages ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''", []);
     let _ = c.execute("ALTER TABLE cli_messages ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE cli_messages ADD COLUMN direct INTEGER NOT NULL DEFAULT 0", []);
+    let _ = c.execute("ALTER TABLE cli_follows ADD COLUMN since INTEGER NOT NULL DEFAULT 0", []);
     if let Ok(mut ready) = READY.lock() {
         ready.push(p);
     }
@@ -256,12 +257,18 @@ pub fn pending(source: &str, limit: usize) -> Vec<Incoming> {
     rows
 }
 
-/// What the conversation said lately, oldest first: the messages nobody was told about, and up to `context` before them.
-pub fn chat_batch(chat_id: &str, context: usize, max_new: usize) -> (Vec<Incoming>, Vec<Incoming>) {
+/// Since when a group is followed (the time of the @ that began it), or 0 when it is not.
+pub fn follow_since(chat_id: &str) -> i64 {
+    open().ok().and_then(|c| c.query_row("SELECT since FROM cli_follows WHERE chat_id = ?1", params![chat_id], |r| r.get(0)).ok()).unwrap_or(0)
+}
+
+/// What the conversation said lately, oldest first: the messages nobody was told about that came at or after `since`
+/// (0: all of them), and up to `context` messages before them, told or not.
+pub fn chat_batch(chat_id: &str, context: usize, max_new: usize, since: i64) -> (Vec<Incoming>, Vec<Incoming>) {
     let rows: Vec<Incoming> = recent("dingtalk", 2000).into_iter().filter(|m| m.chat_id == chat_id).collect();
-    let mut new: Vec<Incoming> = rows.iter().filter(|m| !m.notified).take(max_new).cloned().collect();
+    let mut new: Vec<Incoming> = rows.iter().filter(|m| !m.notified && m.time >= since).take(max_new).cloned().collect();
     let oldest = new.last().map(|m| (m.time, m.id));
-    let mut before: Vec<Incoming> = rows.into_iter().filter(|m| m.notified && oldest.is_none_or(|o| (m.time, m.id) < o)).take(context).collect();
+    let mut before: Vec<Incoming> = rows.into_iter().filter(|m| oldest.is_none_or(|o| (m.time, m.id) < o) && (m.notified || m.time < since)).take(context).collect();
     new.reverse();
     before.reverse();
     (before, new)
@@ -269,7 +276,7 @@ pub fn chat_batch(chat_id: &str, context: usize, max_new: usize) -> (Vec<Incomin
 
 pub fn follow(chat_id: &str, title: &str, at: i64) {
     if let Ok(c) = open() {
-        let _ = c.execute("INSERT INTO cli_follows (chat_id, title, last_at) VALUES (?1,?2,?3) ON CONFLICT(chat_id) DO UPDATE SET last_at = excluded.last_at", params![chat_id, title, at]);
+        let _ = c.execute("INSERT INTO cli_follows (chat_id, title, last_at, since) VALUES (?1,?2,?3,?3) ON CONFLICT(chat_id) DO UPDATE SET last_at = excluded.last_at", params![chat_id, title, at]);
     }
 }
 
@@ -440,9 +447,12 @@ pub fn parse_pickables(v: &serde_json::Value, groups: bool) -> Vec<Pickable> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The tests point the store at files of their own through the environment: one at a time.
+    static DB: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn assignments_are_kept_and_closed() {
+        let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("v9-assign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("V9_CLIENT_DB", dir.join("c.db"));
@@ -500,11 +510,33 @@ mod tests {
 
     #[test]
     fn the_choice_survives_a_restart() {
+        let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("v9-scope-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("V9_CLIENT_DB", dir.join("s.db"));
         let scope = Scope { groups_only: true, people_only: true, groups: vec![("cidA".into(), "Bugs".into())], people: vec![("李森".into(), String::new())] };
         scope.save();
         assert_eq!(Scope::load(), scope);
+    }
+
+    #[test]
+    fn a_group_hands_over_what_came_after_the_at_with_a_little_before() {
+        let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("v9-since-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("V9_CLIENT_DB", dir.join("b.db"));
+        let m = |n: i64, mentioned: bool| Incoming { source: "dingtalk".into(), event_id: format!("e{n}"), sender: "A".into(), chat_id: "cidB".into(), mentioned, content: format!("m{n}"), time: n, ..Default::default() };
+        for n in 1..=15 {
+            insert(&m(n, n == 12));
+        }
+        follow("cidB", "G", 12);
+        assert_eq!(follow_since("cidB"), 12);
+        follow("cidB", "G", 20); // a later @ does not move the start
+        assert_eq!(follow_since("cidB"), 12);
+        let (before, new) = chat_batch("cidB", 10, 60, follow_since("cidB"));
+        assert_eq!(new.iter().map(|x| x.time).collect::<Vec<_>>(), vec![12, 13, 14, 15]);
+        assert_eq!(before.iter().map(|x| x.time).collect::<Vec<_>>(), (2..=11).collect::<Vec<_>>());
+        // without a start (private chats): everything not told yet
+        assert_eq!(chat_batch("cidB", 10, 60, 0).1.len(), 15);
     }
 }
