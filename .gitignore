@@ -6,3 +6,6 @@ target/
 /docs/*.p12
 /docs/*.cer
 /docs/*.certSigningRequest
+
+# downloaded files (chat attachments and the like)
+/downloads/
