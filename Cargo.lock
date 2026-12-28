@@ -5410,7 +5410,7 @@ dependencies = [
 
 [[package]]
 name = "v9-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -5463,7 +5463,7 @@ dependencies = [
 
 [[package]]
 name = "v9-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "serde",
@@ -5474,7 +5474,7 @@ dependencies = [
 
 [[package]]
 name = "v9-doc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "roxmltree",
  "tempfile",
@@ -5484,7 +5484,7 @@ dependencies = [
 
 [[package]]
 name = "v9-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
