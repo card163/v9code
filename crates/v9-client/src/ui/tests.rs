@@ -3994,3 +3994,28 @@ fn the_answer_waits_while_what_the_bot_started_is_still_out_and_failures_go_to_t
     app.finish_bot_turn(&mine, End::Stopped);
     assert_eq!(app.state.thread(&source).unwrap().items.len(), before);
 }
+
+#[test]
+fn platform_connections_come_with_their_address_and_token_and_are_connected_to_directly() {
+    use crate::account::Preset;
+    let (mut app, _, _, _) = account_app();
+    app.account.pretend_signed_in("Jack", None);
+    app.account.pretend_platform("https://platform.example");
+    // one that an earlier version made: through the platform's relay, with this sign-in's token
+    app.state.connections.push(crate::model::Connection { id: "old".into(), name: "Codex".into(), address: "wss://platform.example/ws/preset/7".into(), token: "v9p_signin".into(), agent: String::new(), preset: Some(7) });
+    app.state.connections.push(crate::model::Connection { id: "mine".into(), name: "Mine".into(), address: "10.0.0.5:9765".into(), token: "mine-token".into(), agent: String::new(), preset: None });
+    app.state.connections.push(crate::model::Connection { id: "gone".into(), name: "Taken away".into(), address: "x:1".into(), token: "t".into(), agent: String::new(), preset: Some(9) });
+
+    app.account.pretend_presets(vec![Preset { id: 7, name: "Codex".into(), agent: "Codex".into(), address: "47.84.90.121:9765".into(), token: "proxy-secret".into() }]);
+    app.sync_presets();
+    let codex = app.state.connections.iter().find(|c| c.id == "old").unwrap();
+    assert_eq!((codex.address.as_str(), codex.token.as_str(), codex.agent.as_str()), ("47.84.90.121:9765", "proxy-secret", "Codex"), "the proxy itself, not the relay");
+    assert!(app.state.connections.iter().any(|c| c.id == "mine" && c.token == "mine-token"), "the user's own are left alone");
+    assert!(!app.state.connections.iter().any(|c| c.id == "gone"), "one the platform no longer gives is removed");
+
+    // a platform that does not send addresses (not updated) keeps the relay working
+    let old_platform = Preset { id: 7, name: "Codex".into(), agent: String::new(), address: String::new(), token: String::new() };
+    let (address, token) = app.account.endpoint(&old_platform).unwrap();
+    assert_eq!(address, "wss://platform.example/ws/preset/7");
+    assert_eq!(token, app.account.relay(7).unwrap().1);
+}

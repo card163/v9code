@@ -27,6 +27,10 @@ pub struct Incoming {
 }
 
 pub fn path() -> PathBuf {
+    // the file `main` named for the whole program (the connections are in it too); without that, as before
+    if let Some(chosen) = crate::store::database() {
+        return chosen.to_path_buf();
+    }
     std::env::var_os("V9_CLIENT_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".v9").join("client.db"))

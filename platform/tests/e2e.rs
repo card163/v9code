@@ -1188,11 +1188,16 @@ async fn users_reach_platform_connections_only_through_the_platform_and_never_se
     assert!(s.ws(&format!("/ws/preset/{id}"), &user).await.is_err(), "not given: not reachable");
     assert_eq!(s.send(reqwest::Method::PATCH, &format!("/api/admin/users/{uid}"), &admin, json!({ "presets": [id] })).await.0, 200);
 
-    // what a user is told: a name, no address, no token
+    // what a user is given: the whole connection, which the client keeps and connects with directly
     let (code, list) = s.get("/api/presets", &user).await;
     assert_eq!(code, 200);
     assert_eq!(list["presets"][0]["name"], "Shared");
-    assert!(!list.to_string().contains("proxy-secret-token") && !list.to_string().contains(&proxy), "{list}");
+    assert_eq!(list["presets"][0]["address"], proxy.as_str(), "{list}");
+    assert_eq!(list["presets"][0]["token"], "proxy-secret-token", "{list}");
+    // and only a user who was given it: another user's list has nothing of it
+    let (_, stranger, _, _) = signup(&s, "Stranger").await;
+    let (_, theirs) = s.get("/api/presets", &stranger).await;
+    assert!(!theirs.to_string().contains("proxy-secret-token") && !theirs.to_string().contains(&proxy), "{theirs}");
     // not even the administrator is given the token back
     let (_, admin_list) = s.get("/api/admin/presets", &admin).await;
     assert!(!admin_list.to_string().contains("proxy-secret-token"), "{admin_list}");

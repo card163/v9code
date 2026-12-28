@@ -348,7 +348,7 @@ fn zh(text: &str) -> Option<&'static str> {
         "The proxy's default agent" => "代理的默认智能体",
         "Add connection" => "添加连接",
         "Provided by the platform" => "平台提供",
-        "Ready to use: pick one to add it. Its address cannot be seen or changed." => "可直接使用:选择后添加。其地址不可查看,也不能修改。",
+        "Ready to use: pick one to add it. The platform keeps it up to date." => "可直接使用：选择一个添加即可，之后由平台保持更新。",
         "Projects" => "项目",
         "A project is a directory on the machine the agent runs on." => "项目是智能体所在机器上的一个目录。",
         "Add a project" => "添加项目",

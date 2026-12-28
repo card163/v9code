@@ -69,14 +69,14 @@ impl App {
         let mut gone = Vec::new();
         for c in self.state.connections.iter_mut().filter(|c| c.is_preset()) {
             let found = list.iter().find(|p| Some(p.id) == c.preset);
-            let Some((address, token)) = c.preset.and_then(|id| self.account.relay(id)).filter(|_| found.is_some()) else {
+            let Some((address, token)) = found.and_then(|p| self.account.endpoint(p)) else {
                 if found.is_none() {
                     gone.push(c.id.clone());
                 }
                 continue;
             };
             let p = found.unwrap();
-            // the address is the platform's relay and the token this sign-in's own: nothing of the proxy
+            // what the platform says now: a changed address or token, a new name or agent
             if c.name != p.name || c.address != address || c.token != token || c.agent != p.agent {
                 c.name = p.name.clone();
                 c.address = address;
@@ -100,7 +100,7 @@ impl App {
         ui.add_space(18.0);
         ui.label(RichText::new(tr("Provided by the platform")).size(14.0).bold());
         ui.add_space(3.0);
-        ui.label(RichText::new(tr("Ready to use: pick one to add it. Its address cannot be seen or changed.")).small().color(p.weak));
+        ui.label(RichText::new(tr("Ready to use: pick one to add it. The platform keeps it up to date.")).small().color(p.weak));
         ui.add_space(8.0);
         let mut add = None;
         for o in &offered {
@@ -126,7 +126,7 @@ impl App {
             });
         }
         if let Some(o) = add {
-            if let Some((address, token)) = self.account.relay(o.id) {
+            if let Some((address, token)) = self.account.endpoint(&o) {
                 self.state.connections.push(Connection { id: new_id(), name: o.name, address, token, agent: o.agent, preset: Some(o.id) });
                 self.dirty = true;
             }

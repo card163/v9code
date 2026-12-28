@@ -136,6 +136,7 @@ pub struct State {
     pub window_size: Option<[f32; 2]>,
     #[serde(default)]
     pub window_maximized: bool,
+    #[serde(serialize_with = "crate::store::serialize_connections")]
     pub connections: Vec<Connection>,
     pub projects: Vec<Project>,
     #[serde(serialize_with = "serialize_threads")]

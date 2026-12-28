@@ -38,6 +38,8 @@ fn main() -> eframe::Result<()> {
         eprintln!("Could not launch V9 Code.app, continuing directly: {err}");
     }
     let path = std::env::var_os("V9_STATE").map(std::path::PathBuf::from).unwrap_or_else(store::default_path);
+    // one SQLite file for what the program keeps in a database (connections, CLI monitors), named here for both
+    store::use_database(store::choose_database(std::env::var_os("V9_CLIENT_DB"), &path));
     let state = store::load(&path);
     let size = state.window_size.unwrap_or([1100.0, 760.0]);
     let mut viewport = eframe::egui::ViewportBuilder::default()

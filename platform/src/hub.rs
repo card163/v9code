@@ -165,6 +165,9 @@ struct DeviceConn {
     cancel: CancellationToken,
 }
 
+/// Per user, the platform-relayed connections that are open (by slot id), each with the token that ends it.
+type PresetRelays = HashMap<u64, HashMap<u64, (u64, CancellationToken)>>;
+
 #[derive(Default)]
 pub struct Hub {
     devices: Mutex<HashMap<String, DeviceConn>>,
@@ -172,7 +175,7 @@ pub struct Hub {
     next_conn: AtomicU64,
     /// Open connections to platform proxies, by user.
     /// user -> relay id -> (the platform connection it carries, how to cut it)
-    preset_relays: Mutex<HashMap<u64, HashMap<u64, (u64, CancellationToken)>>>,
+    preset_relays: Mutex<PresetRelays>,
 }
 
 impl Hub {

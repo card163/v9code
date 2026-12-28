@@ -8,6 +8,7 @@ pub mod attach;
 pub mod check;
 pub mod code;
 pub mod complete;
+pub mod conn_store;
 pub mod devices;
 pub mod fingerprint;
 pub mod diffview;

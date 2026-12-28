@@ -25,13 +25,16 @@ struct PresetRow {
     enabled: bool,
 }
 
-/// What a signed-in user is given: which connections exist. Never the address or the token: the client
-/// connects through `/ws/preset/{id}` and the platform adds the token.
+/// What a signed-in user is given: the connection itself, address and token included. The client keeps it
+/// in its own database and connects to the proxy directly, not through the platform. (`/ws/preset/{id}` still
+/// relays for clients that have not been updated.)
 #[derive(Serialize)]
 struct PresetForUser {
     id: u64,
     name: String,
     agent: String,
+    address: String,
+    token: String,
 }
 
 /// The connections an administrator gave this user, and that are switched on.
@@ -43,7 +46,7 @@ pub async fn presets_for_user(State(st): State<AppState>, Auth(ctx): Auth) -> Ap
     .bind(ctx.user_id)
     .fetch_all(&st.db)
     .await?;
-    let list: Vec<PresetForUser> = rows.into_iter().map(|r| PresetForUser { id: r.id, name: r.name, agent: r.agent }).collect();
+    let list: Vec<PresetForUser> = rows.into_iter().map(|r| PresetForUser { id: r.id, name: r.name, agent: r.agent, address: r.address, token: r.token }).collect();
     Ok(Json(json!({ "presets": list })))
 }
 

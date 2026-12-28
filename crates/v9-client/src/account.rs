@@ -1256,6 +1256,10 @@ impl Account {
         self.link_online = online;
         self.devices = devices;
     }
+
+    pub(crate) fn pretend_presets(&mut self, list: Vec<Preset>) {
+        self.on_presets(list);
+    }
 }
 
 #[cfg(test)]
