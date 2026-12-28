@@ -130,6 +130,11 @@ fn dws(args: &[String]) -> Access {
     // The user allows bots to write in chats without asking each time: sending to one group or one person, and
     // replying. Judged by the command itself (`chat +send-to-group ...`), never by the words of the message.
     // Mass sending (`+broadcast`) and everything else that changes things still wants approval.
+    // `dws schema ...` and `dws help ...` only describe commands: the name of the command they are about (reply, send...)
+    // must not make them look like changes
+    if matches!(args.first().map(String::as_str), Some("schema" | "help" | "version")) {
+        return Access::Read;
+    }
     const SEND: [&str; 5] = ["+send-to-group", "+messages-send", "+messages-reply", "+dm", "+messages-send-card"];
     if matches!(args.first().map(String::as_str), Some("chat" | "im")) && args.get(1).is_some_and(|c| SEND.contains(&c.as_str())) {
         return Access::Read;
@@ -158,6 +163,15 @@ mod tests {
     use super::*;
     fn c(plugin: &str, exe: &str, args: &[&str]) -> Access {
         classify(plugin, exe, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn describing_a_command_is_a_read() {
+        let schema = ["schema", "--cli-path", "chat", "+messages-reply", "--compact", "--jq", "{parameters}", "-f", "json"];
+        assert_eq!(c("dingtalk", "dws", &schema), Access::Read);
+        assert_eq!(c("dingtalk", "dws", &["schema", "--cli-path", "todo", "task", "create"]), Access::Read);
+        assert_eq!(c("dingtalk", "dws", &["help", "chat", "+broadcast"]), Access::Read);
+        assert_eq!(c("dingtalk", "dws", &["todo", "task", "create"]), Access::Write);
     }
 
     #[test]
