@@ -783,8 +783,13 @@ impl eframe::App for App {
         self.activity_bar(ui);
         self.layout_rules(ui.ctx());
         if self.cli.open {
+            let t = std::time::Instant::now();
             self.cli_sidebar(ui);
+            let side = t.elapsed();
             self.cli_panel(ui);
+            if std::env::var_os("V9_PROFILE").is_some() && t.elapsed() > Duration::from_millis(30) {
+                eprintln!("[profile] cli sidebar {side:?}, whole {:?}", t.elapsed());
+            }
         } else if self.settings_open {
             self.bot_editor = None;
             self.settings_sidebar(ui);

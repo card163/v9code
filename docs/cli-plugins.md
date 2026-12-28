@@ -47,7 +47,7 @@ Agent 工作区工具 `cli` 接受 `{ "args": ["list"] }`，其他操作沿用�
 规则在 `crates/v9-core/src/cli_policy.rs`。命令分三级：只读（直接执行）、会修改（需授权）、高风险（需授权，授权 2 分钟内有效，如 `v8ctl exec/rm/service`、Telegram 删除/踢人）。不认识的程序一律按“会修改”处理。
 
 - 用户自己在界面或 `v9-cli` 里执行的命令不受限制；围栏针对 Agent（`cli` 工具）和无人值守的计划任务。
-- Agent 执行会修改的命令时不会真正运行，而是生成授权请求（`approvals`），界面通知用户；用户“允许一次”后，Agent 再执行完全相同的命令才会运行，且只能用一次（10 分钟内，高风险 2 分钟）。拒绝后该命令不能重试。
+- Agent 执行会修改的命令时不会真正运行，而是生成授权请求（`approvals`），界面通知用户；用户“允许一次”后，Agent 再执行完全相同的命令才会运行，且只能用一次（10 分钟内，高风险 2 分钟）。拒绝后该命令不能重试。例外：用户已放行钉钉里的单发消息（`chat +send-to-group`、`+messages-send`、`+messages-reply`、`+dm`、`+messages-send-card`），这些按读操作处理、不需审批；群发（`+broadcast`）和其他修改仍需审批。放行只看命令本身，不看消息内容。
 - Agent 不能执行 `register`、`enable`、`disable`、`remove`、`approve`、`deny`、`authorize`。
 - 计划任务如果会修改，创建时必须由用户勾选授权（`v9-cli authorize <task>`），否则执行时被拦下，`last_exit` 为 -2。
 - 围栏只管 `cli` 工具；Agent 用自己的终端绕过它，由用户的权限模式管。

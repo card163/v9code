@@ -65,6 +65,24 @@ impl Watcher {
                         if let Some(out) = out {
                             for line in BufReader::new(out).lines().map_while(Result::ok) {
                                 if let Some(mut m) = crate::cli_store::parse_dingtalk(&line) {
+                                    // read at each message, so a change of the choice counts at once
+                                    let scope = cli_store::Scope::load();
+                                    if !scope.allows(&m) {
+                                        continue;
+                                    }
+                                    // the streams of single groups do not tell who is @ mentioned, and a name typed as plain text
+                                    // is no mention for DingTalk either: the user's own name after an @ counts
+                                    if !m.direct && !m.mentioned {
+                                        if let Some(me) = cli_store::get_setting("dingtalk.me_name").filter(|n| !n.is_empty()) {
+                                            m.mentioned = m.content.contains(&format!("@{me}"));
+                                        }
+                                    }
+                                    // a group's own stream does not carry its title: the name the user ticked stands in
+                                    if !m.direct && (m.conversation.is_empty() || m.conversation == m.chat_id) {
+                                        if let Some((_, name)) = scope.groups.iter().find(|(id, _)| *id == m.chat_id) {
+                                            m.conversation = name.clone();
+                                        }
+                                    }
                                     if let Some(id) = cli_store::insert(&m) {
                                         m.id = id;
                                         if tx.send(m).is_err() {
@@ -91,8 +109,15 @@ impl Watcher {
         });
         Self { stop, child, status, parts: Vec::new() }
     }
+    /// Nothing to listen to for now (the groups come as streams of their own).
+    fn idle() -> Self {
+        Self { stop: Arc::new(AtomicBool::new(true)), child: Default::default(), status: Arc::new(Mutex::new("Listening".into())), parts: Vec::new() }
+    }
     /// One stream per kind.
     fn start_kinds(executable: String, kinds: &[String], tx: mpsc::Sender<Incoming>) -> Self {
+        if kinds.is_empty() {
+            return Self::idle();
+        }
         let mut all: Vec<Watcher> = kinds.iter().map(|k| Watcher::start(executable.clone(), vec!["--kind".into(), k.clone()], tx.clone())).collect();
         let mut first = all.remove(0);
         first.parts = all;
@@ -172,6 +197,12 @@ pub struct Manager {
     pub watch_kind: String,
     /// The bot told about each message (its id).
     pub watch_bot: String,
+    /// Groups where the user was @ mentioned (and that were not quiet for a day): everything said there goes to the bot.
+    pub engaged: std::collections::HashSet<String>,
+    /// The groups and people the user ticked to watch.
+    pub scope: cli_store::Scope,
+    /// The dialog to choose people by organisation or role.
+    pub contacts: Option<crate::contact_picker::ContactPicker>,
     pub messages: Vec<Incoming>,
     pub people: Vec<cli_store::Person>,
     pub message_count: i64,
@@ -269,6 +300,9 @@ impl Default for Manager {
             last_reminder_check: None,
             quiet_secs: cli_store::get_setting("dingtalk.quiet").and_then(|v| v.parse().ok()).unwrap_or(60),
             watch_kind: cli_store::get_setting("dingtalk.kind").unwrap_or_else(|| "all-direct,at-me".into()),
+            scope: cli_store::Scope::load(),
+            engaged: cli_store::follows().into_iter().map(|f| f.0).collect(),
+            contacts: None,
             watch_bot: cli_store::get_setting("dingtalk.bot").unwrap_or_default(),
             messages: Vec::new(),
             people: cli_store::people(),
@@ -308,9 +342,13 @@ impl Manager {
         }
         let mut got = false;
         while let Ok(m) = self.incoming.try_recv() {
-            if self.follow_groups && self.watch_kind.split(',').any(|k| k == "at-me") && m.mentioned && !m.direct && !m.chat_id.is_empty() {
+            if self.follow_groups && m.mentioned && !m.direct && !m.chat_id.is_empty() {
+                // from the first @ on, the group is "engaged": all that is said there goes to the bot in batches
                 cli_store::follow(&m.chat_id, &m.conversation, m.time);
-                self.follow_chat(&m.chat_id);
+                self.engaged.insert(m.chat_id.clone());
+                if !self.scope.groups_only && self.watch_kind.split(',').any(|k| k == "at-me") {
+                    self.follow_chat(&m.chat_id);
+                }
             } else if !m.chat_id.is_empty() {
                 cli_store::touch_follow(&m.chat_id, m.time);
             }
@@ -320,7 +358,24 @@ impl Manager {
             self.fresh.push(m);
             got = true;
         }
-        if self.watch.is_some() && self.follow_groups && self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+        if let Some(c) = self.contacts.as_mut() {
+            c.poll();
+        }
+        if self.watch.is_some() && self.scope.groups_only && self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            let chats: Vec<String> = self.scope.groups.iter().map(|g| g.0.clone()).collect();
+            for chat in &chats {
+                self.follow_chat(chat);
+            }
+            self.following.retain(|c, _| chats.contains(c));
+            // an engaged group that was quiet for a day is let go
+            let now = chrono::Local::now().timestamp_millis();
+            let open = cli_store::open_chats();
+            for (chat, _, last) in cli_store::follows() {
+                if now - last > 24 * 3600 * 1000 && !open.contains(&chat) {
+                    cli_store::unfollow(&chat);
+                }
+            }
+        } else if self.watch.is_some() && self.follow_groups && self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
             // conversations that went quiet for a day are let go; the others are (re)connected
             let now = chrono::Local::now().timestamp_millis();
             let open = cli_store::open_chats();
@@ -337,6 +392,7 @@ impl Manager {
             self.following.retain(|c, _| live.contains(c));
         }
         if got || self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            self.engaged = cli_store::follows().into_iter().map(|f| f.0).collect();
             self.messages = cli_store::recent("dingtalk", 50);
             self.message_count = cli_store::count("dingtalk");
             self.assignments = cli_store::assignments(None, false);
@@ -356,15 +412,47 @@ impl Manager {
     pub fn start_watch(&mut self) {
         match self.dingtalk_executable() {
             Some(exe) => {
-                let kinds: Vec<String> = self.watch_kind.split(',').filter(|k| !k.is_empty()).map(str::to_owned).collect();
-                if kinds.is_empty() {
+                let mut kinds: Vec<String> = self.watch_kind.split(',').filter(|k| !k.is_empty()).map(str::to_owned).collect();
+                if self.scope.groups_only {
+                    // the ticked groups have streams of their own, which carry everything said there; "@ me" stays,
+                    // because only it tells the app that someone wants an answer (the other streams would be thrown away)
+                    kinds.retain(|k| k != "all-group");
+                }
+                if kinds.is_empty() && !(self.scope.groups_only && !self.scope.groups.is_empty()) {
                     self.error = "Choose what to listen to".into();
                     return;
                 }
+                // the user's own name in DingTalk, to know when it is written after an @
+                let exe_me = exe.clone();
+                std::thread::spawn(move || {
+                    let out = Command::new(exe_me).args(["contact", "user", "get-self", "-f", "json", "--yes"]).stdin(Stdio::null()).output();
+                    if let Ok(out) = out {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                            if let Some(name) = v["result"][0]["orgEmployeeModel"]["orgUserName"].as_str().filter(|n| !n.is_empty()) {
+                                cli_store::set_setting("dingtalk.me_name", name);
+                            }
+                        }
+                    }
+                });
                 self.watch = Some(Watcher::start_kinds(exe, &kinds, self.incoming_tx.clone()));
                 cli_store::set_setting("dingtalk.watch", "1");
             }
             None => self.error = "The DingTalk plugin is not registered or disabled".into(),
+        }
+    }
+    /// Opens the dialog to choose groups or people.
+    pub fn open_contacts(&mut self, groups: bool) {
+        match self.dingtalk_executable() {
+            Some(exe) => self.contacts = Some(crate::contact_picker::ContactPicker::new(exe, groups, if groups { self.scope.groups.clone() } else { self.scope.people.clone() })),
+            None => self.error = "The DingTalk plugin is not registered or disabled".into(),
+        }
+    }
+    /// Saves the choice and puts it to work (the streams of the groups change).
+    pub fn save_scope(&mut self) {
+        self.scope.save();
+        if self.watch.is_some() {
+            self.stop_watch();
+            self.start_watch();
         }
     }
     fn follow_chat(&mut self, chat: &str) {

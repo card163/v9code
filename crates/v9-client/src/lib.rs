@@ -46,3 +46,4 @@ pub mod ui;
 pub mod cli_install;
 pub mod cli_manager;
 pub mod cli_store;
+pub mod contact_picker;

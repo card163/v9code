@@ -127,6 +127,13 @@ fn dws(args: &[String]) -> Access {
     const READ: [&str; 20] = [
         "list", "get", "search", "query", "status", "info", "schema", "show", "read", "view", "help", "whoami", "messages", "members", "at-me", "download", "export", "find", "check", "version",
     ];
+    // The user allows bots to write in chats without asking each time: sending to one group or one person, and
+    // replying. Judged by the command itself (`chat +send-to-group ...`), never by the words of the message.
+    // Mass sending (`+broadcast`) and everything else that changes things still wants approval.
+    const SEND: [&str; 5] = ["+send-to-group", "+messages-send", "+messages-reply", "+dm", "+messages-send-card"];
+    if matches!(args.first().map(String::as_str), Some("chat" | "im")) && args.get(1).is_some_and(|c| SEND.contains(&c.as_str())) {
+        return Access::Read;
+    }
     let words: Vec<String> = args
         .iter()
         .filter(|a| !a.starts_with("--") && a.as_str() != "-y" && a.as_str() != "-f")
@@ -154,6 +161,18 @@ mod tests {
     }
 
     #[test]
+    fn dingtalk_messages_may_be_sent_without_asking() {
+        assert_eq!(c("dingtalk", "dws", &["chat", "+send-to-group", "--group", "技术群", "--content", "delete it"]), Access::Read);
+        assert_eq!(c("dingtalk", "dws", &["chat", "+messages-reply", "--content", "ok"]), Access::Read);
+        assert_eq!(c("dingtalk", "dws", &["chat", "+dm", "--user-query", "李森", "--content", "hi"]), Access::Read);
+        // not everything: mass sending, and changes of other kinds
+        assert_eq!(c("dingtalk", "dws", &["chat", "+broadcast", "--content", "hi"]), Access::Write);
+        assert_eq!(c("dingtalk", "dws", &["chat", "+chat-update", "--name", "x"]), Access::Write);
+        assert_eq!(c("dingtalk", "dws", &["contact", "+send-to-group"]), Access::Write);
+        assert_eq!(c("dingtalk", "dws", &["todo", "task", "create"]), Access::Write);
+    }
+
+    #[test]
     fn v8ctl_reads_and_writes() {
         assert_eq!(c("v8", "/x/v8ctl", &["-s", "web1", "docker", "ps"]), Access::Read);
         assert_eq!(c("v8", "v8ctl", &["servers"]), Access::Read);
@@ -171,7 +190,7 @@ mod tests {
         assert_eq!(c("dingtalk", "dws", &["chat", "+at-me"]), Access::Read);
         assert_eq!(c("dingtalk", "dws", &["auth", "status"]), Access::Read);
         assert_eq!(c("dingtalk", "dws", &["chat", "+chat-messages", "--group", "x"]), Access::Read);
-        assert_eq!(c("dingtalk", "dws", &["chat", "+dm", "--text", "hi"]), Access::Write);
+        assert_eq!(c("dingtalk", "dws", &["chat", "+broadcast", "--text", "hi"]), Access::Write);
         assert_eq!(c("dingtalk", "dws", &["todo", "task", "create"]), Access::Write);
         assert_eq!(c("dingtalk", "dws", &["calendar", "event", "list"]), Access::Read);
         assert_eq!(c("dingtalk", "dws", &["unknownthing"]), Access::Write);

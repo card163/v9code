@@ -36,13 +36,20 @@ pub fn path() -> PathBuf {
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".v9").join("client.db"))
 }
 
+/// The paths whose tables and columns have been made in this run: the UI asks the store many times a second, and
+/// making them again (three failing ALTERs among them) on each call made the page stutter.
+static READY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 fn open() -> rusqlite::Result<Connection> {
     let p = path();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let c = Connection::open(p)?;
+    let c = Connection::open(&p)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
+    if READY.lock().map(|r| r.contains(&p)).unwrap_or(false) {
+        return Ok(c);
+    }
     let _ = c.pragma_update(None, "journal_mode", "WAL");
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS cli_messages (
@@ -78,6 +85,9 @@ fn open() -> rusqlite::Result<Connection> {
     let _ = c.execute("ALTER TABLE cli_messages ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''", []);
     let _ = c.execute("ALTER TABLE cli_messages ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE cli_messages ADD COLUMN direct INTEGER NOT NULL DEFAULT 0", []);
+    if let Ok(mut ready) = READY.lock() {
+        ready.push(p);
+    }
     Ok(c)
 }
 
@@ -328,6 +338,105 @@ pub fn parse_dingtalk(line: &str) -> Option<Incoming> {
     Some(Incoming { id: 0, source: "dingtalk".into(), event_id, sender: if sender.is_empty() { pick("sender_open_dingtalk_id") } else { sender }, conversation, chat_id, mentioned, direct, content, time, notified: false })
 }
 
+/// What the DingTalk monitor keeps: everything, or only the groups and people the user ticked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scope {
+    /// Only the ticked groups (`groups`); other groups are ignored, @ mentions included.
+    pub groups_only: bool,
+    /// Only the ticked people (`people`) in private chats.
+    pub people_only: bool,
+    /// (conversation id, name)
+    pub groups: Vec<(String, String)>,
+    /// (name, other name the events may use)
+    pub people: Vec<(String, String)>,
+}
+impl Scope {
+    pub fn load() -> Self {
+        let pairs = |key: &str| -> Vec<(String, String)> {
+            get_setting(key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+        };
+        Self {
+            groups_only: get_setting("dingtalk.groups_only").as_deref() == Some("1"),
+            people_only: get_setting("dingtalk.people_only").as_deref() == Some("1"),
+            groups: pairs("dingtalk.groups"),
+            people: pairs("dingtalk.contacts"),
+        }
+    }
+    pub fn save(&self) {
+        set_setting("dingtalk.groups_only", if self.groups_only { "1" } else { "0" });
+        set_setting("dingtalk.people_only", if self.people_only { "1" } else { "0" });
+        set_setting("dingtalk.groups", &serde_json::to_string(&self.groups).unwrap_or_default());
+        set_setting("dingtalk.contacts", &serde_json::to_string(&self.people).unwrap_or_default());
+    }
+    /// Whether a message is within what the user chose to watch.
+    pub fn allows(&self, m: &Incoming) -> bool {
+        if m.direct {
+            !self.people_only || self.people.iter().any(|(a, b)| m.sender == *a || (!b.is_empty() && m.sender == *b))
+        } else {
+            !self.groups_only || self.groups.iter().any(|(id, _)| *id == m.chat_id)
+        }
+    }
+}
+
+/// An entry of the group or contact list the user picks from.
+#[derive(Clone, Debug, Default)]
+pub struct Pickable {
+    pub id: String,
+    pub name: String,
+    pub alias: String,
+    pub detail: String,
+}
+
+/// Reads the groups the user joined, or the contacts (friends, or a search among the colleagues), with the DingTalk CLI.
+/// This is the user's own read from the page; it changes nothing.
+pub fn load_pickables(executable: &str, groups: bool, query: &str) -> Result<Vec<Pickable>, String> {
+    let mut command = std::process::Command::new(executable);
+    if groups {
+        command.args(["chat", "+my-groups", "--page-all", "--limit", "200"]);
+    } else if query.trim().is_empty() {
+        command.args(["contact", "+friend-list", "--page-all", "--size", "100"]);
+    } else {
+        command.args(["contact", "user", "search", "--query", query.trim()]);
+    }
+    let out = command.args(["-f", "json", "--yes"]).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        if err.is_empty() { "The DingTalk CLI gave no list. Is it signed in?".to_string() } else { err.chars().take(200).collect() }
+    })?;
+    Ok(parse_pickables(&v, groups))
+}
+
+pub fn parse_pickables(v: &serde_json::Value, groups: bool) -> Vec<Pickable> {
+    let root = if v["data"].is_object() || v["data"].is_array() { &v["data"] } else { v };
+    let text = |o: &serde_json::Value, k: &str| o[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let list = if groups { &root["groups"] } else if root["friends"].is_array() { &root["friends"] } else { &root["result"] };
+    let mut out: Vec<Pickable> = list
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|o| {
+                    if groups {
+                        let id = text(o, "conversationId")?;
+                        let detail = o["memberCount"].as_i64().map(|n| n.to_string()).unwrap_or_default();
+                        Some(Pickable { name: text(o, "name").unwrap_or_else(|| id.clone()), id, alias: String::new(), detail })
+                    } else {
+                        let nick = text(o, "nick");
+                        let name = text(o, "name");
+                        let shown = name.clone().or_else(|| nick.clone())?;
+                        let alias = if nick.is_some() && nick != name { nick.clone().unwrap_or_default() } else { String::new() };
+                        let alias = if alias == shown { String::new() } else { alias };
+                        Some(Pickable { id: text(o, "openDingTalkId").unwrap_or_default(), name: shown, alias, detail: text(o, "title").unwrap_or_default() })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.dedup_by(|a, b| a.id == b.id && !a.id.is_empty());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +470,41 @@ mod tests {
         let d = parse_dingtalk(r#"{"type":"user_im_message_receive_o2o_all","sender":"b","content":"y","conversation_id":"cid8"}"#).unwrap();
         assert!(d.mentioned && d.direct);
         assert_eq!(c.chat_id, "cid9");
+    }
+
+    #[test]
+    fn scope_limits_what_is_kept() {
+        let mut scope = Scope::default();
+        let group = Incoming { chat_id: "cidA".into(), sender: "A".into(), ..Default::default() };
+        let direct = Incoming { direct: true, sender: "李森".into(), ..Default::default() };
+        assert!(scope.allows(&group) && scope.allows(&direct));
+        scope.groups_only = true;
+        scope.people_only = true;
+        assert!(!scope.allows(&group) && !scope.allows(&direct));
+        scope.groups.push(("cidA".into(), "Bugs".into()));
+        scope.people.push(("Lee".into(), "李森".into()));
+        assert!(scope.allows(&group) && scope.allows(&direct));
+    }
+
+    #[test]
+    fn lists_are_read_from_cli_output() {
+        let groups = serde_json::json!({"groups":[{"conversationId":"cid1","name":"Bugs","memberCount":9},{"name":"no id"}]});
+        let g = parse_pickables(&groups, true);
+        assert_eq!((g.len(), g[0].id.as_str(), g[0].detail.as_str()), (1, "cid1", "9"));
+        let people = serde_json::json!({"ok":true,"data":{"friends":[{"nick":"李森","openDingTalkId":"D1"}]}});
+        assert_eq!(parse_pickables(&people, false)[0].name, "李森");
+        let found = serde_json::json!({"result":[{"name":"李新军","nick":"Lee","openDingTalkId":"D2","title":"Director"}]});
+        let f = parse_pickables(&found, false);
+        assert_eq!((f[0].name.as_str(), f[0].alias.as_str()), ("李新军", "Lee"));
+    }
+
+    #[test]
+    fn the_choice_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("v9-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("V9_CLIENT_DB", dir.join("s.db"));
+        let scope = Scope { groups_only: true, people_only: true, groups: vec![("cidA".into(), "Bugs".into())], people: vec![("李森".into(), String::new())] };
+        scope.save();
+        assert_eq!(Scope::load(), scope);
     }
 }
