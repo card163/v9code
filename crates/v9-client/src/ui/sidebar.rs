@@ -610,7 +610,29 @@ impl App {
                     }
                 }
                 let active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.teams.open;
-                if icons::activity_button(ui, Icon::Team, "团队", active, &p).clicked() {
+                let team_button = icons::activity_button(ui, Icon::Team, "团队", active, &p);
+                let mut issue_choice: Option<Option<(String, bool)>> = None;
+                team_button.context_menu(|ui| {
+                    ui.label(egui::RichText::new(tr("A bot helps with issue comments")).small().weak());
+                    let current = self.state.issue_bot.clone();
+                    for b in self.state.bot.profiles.iter().filter(|b| !b.name.trim().is_empty()) {
+                        for (auto, label) in [(false, tr("drafts the answers")), (true, tr("answers by itself"))] {
+                            let on = current.as_ref().is_some_and(|c| c.bot == b.id && c.auto == auto);
+                            if ui.button(format!("{}{} · {label}", if on { "✓ " } else { "" }, b.name.trim())).clicked() {
+                                issue_choice = Some(Some((b.id.clone(), auto)));
+                                ui.close();
+                            }
+                        }
+                    }
+                    if current.is_some() && ui.button(tr("No bot")).clicked() {
+                        issue_choice = Some(None);
+                        ui.close();
+                    }
+                });
+                if let Some(choice) = issue_choice {
+                    self.set_issue_bot(choice);
+                }
+                if team_button.clicked() {
                     self.bot_editor = None;
                     self.cli.open = false;
                     self.settings_open = false;
@@ -757,6 +779,7 @@ impl App {
             .collect();
         let peer = self.direct.peer;
         let mut picked = None;
+        let mut dm_choice: Option<(u64, Option<(String, bool)>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
             // while a person is open, no thread is the open one
             let selected_id = if peer.is_some() { None } else { self.state.selected.clone() };
@@ -775,7 +798,26 @@ impl App {
                 if !people.is_empty() {
                     for (id, name, face, unread, preview, at) in &people {
                         let card = ChatCard { face: face.clone(), name, preview, timestamp: *at, unread: *unread, selected: peer == Some(*id) };
-                        if ui.push_id(("team_chat", id), |ui| chat_card(ui, card)).inner.clicked() {
+                        let row = ui.push_id(("team_chat", id), |ui| chat_card(ui, card)).inner;
+                        let helper = self.state.dm_bots.iter().find(|d| d.peer == *id).cloned();
+                        let bots: Vec<(String, String)> = self.state.bot.profiles.iter().filter(|b| !b.name.trim().is_empty()).map(|b| (b.id.clone(), b.name.trim().to_string())).collect();
+                        row.context_menu(|ui| {
+                            ui.label(egui::RichText::new(tr("A bot helps with this chat")).small().weak());
+                            for (bot, name) in &bots {
+                                for (auto, label) in [(false, tr("drafts the answers")), (true, tr("answers by itself"))] {
+                                    let on = helper.as_ref().is_some_and(|h| &h.bot == bot && h.auto == auto);
+                                    if ui.button(format!("{}{name} · {label}", if on { "✓ " } else { "" })).clicked() {
+                                        dm_choice = Some((*id, Some((bot.clone(), auto))));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            if helper.is_some() && ui.button(tr("No bot")).clicked() {
+                                dm_choice = Some((*id, None));
+                                ui.close();
+                            }
+                        });
+                        if row.clicked() {
                             picked = Some(*id);
                         }
                     }
@@ -785,6 +827,9 @@ impl App {
             ui.add_space(6.0);
             self.projects_section(ui, actions, p, &needle, selected_id.as_deref(), has_connection);
         });
+        if let Some((peer, choice)) = dm_choice {
+            self.set_dm_bot(peer, choice);
+        }
         if let Some(id) = picked {
             self.direct.select(Some(id));
             ui.ctx().request_repaint();

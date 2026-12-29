@@ -330,15 +330,7 @@ impl App {
         if ids.is_empty() {
             return false;
         }
-        const KEEP: usize = 12;
-        const CAP: usize = 1500;
-        let cut = |x: &str| -> String { if x.chars().count() > CAP { x.chars().take(CAP).collect::<String>() + "…" } else { x.to_string() } };
-        let mut rows: Vec<String> = t.items.iter().filter_map(|i| match i {
-            Item::User(x) => Some(match crate::runtime::attachments::bot_of(x) { Some((bot, said)) => format!("{bot} (a bot): {}", cut(said)), None => format!("User: {}", cut(x)) }),
-            Item::Agent(x) => Some(format!("Assistant: {}", cut(x))),
-            _ => None,
-        }).collect();
-        rows.drain(..rows.len().saturating_sub(KEEP));
+        let rows = super::resident::transcript(t);
         let (project, connection) = (t.project.clone(), t.connection.clone());
         let where_ = project.as_deref().and_then(|p| self.state.project(p)).map(|p| format!(" in the project \"{}\" ({})", p.name, p.path)).unwrap_or_default();
         // inside the forwarded text the names are plain words, so that it is not forwarded again
@@ -368,21 +360,7 @@ impl App {
             let Some(bot) = self.state.bot.profiles.iter().find(|b| b.id == id).cloned() else { continue };
             self.greet.retain(|(b, _)| *b != id);
             self.greet.push((id.clone(), std::time::Instant::now()));
-            let target = bot.last_thread.clone().filter(|l| self.state.thread(l).is_some_and(|t| t.bot_id.as_deref() == Some(id.as_str()) && t.remote.is_none() && !t.start));
-            let target = match target {
-                Some(l) => l,
-                None => {
-                    let connection = bot.connection.clone().filter(|c| self.state.connection(c).is_some()).unwrap_or_else(|| connection.clone());
-                    let new = self.state.new_thread(&connection, project.as_deref());
-                    if let Some(t) = self.state.thread_mut(&new) {
-                        t.bot_id = Some(id.clone());
-                    }
-                    if let Some(b) = self.state.bot.profiles.iter_mut().find(|b| b.id == id) {
-                        b.last_thread = Some(new.clone());
-                    }
-                    new
-                }
-            };
+            let target = self.bot_thread_for(&id, project.as_deref(), &connection);
             // a bot works for one conversation at a time: another that names it meanwhile waits its turn, and keeps
             // where it came from, so that each answer goes back to the conversation that asked
             let waits = self.mission_active(&target);

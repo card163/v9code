@@ -39,14 +39,15 @@ fn team_field(ui: &mut egui::Ui, value: &mut String, hint: &str, icon: Icon, res
     field.rect
 }
 
-fn team_section(ui: &mut egui::Ui, key: u64, title: &str, count: usize, added: usize, body: impl FnOnce(&mut egui::Ui)) {
+fn team_section(ui: &mut egui::Ui, key: u64, title: &str, count: usize, added: usize, body: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     ui.add_space(5.);
     ui.separator();
     ui.add_space(3.);
     let id = ui.make_persistent_id(("team_section", key, if key == 0 { title } else { "" }));
     let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.), egui::Sense::click());
-    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
         state.toggle(ui);
     }
     let icon = if state.is_open() { Icon::ChevronDown } else { Icon::ChevronRight };
@@ -85,6 +86,17 @@ fn team_section(ui: &mut egui::Ui, key: u64, title: &str, count: usize, added: u
             })
             .show(ui, body);
     });
+    response
+}
+
+/// A team being changed by its creator: the name, and which of the creator's projects it helps with.
+struct Manage {
+    team: u64,
+    name: String,
+    /// The creator's own projects (by id) that the team helps with.
+    selected: Vec<String>,
+    /// Projects of the team that are none of the creator's own here, and are kept (by id on the platform).
+    keep: Vec<u64>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -92,6 +104,9 @@ struct Board {
     me: u64,
     #[serde(default)]
     pictures: std::collections::HashMap<u64, String>,
+    /// For the teams of this user: the key (their own project's id) each project of the team was added with.
+    #[serde(default)]
+    project_keys: std::collections::HashMap<u64, String>,
     #[serde(default)]
     assignments: Vec<(u64, u64, bool)>,
     teams: Vec<(u64, String, u64, Option<String>)>,
@@ -142,6 +157,9 @@ pub(super) struct Teams {
     message: String,
     search: String,
     creating: bool,
+    manage: Option<Manage>,
+    /// The team the creator is asked to confirm the deletion of.
+    deleting: Option<u64>,
     name: String,
     selected: Vec<String>,
     invite: String,
@@ -153,6 +171,11 @@ pub(super) struct Teams {
     faces: Faces,
     repository: repository::Lookup,
     gitlab: repository::Settings,
+    /// The comments that were there when last looked, so that a new one is told from the rest.
+    seen_comments: std::collections::HashSet<String>,
+    seen_primed: bool,
+    /// Issues that got a comment of somebody else, in which the user takes part, not yet handed on.
+    fresh_comments: Vec<u64>,
 }
 
 fn load(s: &Session, cmd: Option<&Value>) -> Result<Value, String> {
@@ -216,6 +239,86 @@ impl Teams {
         self.send(s, Some(serde_json::json!({"op": "comment", "post": id, "body": body})));
         Ok(serde_json::json!({"issue": id, "note": "sent; read it back with read_issue"}))
     }
+    /// Remembers the comments of the board; those of other people that are new, on an issue the user takes part in
+    /// (wrote, is asked to do, or has commented on), are kept for `take_fresh_comments`. The first board only primes.
+    fn note_comments(&mut self) {
+        let me = self.board.me;
+        let involved = |b: &Board, post: u64| {
+            b.authors.iter().any(|a| a.0 == post && a.1 == me)
+                || b.assignments.iter().any(|a| a.0 == post && a.1 == me)
+                || b.comments.iter().any(|c| c.0 == post && c.1 == me)
+        };
+        let mut fresh = Vec::new();
+        for c in &self.board.comments {
+            let key = format!("{}|{}|{}|{}", c.0, c.1, c.2, c.3);
+            if self.seen_comments.insert(key) && self.seen_primed && c.1 != me && !c.3.trim_start().starts_with("🤖") && involved(&self.board, c.0) && !fresh.contains(&c.0) {
+                fresh.push(c.0);
+            }
+        }
+        self.seen_primed = true;
+        self.fresh_comments.extend(fresh.into_iter().filter(|p| !self.fresh_comments.contains(p)).collect::<Vec<_>>());
+    }
+    pub(super) fn take_fresh_comments(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.fresh_comments)
+    }
+    /// "#id title" of an issue, with its project, for a bot's task.
+    pub(super) fn issue_line(&self, post: u64) -> Option<String> {
+        let p = self.board.posts.iter().find(|p| p.1 == post)?;
+        let project = self.board.projects.iter().find(|x| x.1 == p.0).map(|x| x.2.clone()).unwrap_or_default();
+        Some(format!("#{post} \"{}\" (project {project})", p.3))
+    }
+    /// Leaves a suggested comment in the comment box of an issue, after what the user has begun to write.
+    pub(super) fn agent_issue_draft(&mut self, post: u64, text: &str) -> Result<serde_json::Value, String> {
+        if !self.board.posts.iter().any(|p| p.1 == post) {
+            return Err("no such issue: see team_overview".into());
+        }
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > 20_000 {
+            return Err("\"text\" must have 1 to 20000 characters".into());
+        }
+        let d = self.replies.entry(post).or_default();
+        if !d.body.trim().is_empty() {
+            d.body.push_str("\n\n");
+        } else {
+            d.body.clear();
+        }
+        d.body.push_str(text);
+        Ok(serde_json::json!({"issue": post, "note": "left in the comment box of the issue: the user decides whether to send it"}))
+    }
+    /// Opens an issue of a team project as the signed-in user; the server checks that they may.
+    pub(super) fn agent_publish(&mut self, session: Option<Session>, project: u64, kind: &str, title: &str, body: &str) -> Result<serde_json::Value, String> {
+        let s = session.ok_or("not signed in")?;
+        if !self.board.projects.iter().any(|p| p.1 == project) {
+            return Err("no such project: see team_overview".into());
+        }
+        if !["需求", "Bug", "其他"].contains(&kind) {
+            return Err("\"kind\" is one of 需求, Bug, 其他".into());
+        }
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > 160 {
+            return Err("\"title\" must have 1 to 160 characters".into());
+        }
+        if body.chars().count() > 20_000 {
+            return Err("\"body\" is too long".into());
+        }
+        if self.pending.is_some() {
+            return Err("the teams are busy: try again in a moment".into());
+        }
+        self.send(s, Some(serde_json::json!({"op": "publish", "project": project, "kind": kind, "title": title, "body": body, "source": "", "target": ""})));
+        Ok(serde_json::json!({"note": "sent; find it in team_overview"}))
+    }
+    /// Marks the signed-in user's to-do of an issue done, or open again.
+    pub(super) fn agent_todo(&mut self, session: Option<Session>, id: u64, done: bool) -> Result<serde_json::Value, String> {
+        let s = session.ok_or("not signed in")?;
+        if !self.board.posts.iter().any(|p| p.1 == id) {
+            return Err("no such issue: see team_overview".into());
+        }
+        if self.pending.is_some() {
+            return Err("the teams are busy: try again in a moment".into());
+        }
+        self.send(s, Some(serde_json::json!({"op": "todo", "post": id, "done": done})));
+        Ok(serde_json::json!({"issue": id, "done": done, "note": "sent; the server accepts it only if the issue is assigned to the user"}))
+    }
     fn send(&mut self, s: Session, mut cmd: Option<Value>) {
         if let Some(c) = cmd.as_mut() {
             if c["request_id"].is_null() { c["request_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string()); }
@@ -263,6 +366,8 @@ impl Teams {
                 if saved {
                     self.message = "已提交".into();
                     match self.operation.as_str() {
+                        "update" => self.manage = None,
+                        "delete" => self.deleting = None,
                         "create" => {
                             self.creating = false;
                             self.name.clear();
@@ -284,6 +389,7 @@ impl Teams {
                             self.draft = Draft::default();
                         }
                         self.board = b;
+                        self.note_comments();
                         ctx.request_repaint();
                     }
                     Err(e) => self.message = if saved { format!("已提交，刷新失败：{e}") } else { e },
@@ -436,7 +542,69 @@ impl Teams {
                 if !all && !members.iter().any(|m| m.2.to_lowercase().contains(&needle)) {
                     continue;
                 }
-                team_section(ui, *tid, name, members.len(), 0, |ui| {
+                let head = team_section(ui, *tid, name, members.len(), 0, |ui| {
+                    if self.deleting == Some(*tid) {
+                        ui.colored_label(egui::Color32::from_rgb(230, 55, 55), format!("删除团队「{name}」？项目、Issue、评论和成员关系都会被删除，无法恢复。"));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!busy, egui::Button::new("确认删除")).clicked() {
+                                cmd = Some(json!({"op":"delete","team":tid}));
+                            }
+                            if ui.button("取消").clicked() {
+                                self.deleting = None;
+                            }
+                        });
+                        ui.separator();
+                    }
+                    let mut cancel_manage = false;
+                    if let Some(m) = self.manage.as_mut().filter(|m| m.team == *tid) {
+                        theme::input(ui, egui::TextEdit::singleline(&mut m.name).char_limit(80).hint_text("团队名称"));
+                        ui.add_space(4.);
+                        ui.label(egui::RichText::new("协助项目").small().weak());
+                        for p in projects {
+                            let mut checked = m.selected.contains(&p.id);
+                            if ui.checkbox(&mut checked, &p.name).changed() {
+                                m.selected.retain(|id| id != &p.id);
+                                if checked {
+                                    m.selected.push(p.id.clone());
+                                }
+                            }
+                        }
+                        // projects of the team that are none of this computer's (added elsewhere)
+                        for (_, pid, pname) in b.projects.iter().filter(|p| p.0 == *tid && !b.project_keys.get(&p.1).is_some_and(|k| projects.iter().any(|l| &l.id == k))) {
+                            let mut checked = m.keep.contains(pid);
+                            if ui.checkbox(&mut checked, pname).changed() {
+                                m.keep.retain(|id| id != pid);
+                                if checked {
+                                    m.keep.push(*pid);
+                                }
+                            }
+                        }
+                        let shared_now: Vec<&(u64, u64, String)> = b.projects.iter().filter(|p| p.0 == *tid).collect();
+                        let remove: Vec<u64> = shared_now.iter().filter(|p| match b.project_keys.get(&p.1).filter(|k| projects.iter().any(|l| &l.id == *k)) {
+                            Some(key) => !m.selected.contains(key),
+                            None => !m.keep.contains(&p.1),
+                        }).map(|p| p.1).collect();
+                        let add: Vec<(&String, &String)> = projects.iter()
+                            .filter(|l| m.selected.contains(&l.id) && !shared_now.iter().any(|p| b.project_keys.get(&p.1) == Some(&l.id)))
+                            .map(|l| (&l.id, &l.name)).collect();
+                        if !remove.is_empty() {
+                            ui.colored_label(egui::Color32::from_rgb(230, 55, 55), "取消的项目会连同它的 Issue 和评论一起删除");
+                        }
+                        ui.horizontal(|ui| {
+                            let save = ui.add_enabled(!busy && !m.name.trim().is_empty(), egui::Button::new("保存"));
+                            if save.clicked() {
+                                cmd = Some(json!({"op":"update","team":tid,"name":m.name.trim(),"add":add,"remove":remove}));
+                            }
+                            if ui.button("取消").clicked() {
+                                cancel_manage = true;
+                            }
+                        });
+                        ui.separator();
+                    }
+                    if cancel_manage {
+                        self.manage = None;
+                    }
+
                     for (_, uid, n, _) in &members {
                         if !all && !n.to_lowercase().contains(&needle) {
                             continue;
@@ -552,6 +720,28 @@ impl Teams {
                         });
                     }
                 });
+                if *owner == b.me {
+                    head.context_menu(|ui| {
+                        ui.set_width(190.);
+                        if ui.button("修改名称与协助项目").clicked() {
+                            let selected = projects.iter()
+                                .filter(|l| b.projects.iter().any(|p| p.0 == *tid && b.project_keys.get(&p.1) == Some(&l.id)))
+                                .map(|l| l.id.clone()).collect();
+                            let keep = b.projects.iter()
+                                .filter(|p| p.0 == *tid && !b.project_keys.get(&p.1).is_some_and(|k| projects.iter().any(|l| &l.id == k)))
+                                .map(|p| p.1).collect();
+                            self.manage = Some(Manage { team: *tid, name: name.clone(), selected, keep });
+                            self.deleting = None;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("删除团队…").clicked() {
+                            self.deleting = Some(*tid);
+                            self.manage = None;
+                            ui.close();
+                        }
+                    });
+                }
             }
         };
         egui::ScrollArea::vertical().show(ui, draw);
@@ -975,6 +1165,66 @@ impl Teams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn board_with(comments: serde_json::Value) -> Board {
+        serde_json::from_value(json!({
+            "me":1,"teams":[[7,"T",1,null]],"projects":[[7,21,"Proj"]],
+            "posts":[[21,100,"Bug","Crash","body","","","",null],[21,101,"Bug","Other","body","","","",null]],
+            "members":[[7,1,"me",true],[7,2,"you",true]],
+            "authors":[[100,1],[101,2]],
+            "comments": comments
+        })).unwrap()
+    }
+
+    #[test]
+    fn only_new_comments_of_others_on_issues_the_user_takes_part_in_are_fresh() {
+        let mut t = Teams { board: board_with(json!([[100,2,"1","old",""]])), ..Default::default() };
+        t.note_comments();
+        assert!(t.take_fresh_comments().is_empty(), "the first board only primes");
+        // somebody else comments on my issue; my own comment, a bot's, and one on an issue I do not take part in are not fresh
+        t.board = board_with(json!([[100,2,"1","old",""],[100,2,"2","new one",""],[100,1,"3","mine",""],[100,2,"4","🤖 Bot: hi",""],[101,2,"5","elsewhere",""]]));
+        t.note_comments();
+        assert_eq!(t.take_fresh_comments(), [100]);
+        t.note_comments();
+        assert!(t.take_fresh_comments().is_empty(), "told once");
+        assert_eq!(t.issue_line(100).unwrap(), "#100 \"Crash\" (project Proj)");
+        // a suggestion goes into the comment box, after what is there
+        t.replies.entry(100).or_default().body = "half".into();
+        t.agent_issue_draft(100, "Thanks, fixed.").unwrap();
+        assert_eq!(t.replies[&100].body, "half\n\nThanks, fixed.");
+        assert!(t.agent_issue_draft(9, "x").is_err());
+    }
+
+    #[test]
+    fn a_bot_helping_with_issue_comments_is_asked_once_and_drafts_or_comments_by_the_users_choice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.json");
+        std::fs::write(&path, serde_json::to_vec(&crate::model::State { language: "en".into(), ..Default::default() }).unwrap()).unwrap();
+        let mut app = super::super::App::new(egui::Context::default(), path);
+        app.state.connections.push(crate::model::Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: String::new(), preset: None });
+        app.state.bot.profiles.push(crate::model::Bot { name: "Helper".into(), instructions: "help".into(), ..Default::default() });
+        let bot = app.state.bot.profiles[0].id.clone();
+        app.teams.board = board_with(json!([[100,2,"2","please look",""]]));
+        app.assist_issue(100);
+        assert!(app.state.bot_thread(&bot).is_none(), "no helper chosen");
+        app.set_issue_bot(Some((bot.clone(), false)));
+        app.assist_issue(100);
+        let mine = app.state.bot_thread(&bot).unwrap();
+        let asked = |app: &super::super::App| app.state.thread(&mine).unwrap().items.iter().rev().find_map(|i| if let crate::model::Item::User(x) = i { Some(x.clone()) } else { None }).unwrap();
+        let first = asked(&app);
+        assert!(first.contains("read_issue") && first.contains("issue_draft") && first.contains("Do not comment") && first.contains("#100"), "{first}");
+        // its draft arrives in the box
+        app.run_agent_op(&mine, "issue_draft", &json!({"id": 100, "text": "On it."})).unwrap();
+        assert_eq!(app.teams.replies[&100].body, "On it.");
+        // asking again while the first task waits does not pile up
+        app.assist_issue(100);
+        assert_eq!(app.state.thread(&mine).unwrap().items.iter().filter(|i| matches!(i, crate::model::Item::User(_))).count(), 1);
+        // on its own
+        { let t = app.state.thread_mut(&mine).unwrap(); t.busy = false; t.connecting = false; t.live = true; }
+        app.queue.clear();
+        app.set_issue_bot(Some((bot, true)));
+        app.assist_issue(100);
+        assert!(asked(&app).contains("Comment for the user yourself"));
+    }
     #[test]
     fn mentions_only_approved_current_project_members() {
         let mut board: Board = serde_json::from_value(json!({

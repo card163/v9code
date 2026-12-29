@@ -19,7 +19,9 @@ roxmltree.workspace = true
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
-notify-rust = "4.19"
+# on macOS the notifications go through UNUserNotificationCenter (the old one cannot take a reply in place: a click in
+# its field opens the app); this needs the signed app bundle, and the user allows notifications once
+notify-rust = { version = "4.19", features = ["preview-macos-un"] }
 v9-core.workspace = true
 v9-doc.workspace = true
 tokio.workspace = true
@@ -67,6 +69,8 @@ v9-proxy = { path = "../v9-proxy" }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSButton", "NSControl", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
+block2 = "0.6"
+objc2-user-notifications = "0.3.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString", "NSObject"] }
 raw-window-handle = "0.6.2"
 

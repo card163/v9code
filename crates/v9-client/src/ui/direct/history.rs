@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub(super) struct Message {
     pub id: String,
     pub mine: bool,
@@ -16,6 +16,71 @@ pub(super) struct Message {
     /// Pictures and files that came with the message; their bytes are kept beside the history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Attached>,
+    /// The message this one answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Quote>,
+    /// When the words were last changed by their author (milliseconds; 0: never).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub edited: u64,
+    /// Kept on top of the conversation, for both of them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// What each of the two answered it with (one each at most).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<Reaction>,
+    /// Taken back: nothing of it is left but the mark, so that a copy that comes later does not bring it back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deleted: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// What a message answers: which one, and enough of its words to show.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Quote {
+    pub id: String,
+    pub text: String,
+    /// Whether the message quoted is one of the sender's own (as seen from whoever holds the message).
+    pub mine: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Reaction {
+    pub mine: bool,
+    pub emoji: String,
+}
+
+/// A change of a message that goes to the other side (and to the other devices of the one who made it).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) enum Op {
+    /// New words, by the author.
+    Edit { id: String, text: String, at: u64 },
+    /// `all`: the author takes the message back from both sides; otherwise only the one who asks forgets it.
+    Delete { id: String, all: bool, at: u64 },
+    Pin { id: String, on: bool, at: u64 },
+    /// An emoji answer; none takes it away.
+    React { id: String, emoji: Option<String>, at: u64 },
+}
+
+impl Op {
+    pub fn id(&self) -> &str {
+        match self {
+            Op::Edit { id, .. } | Op::Delete { id, .. } | Op::Pin { id, .. } | Op::React { id, .. } => id,
+        }
+    }
+    fn key(&self) -> String {
+        match self {
+            Op::Edit { id, at, .. } => format!("e:{id}:{at}"),
+            Op::Delete { id, all, at } => format!("d:{id}:{}:{at}", u8::from(*all)),
+            Op::Pin { id, on, at } => format!("p:{id}:{}:{at}", u8::from(*on)),
+            Op::React { id, at, .. } => format!("x:{id}:{at}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -43,8 +108,15 @@ pub(super) enum Packet {
         at: u64,
         #[serde(default)]
         files: Vec<Blob>,
+        /// What it answers (`mine` as the sender sees it).
+        #[serde(default)]
+        reply: Option<Quote>,
     },
     Receipt { id: String, seen: bool },
+    /// A change of a message, made by the sender.
+    Op(Op),
+    /// A change that the sender made, passed on to the sender's other devices (`peer`: the conversation).
+    Mirror { peer: u64, op: Op },
     Copy {
         peer: u64,
         message: Message,
@@ -76,7 +148,9 @@ impl Packet {
         match self {
             Packet::Text { id, .. } => format!("t:{id}"),
             Packet::Receipt { id, seen } => format!("r:{id}:{}", u8::from(*seen)),
-            Packet::Copy { message, .. } => format!("c:{}:{}{}", message.id, u8::from(message.delivered), u8::from(message.seen)),
+            Packet::Copy { message, .. } => format!("c:{}:{}{}:{}", message.id, u8::from(message.delivered), u8::from(message.seen), message.edited),
+            Packet::Op(op) => format!("o:{}", op.key()),
+            Packet::Mirror { peer, op } => format!("m:{peer}:{}", op.key()),
         }
     }
 }
@@ -89,6 +163,7 @@ impl Message {
                 text: self.text.clone(),
                 at: self.at,
                 files: history.blobs(self),
+                reply: self.reply.clone(),
             }
         } else {
             Packet::Receipt {
@@ -196,6 +271,70 @@ impl History {
             })
             .collect()
     }
+    /// Where the files of a message are kept (to be removed with it).
+    fn forget_files(&self, id: &str) {
+        let _ = std::fs::remove_dir_all(self.files_dir().join(id));
+    }
+
+    /// Makes a change of a message. `by_me`: whether it was made by this user (rather than by the other person).
+    /// True when something changed; a change that is not allowed (the words of somebody else's message) or is stale
+    /// changes nothing.
+    pub fn apply(&mut self, peer: u64, op: &Op, by_me: bool) -> io::Result<bool> {
+        let Some(rows) = self.chats.get_mut(&peer) else { return Ok(false) };
+        let Some(i) = rows.iter().position(|m| m.id == op.id()) else { return Ok(false) };
+        let before = rows[i].clone();
+        let m = &mut rows[i];
+        if m.deleted && !matches!(op, Op::Delete { .. }) {
+            return Ok(false);
+        }
+        let changed = match op {
+            Op::Edit { text, at, .. } => {
+                let ok = m.mine == by_me && *at > m.edited && !text.trim().is_empty() && text.chars().count() <= 4000;
+                if ok {
+                    m.text = text.clone();
+                    m.edited = *at;
+                }
+                ok
+            }
+            Op::Delete { all, .. } => {
+                let ok = !m.deleted && (!*all || m.mine == by_me);
+                if ok {
+                    m.deleted = true;
+                    m.text.clear();
+                    m.files.clear();
+                    m.reply = None;
+                    m.reactions.clear();
+                    m.pinned = false;
+                }
+                ok
+            }
+            Op::Pin { on, .. } => {
+                let ok = m.pinned != *on;
+                m.pinned = *on;
+                ok
+            }
+            Op::React { emoji, .. } => {
+                let old = m.reactions.clone();
+                m.reactions.retain(|r| r.mine != by_me);
+                if let Some(e) = emoji.as_ref().filter(|e| !e.is_empty() && e.len() <= 16 && !e.chars().any(char::is_control)) {
+                    m.reactions.push(Reaction { mine: by_me, emoji: e.clone() });
+                }
+                m.reactions != old
+            }
+        };
+        if !changed {
+            return Ok(false);
+        }
+        if let Err(e) = self.save() {
+            self.chats.get_mut(&peer).unwrap()[i] = before;
+            return Err(e);
+        }
+        if matches!(op, Op::Delete { .. }) {
+            self.forget_files(op.id());
+        }
+        Ok(true)
+    }
+
     pub fn list(&self, peer: u64) -> &[Message] {
         self.chats.get(&peer).map(Vec::as_slice).unwrap_or_default()
     }
@@ -206,10 +345,33 @@ impl History {
         let previous = old.map(|i| rows[i].clone());
         let index = if let Some(i) = old {
             let x = &mut rows[i];
-            if x.text != m.text || x.at != m.at {
+            if x.at != m.at {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "消息标识冲突"));
             }
-            if (!m.seen || x.seen) && (!m.delivered || x.delivered) {
+            // a message that was taken back stays so; the words of the later edit win; the same edit with other words
+            // is a clash
+            let mut changed = false;
+            if m.deleted && !x.deleted {
+                x.deleted = true;
+                x.text.clear();
+                x.files.clear();
+                x.reply = None;
+                x.reactions.clear();
+                x.pinned = false;
+                changed = true;
+            }
+            if !x.deleted && x.text != m.text {
+                match m.edited.cmp(&x.edited) {
+                    std::cmp::Ordering::Greater => {
+                        x.text = m.text.clone();
+                        x.edited = m.edited;
+                        changed = true;
+                    }
+                    std::cmp::Ordering::Equal => return Err(io::Error::new(io::ErrorKind::InvalidData, "消息标识冲突")),
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+            if (!m.seen || x.seen) && (!m.delivered || x.delivered) && !changed {
                 return Ok(false);
             }
             x.seen |= m.seen;

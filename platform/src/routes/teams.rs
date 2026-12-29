@@ -23,6 +23,18 @@ pub enum Change {
         accept: bool,
     },
     ProjectMember { project: u64, user: u64, add: bool },
+    /// The creator changes the name, adds projects the team helps with (by the creator's own key and name for each),
+    /// and takes projects out (with their issues and comments).
+    Update {
+        team: u64,
+        name: Option<String>,
+        #[serde(default)]
+        add: Vec<(String, String)>,
+        #[serde(default)]
+        remove: Vec<u64>,
+    },
+    /// The creator deletes the team, with its projects, issues, comments and members.
+    Delete { team: u64 },
     Publish {
         project: u64,
         kind: String,
@@ -52,6 +64,32 @@ fn mentions(text: &str) -> std::collections::BTreeSet<u64> {
 async fn approved_members(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, team: u64) -> ApiResult<Vec<u64>> {
     Ok(sqlx::query_scalar("SELECT user_id FROM team_members WHERE team_id=? AND approved")
         .bind(team).fetch_all(&mut **tx).await?)
+}
+
+/// The name of a team the user created (locked for the change), or why not.
+async fn owned_team(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, team: u64, me: u64) -> ApiResult<String> {
+    sqlx::query_scalar("SELECT name FROM teams WHERE id=? AND owner_id=? FOR UPDATE")
+        .bind(team).bind(me).fetch_optional(&mut **tx).await?
+        .ok_or_else(|| ApiError::forbidden("只有创建者可以修改或删除团队"))
+}
+
+/// Everyone in the team, those still waiting to be let in too.
+async fn all_members(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, team: u64) -> ApiResult<Vec<u64>> {
+    Ok(sqlx::query_scalar("SELECT user_id FROM team_members WHERE team_id=?").bind(team).fetch_all(&mut **tx).await?)
+}
+
+/// Removes a project with what belongs to it (the issues and pull requests, their comments and to-dos; the links, the
+/// subscriptions and the project's members go with them by the tables' own rules).
+async fn drop_project(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, project: u64) -> ApiResult<()> {
+    for sql in [
+        "DELETE c FROM team_comments c JOIN team_posts p ON p.id=c.post_id WHERE p.project_id=?",
+        "DELETE t FROM team_todos t JOIN team_posts p ON p.id=t.post_id WHERE p.project_id=?",
+        "DELETE FROM team_posts WHERE project_id=?",
+        "DELETE FROM team_projects WHERE id=?",
+    ] {
+        sqlx::query(sql).bind(project).execute(&mut **tx).await?;
+    }
+    Ok(())
 }
 
 async fn issue_project(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, post: u64, me: u64) -> ApiResult<u64> {
@@ -193,6 +231,54 @@ pub async fn change(State(st): State<AppState>, Auth(ctx): Auth, Json(mut input)
             sqlx::query(query).bind(project).bind(user).execute(&mut *tx).await?;
             for id in approved_members(&mut tx, team).await? {
                 events.push((id, "sync", String::new()));
+            }
+        }
+        Change::Update { team, name, add, remove } => {
+            let old = owned_team(&mut tx, team, me).await?;
+            if add.len() > 100 || remove.len() > 100 {
+                return Err(ApiError::bad("项目数量无效"));
+            }
+            if let Some(name) = name.as_deref().map(str::trim).filter(|n| *n != old) {
+                if !valid(name, 80) {
+                    return Err(ApiError::bad("团队名称无效"));
+                }
+                sqlx::query("UPDATE teams SET name=? WHERE id=?").bind(name).bind(team).execute(&mut *tx).await?;
+            }
+            for project in remove {
+                sqlx::query_scalar::<_, u64>("SELECT id FROM team_projects WHERE id=? AND team_id=?")
+                    .bind(project).bind(team).fetch_optional(&mut *tx).await?
+                    .ok_or_else(|| ApiError::bad("项目不属于此团队"))?;
+                drop_project(&mut tx, project).await?;
+            }
+            for (key, project_name) in add {
+                if !valid(&key, 128) || !valid(&project_name, 150) {
+                    return Err(ApiError::bad("项目无效"));
+                }
+                let project = sqlx::query("INSERT INTO team_projects(team_id,project_key,name) VALUES(?,?,?)")
+                    .bind(team).bind(&key).bind(project_name.trim()).execute(&mut *tx).await
+                    .map_err(|e| if crate::db::is_duplicate(&e) { ApiError::conflict("project_exists", "项目已在团队中") } else { e.into() })?
+                    .last_insert_id();
+                sqlx::query("INSERT INTO team_project_members(project_id,user_id) VALUES(?,?)").bind(project).bind(me).execute(&mut *tx).await?;
+            }
+            for id in all_members(&mut tx, team).await? {
+                if id != me {
+                    events.push((id, "sync", String::new()));
+                }
+            }
+        }
+        Change::Delete { team } => {
+            let name = owned_team(&mut tx, team, me).await?;
+            let members = all_members(&mut tx, team).await?;
+            let projects: Vec<u64> = sqlx::query_scalar("SELECT id FROM team_projects WHERE team_id=?").bind(team).fetch_all(&mut *tx).await?;
+            for project in projects {
+                drop_project(&mut tx, project).await?;
+            }
+            sqlx::query("DELETE FROM team_members WHERE team_id=?").bind(team).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM teams WHERE id=?").bind(team).execute(&mut *tx).await?;
+            for id in members {
+                if id != me {
+                    events.push((id, "review", format!("团队「{name}」已被创建者删除")));
+                }
             }
         }
         Change::Publish {
@@ -411,8 +497,13 @@ pub async fn list(State(st): State<AppState>, Auth(ctx): Auth) -> ApiResult<Json
          JOIN team_projects p ON p.id=i.project_id JOIN team_members m ON m.team_id=p.team_id
          WHERE m.user_id=? AND m.approved ORDER BY c.id"
     ).bind(me).fetch_all(&mut *tx).await?;
+    // for the creator of a team: which of the projects of the team is which of the creator's own (by the key sent when
+    // it was added), to see what is shared when it is changed
+    let project_keys: std::collections::BTreeMap<u64, String> = sqlx::query_as::<_, (u64, String)>(
+        "SELECT p.id,p.project_key FROM team_projects p JOIN teams t ON t.id=p.team_id WHERE t.owner_id=?",
+    ).bind(me).fetch_all(&mut *tx).await?.into_iter().collect();
     tx.commit().await?;
-    Ok(Json(json!({ "links":links,"subscriptions":subscriptions,"comments":comments,"authors":authors,"project_members":project_members,"pictures":pictures,"assignments":assignments,"me":me,"teams":teams,"members":members,"projects":projects,"posts":posts })))
+    Ok(Json(json!({ "project_keys":project_keys,"links":links,"subscriptions":subscriptions,"comments":comments,"authors":authors,"project_members":project_members,"pictures":pictures,"assignments":assignments,"me":me,"teams":teams,"members":members,"projects":projects,"posts":posts })))
 }
 #[test]
 fn distinct_mentions() {

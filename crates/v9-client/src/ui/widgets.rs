@@ -206,6 +206,19 @@ pub(super) fn letter_face(painter: &egui::Painter, rect: egui::Rect, name: &str)
     }
 }
 
+/// The close mark of the app: a small circle with a cross in it (the one on the cards of attached files).
+pub(super) fn circle_close(ui: &mut egui::Ui, p: &theme::Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let c = rect.center();
+    ui.painter().circle(c, 9.5, if resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1.0, p.line));
+    let stroke = egui::Stroke::new(1.3, p.text);
+    for d in [egui::vec2(1.0, 1.0), egui::vec2(1.0, -1.0)] {
+        ui.painter().line_segment([c - d * 3.5, c + d * 3.5], stroke);
+    }
+    resp
+}
+
 /// What a sidebar thread row shows besides its title.
 #[derive(Clone, Copy)]
 pub(super) struct RowOpts {

@@ -16,6 +16,7 @@ use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
+pub(crate) mod agent;
 mod cmd;
 mod deco;
 mod dialogs;

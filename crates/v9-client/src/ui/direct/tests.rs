@@ -157,7 +157,7 @@ fn direct_chat_rejects_peer_mirror_and_keeps_drafts_separate() {
         at: 1,
         delivered: true,
         seen: true,
-        files: Vec::new(),
+        ..Default::default()
     };
     d.receive(
         2,
@@ -260,4 +260,182 @@ fn a_message_left_at_the_platform_is_taken_in_when_the_device_comes_online() {
     assert_eq!(b.history.list(1)[0].text, "while you were away");
     assert!(!b.history.list(1)[0].mine);
     assert_eq!(b.contacts[0].unread, 1);
+}
+#[test]
+fn an_answer_typed_into_a_notification_reads_what_was_said_and_is_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = device(&tmp.path().join("a").join("state.json"), 1, 2);
+    let mut b = device(&tmp.path().join("b").join("state.json"), 2, 1);
+    a.drafts.insert(2, "are you there?".into());
+    a.enqueue(2);
+    let packet = a.history.list(2)[0].packet(&a.history);
+    b.receive(1, packet);
+    assert_eq!(b.contacts[0].unread, 1);
+    assert_eq!(b.take_alerts().len(), 1, "a new message is told to the window");
+    b.reply(1, "  yes, here  ");
+    // what was said is read now, and the answer is a message of mine
+    assert_eq!(b.contacts[0].unread, 0);
+    let rows = b.history.list(1);
+    assert_eq!(rows.len(), 2);
+    assert!(!rows[0].mine && rows[0].seen);
+    assert!(rows[1].mine && rows[1].text == "yes, here");
+}
+#[test]
+fn messages_are_answered_changed_pinned_and_taken_back_by_whom_may_do_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = device(&tmp.path().join("a").join("state.json"), 1, 2);
+    let mut b = device(&tmp.path().join("b").join("state.json"), 2, 1);
+    a.drafts.insert(2, "first".into());
+    a.enqueue(2);
+    let m = a.history.list(2)[0].clone();
+    b.receive(1, m.packet(&a.history));
+    let id = m.id.clone();
+    let now = |n: u64| 1_000 + n;
+
+    // b answers with an emoji, and pins it: a sees both, and b's own answer is one per person
+    let react = Op::React { id: id.clone(), emoji: Some("👍".into()), at: now(1) };
+    b.change(1, react.clone());
+    a.receive(2, Packet::Op(react));
+    let seen_by_a = &a.history.list(2)[0];
+    assert_eq!(seen_by_a.reactions.len(), 1);
+    assert!(!seen_by_a.reactions[0].mine, "b's answer is theirs on a's side");
+    let again = Op::React { id: id.clone(), emoji: Some("🔥".into()), at: now(2) };
+    b.change(1, again.clone());
+    a.receive(2, Packet::Op(again));
+    assert_eq!(a.history.list(2)[0].reactions.iter().map(|r| r.emoji.as_str()).collect::<Vec<_>>(), vec!["🔥"]);
+    let pin = Op::Pin { id: id.clone(), on: true, at: now(3) };
+    b.change(1, pin.clone());
+    a.receive(2, Packet::Op(pin));
+    assert!(a.history.list(2)[0].pinned && b.history.list(1)[0].pinned);
+
+    // only the author changes the words: b's edit of a's message is refused, a's own goes through
+    b.change(1, Op::Edit { id: id.clone(), text: "forged".into(), at: now(4) });
+    assert_eq!(b.history.list(1)[0].text, "first");
+    let forged = Op::Edit { id: id.clone(), text: "forged".into(), at: now(5) };
+    b.receive(1, Packet::Op(forged.clone()));
+    a.receive(2, Packet::Op(forged));
+    assert_eq!(a.history.list(2)[0].text, "first", "the other person cannot edit my message");
+    let edit = Op::Edit { id: id.clone(), text: "second".into(), at: now(6) };
+    a.change(2, edit.clone());
+    b.receive(1, Packet::Op(edit));
+    assert_eq!(b.history.list(1)[0].text, "second");
+    assert_eq!(b.history.list(1)[0].edited, now(6));
+
+    // taking it back: the author for both, the other side's "only me" is not accepted from the network
+    b.receive(1, Packet::Op(Op::Delete { id: id.clone(), all: false, at: now(7) }));
+    assert!(!b.history.list(1)[0].deleted);
+    let gone = Op::Delete { id: id.clone(), all: true, at: now(8) };
+    a.change(2, gone.clone());
+    b.receive(1, Packet::Op(gone));
+    assert!(a.history.list(2)[0].deleted && b.history.list(1)[0].deleted);
+    assert!(b.history.list(1)[0].text.is_empty());
+    assert_eq!(b.contacts[0].unread, 0, "what was taken back is not unread");
+    // a copy of the message that comes later does not bring it back
+    let mut copy = m.clone();
+    copy.deleted = false;
+    assert!(!b.history.merge(1, Message { mine: false, delivered: true, ..copy }).unwrap());
+    assert!(b.history.list(1)[0].deleted);
+}
+
+#[test]
+fn an_answer_to_a_message_is_quoted_on_both_sides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = device(&tmp.path().join("a").join("state.json"), 1, 2);
+    let mut b = device(&tmp.path().join("b").join("state.json"), 2, 1);
+    a.drafts.insert(2, "lunch?".into());
+    a.enqueue(2);
+    let first = a.history.list(2)[0].clone();
+    b.receive(1, first.packet(&a.history));
+    // b answers it: the quote says the quoted one is not b's own
+    let quoted = Quote { id: first.id.clone(), text: Direct::gist(&b.history.list(1)[0]), mine: b.history.list(1)[0].mine };
+    b.replying = Some((1, quoted));
+    b.drafts.insert(1, "sure".into());
+    b.enqueue(1);
+    assert!(b.replying.is_none());
+    let answer = b.history.list(1).iter().find(|m| m.mine).unwrap().clone();
+    assert_eq!(answer.reply.as_ref().unwrap().text, "lunch?");
+    assert!(!answer.reply.as_ref().unwrap().mine);
+    // on a's side the quoted message is a's own
+    a.receive(2, answer.packet(&b.history));
+    let got = a.history.list(2).iter().find(|m| !m.mine).unwrap();
+    assert!(got.reply.as_ref().unwrap().mine);
+    // a message sent on is a new one in the other conversation, with its words
+    let mut c = device(&tmp.path().join("c").join("state.json"), 1, 2);
+    c.contacts.push(Contact { id: 3, name: "Carol".into(), picture: None, preview: String::new(), at: 0, unread: 0 });
+    c.forward(3, &first);
+    assert_eq!(c.history.list(3)[0].text, "lunch?");
+    assert!(c.history.list(3)[0].mine && c.history.list(3)[0].reply.is_none());
+}
+
+fn app_with_a_chat(me: u64, peer: u64) -> (crate::ui::App, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let saved = crate::model::State { language: "en".into(), ..Default::default() };
+    let path = tmp.path().join("app.json");
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut app = crate::ui::App::new(egui::Context::default(), path);
+    app.state.connections.push(crate::model::Connection { id: "c".into(), name: "c".into(), address: "h:1".into(), token: "t".into(), agent: String::new(), preset: None });
+    app.direct = device(&tmp.path().join("chat.json"), me, peer);
+    app.state.bot.profiles.push(crate::model::Bot { name: "Helper".into(), instructions: "help".into(), ..Default::default() });
+    (app, tmp)
+}
+
+fn says(app: &mut crate::ui::App, from: u64, text: &str) {
+    // later than anything said before, so that it is the last of the chat
+    static LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let at = now + LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let packet = Packet::Text { id: uuid::Uuid::new_v4().to_string(), text: text.into(), at, files: Vec::new(), reply: None };
+    app.direct.receive(from, packet);
+}
+
+#[test]
+fn a_bot_helping_with_a_chat_is_asked_when_a_message_comes_and_never_answers_another_bot() {
+    let (mut app, _tmp) = app_with_a_chat(1, 2);
+    let bot = app.state.bot.profiles[0].id.clone();
+    // nobody helps: nothing happens
+    says(&mut app, 2, "are you free at 3?");
+    app.assist_dm(2);
+    assert!(app.state.bot_thread(&bot).is_none());
+    // a bot that drafts
+    app.set_dm_bot(2, Some((bot.clone(), false)));
+    app.assist_dm(2);
+    let mine = app.state.bot_thread(&bot).expect("the bot has a conversation");
+    let asked = app.state.thread(&mine).unwrap().items.iter().find_map(|i| if let crate::model::Item::User(x) = i { Some(x.clone()) } else { None }).unwrap();
+    assert!(asked.contains("dm_read") && asked.contains("dm_draft") && asked.contains("Do not send anything"), "{asked}");
+    // its suggestion lands in the box, after what the user has begun to write
+    { let t = app.state.thread_mut(&mine).unwrap(); t.busy = false; t.connecting = false; t.live = true; }
+    app.direct.drafts.insert(2, "I think".into());
+    app.run_agent_op(&mine, "dm_draft", &serde_json::json!({"peer": 2, "text": "Yes, 3 works."})).unwrap();
+    assert_eq!(app.direct.drafts[&2], "I think\nYes, 3 works.");
+    assert!(app.run_agent_op(&mine, "dm_draft", &serde_json::json!({"peer": 9, "text": "x"})).is_err());
+    // what a bot sends is marked as one
+    app.direct.me = 1;
+    app.run_agent_op(&mine, "dm_send", &serde_json::json!({"peer": 2, "text": "Sure."})).unwrap();
+    let all = app.direct.tail(2, 10);
+    assert!(all.iter().any(|(mine, text)| *mine && text == "🤖 Helper: Sure."), "{all:?}");
+    // a message that a bot wrote is not answered by a bot, and neither is what the user wrote last
+    let before = app.state.threads.len();
+    let asked_count = |app: &crate::ui::App| app.state.thread(&mine).unwrap().items.iter().filter(|i| matches!(i, crate::model::Item::User(_))).count();
+    let n = asked_count(&app);
+    says(&mut app, 2, "🤖 Other: I am free at 3.");
+    app.set_dm_bot(2, Some((bot.clone(), true)));
+    app.assist_dm(2);
+    assert_eq!(asked_count(&app), n);
+    assert_eq!(app.state.threads.len(), before);
+    // the answer on its own: told so, and only so many times an hour
+    says(&mut app, 2, "and 4?");
+    { let t = app.state.thread_mut(&mine).unwrap(); t.busy = false; t.connecting = false; t.live = true; }
+    app.queue.clear();
+    app.assist_dm(2);
+    let last = app.state.thread(&mine).unwrap().items.iter().rev().find_map(|i| if let crate::model::Item::User(x) = i { Some(x.clone()) } else { None }).unwrap();
+    let t = app.state.thread(&mine).unwrap();
+    assert!(last.contains("Answer for the user yourself"), "busy={} connecting={} queue={:?} sent={:?} items={}\n{last}", t.busy, t.connecting, app.queue.get(&mine).map(|q| q.len()), app.dm_auto.get(&2).map(|v| v.len()), t.items.len());
+    for _ in 0..8 {
+        says(&mut app, 2, "another");
+        { let t = app.state.thread_mut(&mine).unwrap(); t.busy = false; t.connecting = false; t.live = true; }
+        app.queue.clear();
+        app.assist_dm(2);
+    }
+    let last = app.state.thread(&mine).unwrap().items.iter().rev().find_map(|i| if let crate::model::Item::User(x) = i { Some(x.clone()) } else { None }).unwrap();
+    assert!(last.contains("Do not send anything"), "after the hourly limit it only drafts");
 }

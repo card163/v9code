@@ -48,6 +48,9 @@ impl App {
         self.enforce_choice_limits();
         let events = self.account.take_team_events();
         self.teams.sync(ctx, self.account.session(), !events.is_empty());
+        for post in self.teams.take_fresh_comments() {
+            self.assist_issue(post);
+        }
         for body in events.into_iter().filter(|body| !body.is_empty()) {
             self.alert(ctx, alerts::Kind::TeamNews, None, "团队动态".into(), body, None);
         }

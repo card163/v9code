@@ -242,6 +242,7 @@ impl App {
                     if let Some((id, end)) = ended {
                         self.report_to_bot(&id);
                         self.finish_bot_turn(&id, end);
+                        self.watch_by_residents(&id, end);
                     }
                 }
                 Out::Stats { host, result } => {
@@ -364,23 +365,15 @@ impl App {
         // a bot's conversation has its own sound; other threads stay quiet as before
         let sound = if thread.bot_id.is_some() { self.sound_for(alerts::Kind::Bot) } else { None };
         let face = self.state.thread_bot(id).map(|b| alerts::Face::Bot(b.avatar));
-        self.desktop_alert(ctx, id.to_owned(), summary, body, sound, face);
+        self.desktop_alert(ctx, id.to_owned(), summary, body, sound, face, false);
     }
 
     /// A notification of the system; a click on it sends `id` to the window (a thread, or a person).
-    pub(super) fn desktop_alert(&self, ctx: &egui::Context, id: String, summary: String, body: String, sound: Option<&'static str>, face: Option<alerts::Face>) {
-        let (ctx, clicks) = (ctx.clone(), self.notice_clicks.0.clone());
+    pub(super) fn desktop_alert(&self, ctx: &egui::Context, id: String, summary: String, body: String, sound: Option<&'static str>, face: Option<alerts::Face>, reply: bool) {
+        let (ctx, clicks, replies) = (ctx.clone(), self.notice_clicks.0.clone(), self.notice_replies.0.clone());
+        let _ = (&replies, reply);
         // Desktop notification services can block while connecting.
         std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            {
-                static INIT: std::sync::Once = std::sync::Once::new();
-                INIT.call_once(|| {
-                    if std::env::current_exe().is_ok_and(|path| path.ends_with("Contents/MacOS/V9 Code")) {
-                        let _ = notify_rust::set_application("dev.v9code.client");
-                    }
-                });
-            }
             // the face of the person or bot it is from (made here: a person's picture may have to be fetched).
             // macOS shows it at the right of the notification; the icon at the left is always the app's own
             let file = face.as_ref().and_then(alerts::face_file).map(|f| f.to_string_lossy().into_owned());
@@ -396,13 +389,49 @@ impl App {
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             notification.action("default", "Open");
+            #[cfg(windows)]
+            {
+                alerts::register_app_id();
+                notification.app_id(alerts::APP_ID);
+            }
+            // macOS: a field to type the answer in, under the notification (what the person said to this one)
+            #[cfg(target_os = "macos")]
+            if reply {
+                notification.reply("回复…");
+            }
             match notification.show() {
+                // Windows tells a click on the toast from its being closed by the kind of response
+                #[cfg(windows)]
+                Ok(handle) => {
+                    let _ = handle.wait_for_response(move |response: &notify_rust::NotificationResponse| {
+                        if matches!(response, notify_rust::NotificationResponse::Default) && clicks.send(id).is_ok() {
+                            ctx.request_repaint();
+                        }
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                Ok(handle) => {
+                    let _ = handle.wait_for_response(move |response: &notify_rust::NotificationResponse| match response {
+                        notify_rust::NotificationResponse::Reply(text) if !text.trim().is_empty() => {
+                            if replies.send((id.clone(), text.clone())).is_ok() {
+                                ctx.request_repaint();
+                            }
+                        }
+                        notify_rust::NotificationResponse::Default => {
+                            if clicks.send(id.clone()).is_ok() {
+                                ctx.request_repaint();
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+                #[cfg(all(not(windows), not(target_os = "macos")))]
                 Ok(handle) => handle.wait_for_action(move |action| {
                     if action == "default" && clicks.send(id).is_ok() {
                         ctx.request_repaint();
                     }
                 }),
-                Err(err) => eprintln!("Desktop notification failed: {err}"),
+                Err(err) => alerts::log_failure(&format!("Desktop notification failed: {err}")),
             }
         });
     }

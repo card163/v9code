@@ -129,6 +129,13 @@ pub struct Thread {
     /// ask_user) during this task, so its closing words are not copied there again.
     #[serde(skip)]
     pub posted: bool,
+    /// The bots (ids) that stay in this conversation: after each turn they may chime in, without an @.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residents: Vec<String>,
+    /// For a bot's own conversation: the task it is on is listening in on a conversation, not a request; saying
+    /// nothing (PASS) or failing leaves no trace there.
+    #[serde(skip)]
+    pub watching: bool,
     /// The mode, model and effort the user picked for this thread.
     #[serde(default)]
     pub chosen: Chosen,

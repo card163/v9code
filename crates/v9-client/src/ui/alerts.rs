@@ -106,6 +106,41 @@ pub(super) fn face_file(face: &Face) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
+/// The identity of this app for the notifications of Windows (its name and its icon at the top of each).
+#[cfg(windows)]
+pub(super) const APP_ID: &str = "dev.v9code.client";
+
+/// Tells Windows who `APP_ID` is, once: a program that was not installed as a "modern" app is only allowed to
+/// notify under an identity that is registered for it (without one the toast is not shown at all).
+#[cfg(windows)]
+pub(super) fn register_app_id() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use std::os::windows::process::CommandExt;
+        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_ID}");
+        let set = |name: &str, value: &str| {
+            let _ = std::process::Command::new("reg")
+                .args(["add", &key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"])
+                .creation_flags(0x0800_0000) // no console window
+                .output();
+        };
+        set("DisplayName", "V9 Code");
+        if let Some(icon) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("v9.ico"))).filter(|p| p.exists()) {
+            set("IconUri", &icon.to_string_lossy());
+        }
+    });
+}
+
+/// Why a notification of the system was not shown, in a file in the temporary folder (a program of the window
+/// system has no console to say it to).
+pub(super) fn log_failure(what: &str) {
+    use std::io::Write;
+    eprintln!("{what}");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("v9-notice.log")) {
+        let _ = writeln!(file, "{} {what}", usage::now_secs());
+    }
+}
+
 /// How a conversation with a person is named in a notice (a click on the notice opens it).
 pub(super) fn peer_target(user: u64) -> String {
     format!("peer:{user}")
@@ -121,7 +156,9 @@ impl App {
     /// `target` is what a click opens: a thread's id, or [`peer_target`].
     pub(super) fn alert(&mut self, ctx: &egui::Context, kind: Kind, target: Option<String>, title: String, body: String, face: Option<Face>) {
         self.push_notice(target.as_deref(), Some(title.clone()), body.clone());
-        self.desktop_alert(ctx, target.unwrap_or_default(), title, body, self.sound_for(kind), face);
+        // a notification about a person can be answered in the notification itself (where the system has that)
+        let reply = kind == Kind::Team;
+        self.desktop_alert(ctx, target.unwrap_or_default(), title, body, self.sound_for(kind), face, reply);
     }
 
     /// Whether the window is in front, so that what is shown in it is seen.
@@ -140,6 +177,10 @@ impl App {
                 }
                 None => per_person.push((user, 1, preview)),
             }
+        }
+        // a bot that helps with the chat looks at what came in
+        for (user, ..) in &per_person {
+            self.assist_dm(*user);
         }
         for (user, count, preview) in per_person {
             // the conversation is open in the window in front: it is being read

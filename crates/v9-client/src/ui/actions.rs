@@ -554,12 +554,27 @@ impl App {
             "comment_issue" => {
                 let id = args["id"].as_u64().ok_or("\"id\" is required")?;
                 let body = args["body"].as_str().ok_or("\"body\" is required")?;
+                // what a bot writes is marked as a bot's
+                let body = match self.state.thread_bot(thread) {
+                    Some(b) if !body.trim_start().starts_with(super::dm_assist::TAG) => format!("{} {}: {}", super::dm_assist::TAG, b.name.trim(), body.trim()),
+                    _ => body.to_string(),
+                };
                 let session = self.account.session();
-                self.teams.agent_comment(session, id, body)
+                self.teams.agent_comment(session, id, &body)
             }
             "dm_contacts" => Ok(self.direct.agent_contacts()),
             "dm_read" => self.direct.agent_read(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["limit"].as_u64().unwrap_or(20).min(100) as usize),
-            "dm_send" => self.direct.agent_send(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["text"].as_str().ok_or("\"text\" is required")?),
+            "dm_send" => {
+                let text = args["text"].as_str().ok_or("\"text\" is required")?;
+                // what a bot sends is marked as a bot's
+                let text = match self.state.thread_bot(thread) {
+                    Some(b) if !text.trim_start().starts_with(super::dm_assist::TAG) => format!("{} {}: {}", super::dm_assist::TAG, b.name.trim(), text.trim()),
+                    _ => text.to_string(),
+                };
+                self.direct.agent_send(args["peer"].as_u64().ok_or("\"peer\" is required")?, &text)
+            }
+            "issue_draft" => self.teams.agent_issue_draft(args["id"].as_u64().ok_or("\"id\" is required")?, args["text"].as_str().ok_or("\"text\" is required")?),
+            "dm_draft" => self.direct.agent_draft(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["text"].as_str().ok_or("\"text\" is required")?),
             "ask_user" => {
                 let text = args["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("\"text\" is required")?;
                 let target = match args["id"].as_str().map(str::trim).filter(|i| !i.is_empty()) {
@@ -609,7 +624,7 @@ impl App {
                 let reply: String = if reply.chars().count() > MAX_REPLY_CHARS { reply.chars().take(MAX_REPLY_CHARS).chain("… (cut)".chars()).collect() } else { reply };
                 Ok(json!({"id": t.id, "title": t.title, "busy": busy, "reply": if busy { None } else { Some(reply) }, "problem": if busy { None } else { t.last_failure() }}))
             }
-            other => Err(format!("unknown operation {other:?}")),
+            other => self.run_more_op(thread, other, args).unwrap_or_else(|| Err(format!("unknown operation {other:?}"))),
         }
     }
 }

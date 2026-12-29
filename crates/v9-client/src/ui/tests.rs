@@ -4019,3 +4019,142 @@ fn platform_connections_come_with_their_address_and_token_and_are_connected_to_d
     assert_eq!(address, "wss://platform.example/ws/preset/7");
     assert_eq!(token, app.account.relay(7).unwrap().1);
 }
+
+#[test]
+fn an_agent_manages_threads_projects_and_bots_like_the_user_and_confirms_what_cannot_be_undone() {
+    use serde_json::json;
+    let (mut app, _ctx, me) = chat_app(2, false);
+    let other = app.state.new_thread("c", None);
+    // a project: added, renamed, pinned
+    let added = app.run_agent_op(&me, "add_project", &json!({"path": "/tmp/agent-made/", "name": "Made"})).unwrap();
+    let pid = added["id"].as_str().unwrap().to_string();
+    assert_eq!(app.state.project(&pid).unwrap().path, "/tmp/agent-made");
+    assert!(app.run_agent_op(&me, "add_project", &json!({"path": "/tmp/agent-made"})).is_err(), "not twice");
+    assert!(app.run_agent_op(&me, "add_project", &json!({"path": "relative/dir"})).is_err());
+    app.run_agent_op(&me, "update_project", &json!({"id": "made", "name": "Renamed", "pinned": true})).unwrap();
+    assert!(app.state.project(&pid).is_some_and(|p| p.name == "Renamed" && p.pinned));
+    // a thread: renamed; deleting needs the confirmation, and never the one it works in
+    app.run_agent_op(&me, "rename_thread", &json!({"id": other, "title": "Fresh title\nsecond line"})).unwrap();
+    assert_eq!(app.state.thread(&other).unwrap().title, "Fresh title");
+    assert!(app.run_agent_op(&me, "delete_thread", &json!({"id": other})).unwrap_err().contains("confirm"));
+    assert!(app.state.thread(&other).is_some());
+    assert!(app.run_agent_op(&me, "delete_thread", &json!({"id": me, "confirm": true})).is_err());
+    app.run_agent_op(&me, "delete_thread", &json!({"id": other, "confirm": true})).unwrap();
+    assert!(app.state.thread(&other).is_none());
+    assert!(app.run_agent_op(&me, "remove_project", &json!({"id": pid})).unwrap_err().contains("confirm"));
+    app.run_agent_op(&me, "remove_project", &json!({"id": pid, "confirm": true})).unwrap();
+    assert!(app.state.project(&pid).is_none());
+    // bots: created, found by @mention, changed, refused when the name is taken, deleted with confirmation
+    let made = app.run_agent_op(&me, "create_bot", &json!({"name": "Night Owl", "instructions": "Review code at night.", "avatar": 3})).unwrap();
+    assert_eq!(made["mention"], "@NightOwl");
+    assert!(app.run_agent_op(&me, "create_bot", &json!({"name": "night owl", "instructions": "x"})).is_err());
+    assert!(app.run_agent_op(&me, "create_bot", &json!({"name": "Bad", "instructions": "x", "avatar": 99})).is_err());
+    assert!(app.run_agent_op(&me, "create_bot", &json!({"name": "NoRole"})).is_err());
+    assert_eq!(app.state.bot.profiles.len(), 1, "failed attempts leave nothing behind");
+    app.run_agent_op(&me, "update_bot", &json!({"id": "@nightowl", "instructions": "Review at dawn.", "avatar": 5})).unwrap();
+    let listed = app.run_agent_op(&me, "list_bots", &json!({})).unwrap();
+    assert_eq!(listed["bots"][0]["instructions"], "Review at dawn.");
+    assert_eq!(listed["bots"][0]["avatar"], 5);
+    assert_eq!(app.state.selected.as_deref(), Some(me.as_str()), "the conversation on screen stays");
+    assert!(app.run_agent_op(&me, "delete_bot", &json!({"id": "Night Owl"})).unwrap_err().contains("confirm"));
+    app.run_agent_op(&me, "delete_bot", &json!({"id": "Night Owl", "confirm": true})).unwrap();
+    assert!(app.state.bot.profiles.is_empty());
+}
+
+#[test]
+fn an_agent_types_into_and_reads_the_terminal_and_runs_git_on_its_project() {
+    use serde_json::json;
+    let (mut app, _ctx, me) = chat_app(1, false);
+    // no running agent, no shell
+    assert!(app.run_agent_op(&me, "terminal_list", &json!({})).is_err());
+    app.state.thread_mut(&me).unwrap().live = true;
+    let mut term = crate::model::Terminal::new("t1".into(), 24, 80);
+    term.feed(b"hello from the shell\r\n$ ");
+    let t = app.state.thread_mut(&me).unwrap();
+    t.terminals.push(term);
+    t.active_term = Some("t1".into());
+    let listed = app.run_agent_op(&me, "terminal_list", &json!({})).unwrap();
+    assert_eq!(listed["terminals"][0]["id"], "t1");
+    let read = app.run_agent_op(&me, "terminal_read", &json!({})).unwrap();
+    assert!(read["screen"].as_str().unwrap().contains("hello from the shell"));
+    assert!(app.run_agent_op(&me, "terminal_send", &json!({})).is_err(), "nothing to type");
+    assert!(app.run_agent_op(&me, "terminal_send", &json!({"key": "f13"})).is_err());
+    assert!(app.run_agent_op(&me, "terminal_send", &json!({"text": "ls", "term": "nope"})).is_err());
+    app.run_agent_op(&me, "terminal_send", &json!({"text": "ls"})).unwrap();
+    app.run_agent_op(&me, "terminal_send", &json!({"key": "ctrl-c"})).unwrap();
+    app.run_agent_op(&me, "terminal_close", &json!({"term": "t1"})).unwrap();
+    assert!(app.state.thread(&me).unwrap().terminals.is_empty());
+    // git: needs a project; then it works on that folder
+    assert!(app.run_agent_op(&me, "git_status", &json!({})).is_err());
+    let dir = std::env::temp_dir().join(format!("v9-agent-proj-{}", crate::model::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+    let made = app.run_agent_op(&me, "add_project", &json!({"path": dir.to_string_lossy(), "name": "G"})).unwrap();
+    std::fs::write(dir.join("f.txt"), "x\n").unwrap();
+    let s = app.run_agent_op(&me, "git_status", &json!({"project": "g"})).unwrap();
+    assert_eq!(s["files"][0]["path"], "f.txt");
+    app.run_agent_op(&me, "git_stage", &json!({"project": made["id"], "paths": ["f.txt"]})).unwrap();
+    assert_eq!(app.run_agent_op(&me, "git_status", &json!({"project": "G"})).unwrap()["files"][0]["staged"], "A");
+    let _ = std::fs::remove_dir_all(&dir);
+    // team issues: refused without a sign-in, and with a wrong kind
+    assert!(app.run_agent_op(&me, "create_issue", &json!({"project": 1, "title": "t"})).is_err());
+    assert!(app.run_agent_op(&me, "todo_issue", &json!({"id": 1})).is_err());
+}
+
+#[test]
+fn a_resident_bot_listens_in_after_a_turn_and_chimes_in_only_when_it_has_something_to_say() {
+    use super::bot_report::End;
+    use serde_json::json;
+    let (mut app, _ctx, source) = chat_app(1, false);
+    app.state.bot.profiles.push(crate::model::Bot { name: "Code Helper".into(), instructions: "review".into(), ..Default::default() });
+    let bot = app.state.bot.profiles[0].id.clone();
+    // made a resident through the app op, and shown among the participants without having said anything
+    app.run_agent_op(&source, "join_thread", &json!({"id": source, "bot": "@CodeHelper"})).unwrap();
+    assert_eq!(app.state.bot_participants(&source).len(), 1);
+    // a turn ends: the bot is shown the conversation, as a listening task for it
+    app.watch_by_residents(&source, End::Finished);
+    let mine = app.state.bot_thread(&bot).expect("the bot got a conversation of its own");
+    let t = app.state.thread(&mine).unwrap();
+    assert_eq!(t.serves.as_deref(), Some(source.as_str()));
+    assert!(t.watching);
+    assert!(matches!(t.items.iter().rev().find(|i| matches!(i, Item::User(_))), Some(Item::User(x)) if x.contains("listening in") && x.contains("PASS") && x.contains("question 0")));
+    // it has nothing to add: nothing appears, and no trace of the task is left
+    idle(&mut app, &mine);
+    app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("PASS".into()));
+    let before = app.state.thread(&source).unwrap().items.len();
+    app.finish_bot_turn(&mine, End::Finished);
+    assert_eq!(app.state.thread(&source).unwrap().items.len(), before);
+    assert!(!app.state.thread(&mine).unwrap().watching && app.state.thread(&mine).unwrap().serves.is_none());
+    // right away again: the bot waits between two turns
+    app.watch_by_residents(&source, End::Finished);
+    assert!(app.state.thread(&mine).unwrap().serves.is_none(), "cool-down");
+    app.watch_at.clear();
+    // it has something to say: that is put into the conversation under its name
+    app.watch_by_residents(&source, End::Finished);
+    idle(&mut app, &mine);
+    app.state.thread_mut(&mine).unwrap().items.push(Item::Agent("The cache key ignores the user id.".into()));
+    app.finish_bot_turn(&mine, End::Finished);
+    let t = app.state.thread(&source).unwrap();
+    assert!(matches!(t.items.last(), Some(Item::Agent(x)) if x == "**Code Helper**\n\nThe cache key ignores the user id."));
+    // two bot messages in a row, nobody writing in between: no more listening, until a person writes
+    app.watch_at.clear();
+    app.state.thread_mut(&source).unwrap().items.push(Item::Agent("**Code Helper**\n\nAnd another thing.".into()));
+    idle(&mut app, &mine);
+    app.watch_by_residents(&source, End::Finished);
+    assert!(app.state.thread(&mine).unwrap().serves.is_none(), "bots do not talk among themselves");
+    // a stopped or failed turn is not listened to; a bot that is named with an @ is answered by the @ already
+    app.state.thread_mut(&source).unwrap().items.push(Item::User("@CodeHelper take a look".into()));
+    app.watch_by_residents(&source, End::Failed);
+    app.watch_by_residents(&source, End::Finished);
+    assert!(app.state.thread(&mine).unwrap().serves.is_none());
+    // a failure of a listening task is silent
+    app.state.thread_mut(&source).unwrap().items.push(Item::User("thanks".into()));
+    app.watch_by_residents(&source, End::Finished);
+    idle(&mut app, &mine);
+    let before = app.state.thread(&source).unwrap().items.len();
+    app.finish_bot_turn(&mine, End::Failed);
+    assert_eq!(app.state.thread(&source).unwrap().items.len(), before);
+    // and it can leave
+    app.run_agent_op(&source, "leave_thread", &json!({"id": source, "bot": "Code Helper"})).unwrap();
+    assert!(app.state.thread(&source).unwrap().residents.is_empty());
+}

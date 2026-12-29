@@ -22,6 +22,7 @@ use crate::theme::{self, Tip};
 pub(crate) mod document;
 mod account;
 mod alerts;
+mod permission;
 mod admin;
 mod awake;
 mod device_icon;
@@ -52,7 +53,11 @@ mod skills_page;
 mod mobile;
 mod sidebar;
 mod cli;
+mod agent_ops;
 mod bot_report;
+mod dm_assist;
+mod issue_assist;
+mod resident;
 mod direct;
 mod teams;
 mod statusbar;
@@ -270,6 +275,12 @@ pub struct App {
     speaking_bot: Option<String>,
     /// Tasks for a bot that is busy with another one: (message, the conversation it came from), in order, by the bot's own conversation.
     missions: HashMap<String, std::collections::VecDeque<(String, String)>>,
+    /// When each resident bot last listened in on a conversation: (conversation, bot).
+    watch_at: HashMap<(String, String), Instant>,
+    /// When a bot last answered a person on its own (private chats), for the hourly limit.
+    dm_auto: HashMap<u64, Vec<Instant>>,
+    /// The same for the comments of team issues, per issue.
+    issue_auto: HashMap<u64, Vec<Instant>>,
     bot_editor: Option<crate::model::Bots>,
     skills: SkillsView,
     probes: std::collections::HashMap<String, String>,
@@ -403,7 +414,10 @@ pub struct App {
     /// Successful turns awaiting the next switch away from the app.
     completed_threads: std::collections::HashSet<String>,
     pending_notices: HashMap<String, (String, Instant)>,
+    permission: permission::Permission,
     notice_clicks: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+    /// What was typed into a notification of the system: which notice (a person) and the words.
+    notice_replies: (std::sync::mpsc::Sender<(String, String)>, std::sync::mpsc::Receiver<(String, String)>),
     /// The notification center (the bell in the status bar).
     notices: notices::Notices,
     questions: HashMap<String, StreamedQuestion>,
@@ -490,6 +504,9 @@ impl App {
             greet: Vec::new(),
             speaking_bot: None,
             missions: HashMap::new(),
+            watch_at: HashMap::new(),
+            dm_auto: HashMap::new(),
+            issue_auto: HashMap::new(),
             bot_editor: None,
             skills: SkillsView::default(),
             state,
@@ -602,7 +619,9 @@ impl App {
             queue: HashMap::new(),
             completed_threads: Default::default(),
             pending_notices: HashMap::new(),
+            permission: Default::default(),
             notice_clicks: std::sync::mpsc::channel(),
+            notice_replies: std::sync::mpsc::channel(),
             notices: Default::default(),
             require_login: !cfg!(test),
             questions: HashMap::new(),
@@ -702,6 +721,13 @@ impl eframe::App for App {
         while let Ok(id) = self.notice_clicks.1.try_recv() {
             self.open_notice(ctx, id);
         }
+        // a quick reply typed into a notification of the system goes to that person
+        while let Ok((id, text)) = self.notice_replies.1.try_recv() {
+            if let Some(user) = id.strip_prefix("peer:").and_then(|u| u.parse::<u64>().ok()) {
+                self.direct.reply(user, &text);
+                ctx.request_repaint();
+            }
+        }
         self.tend_account(ctx);
         let events = self.account.take_direct_events();
         self.direct.tick(self.account.session(), events, self.account.identity(), &self.path, ctx);
@@ -780,6 +806,7 @@ impl eframe::App for App {
         }
 
         self.topbar(ui, &mut actions);
+        self.permission_strip(ui);
         self.statusbar(ui);
         self.cli.poll();
         self.deliver_cli_messages();
@@ -817,6 +844,9 @@ impl eframe::App for App {
                     .and_then(|id| self.direct.contacts.iter().find(|c| c.id == id))
                     .and_then(|c| c.picture.as_deref())
                     .and_then(|url| self.teams.contact_picture(url));
+                // this user's own picture and name, for the small faces of their answers
+                self.direct.own_face = self.avatar_tex.as_ref().map(|t| egui::Image::new((t.1.id(), egui::Vec2::splat(22.0))));
+                self.direct.own_name = self.account.user().map(|u| u.display_name.clone()).unwrap_or_default();
                 self.direct.panel(ui);
             } else if self.teams.open && self.teams.has_project() {
                 self.teams.panel(ui, &self.state.projects, &self.avatar_tex, self.account.session());

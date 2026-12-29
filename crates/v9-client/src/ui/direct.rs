@@ -2,12 +2,14 @@
 mod history;
 mod link;
 mod network;
+mod emoji;
+mod menu;
 use super::*;
 use crate::{
     account::{api_error, request, DirectEvent, Session},
     remote::secure,
 };
-use history::{is_image, Attached, Blob, History, Message, Packet, MAX_FILE, MAX_FILES, MAX_TOTAL};
+use history::{is_image, Attached, Blob, History, Message, Op, Packet, Quote, MAX_FILE, MAX_FILES, MAX_TOTAL};
 use link::{Change, Link};
 use network::{Directory, Signal};
 use serde::Deserialize;
@@ -60,14 +62,43 @@ pub(super) struct Direct {
     mail_retry: Option<std::time::Instant>,
     inbox: Option<mpsc::Receiver<Result<network::Inbox, String>>>,
     fetch_inbox: bool,
+    /// The box is to take the keys (after a click on reply or edit in the menu).
+    focus_box: bool,
+    /// The message the next one answers, and in which conversation.
+    replying: Option<(u64, Quote)>,
+    /// The message of mine whose words are being changed in the box: (conversation, id).
+    editing: Option<(u64, String)>,
+    /// The menu of a message that is open.
+    menu: Option<menu::Open>,
+    /// Choosing messages (to copy or delete): the ones chosen so far, by id.
+    chosen: Option<HashSet<String>>,
+    /// A message the list is to scroll to (the pinned one that was clicked).
+    scroll_to: Option<String>,
     /// New messages from other people, for the window to tell the user about: (who, what it says).
     alerts: Vec<(u64, String)>,
     /// The picture of the open contact, set by the app before drawing the panel.
     pub face: Option<egui::Image<'static>>,
+    /// This user's own picture and name (shown with their emoji answers).
+    pub own_face: Option<egui::Image<'static>>,
+    pub own_name: String,
     /// Height of the floating message box, so that the list leaves room under it.
     box_h: f32,
 }
 impl Direct {
+    /// An answer typed into a notification: what they wrote to this person is read now, and the answer is sent.
+    pub(super) fn reply(&mut self, peer: u64, text: &str) {
+        let unseen: Vec<Message> = self.history.list(peer).iter().filter(|m| !m.mine && !m.seen).cloned().collect();
+        for mut m in unseen {
+            m.seen = true;
+            if self.commit(peer, &m, true) {
+                let packet = m.packet(&self.history);
+                self.send_to(peer, &packet);
+            }
+        }
+        if let Err(e) = self.agent_send(peer, text) {
+            self.error = Some(e);
+        }
+    }
     /// The new messages of other people since last asked.
     pub(super) fn take_alerts(&mut self) -> Vec<(u64, String)> {
         std::mem::take(&mut self.alerts)
@@ -90,6 +121,30 @@ impl Direct {
         let rows = self.history.list(peer);
         let rows = &rows[rows.len().saturating_sub(limit)..];
         Ok(serde_json::json!({"peer": c.id, "name": c.name, "messages": rows.iter().map(|m| serde_json::json!({"from": if m.mine {"me"} else {"them"}, "text": m.text, "at": m.at, "delivered": m.delivered, "seen": m.seen})).collect::<Vec<_>>()}))
+    }
+    /// The last messages with a person, oldest first: (mine, text).
+    pub(super) fn tail(&self, peer: u64, n: usize) -> Vec<(bool, String)> {
+        let rows = self.history.list(peer);
+        rows[rows.len().saturating_sub(n)..].iter().map(|m| (m.mine, m.text.clone())).collect()
+    }
+    /// Puts a suggested answer in the box of a person, for the user to read and send. What the user has
+    /// started to write stays; the suggestion follows it.
+    pub(super) fn agent_draft(&mut self, peer: u64, text: &str) -> Result<serde_json::Value, String> {
+        if !self.contacts.iter().any(|c| c.id == peer) {
+            return Err("no such contact: see dm_contacts".into());
+        }
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > 4000 {
+            return Err("\"text\" must have 1 to 4000 characters".into());
+        }
+        let d = self.drafts.entry(peer).or_default();
+        if !d.trim().is_empty() {
+            d.push('\n');
+        } else {
+            d.clear();
+        }
+        d.push_str(text);
+        Ok(serde_json::json!({"peer": peer, "note": "left in the message box: the user decides whether to send it"}))
     }
     /// Queues a message to a contact and sends it over the direct link when there is one.
     pub(super) fn agent_send(&mut self, peer: u64, text: &str) -> Result<serde_json::Value, String> {
@@ -121,8 +176,8 @@ impl Direct {
     fn summaries(&mut self) {
         for c in &mut self.contacts {
             let rows = self.history.list(c.id);
-            c.unread = rows.iter().filter(|m| !m.mine && !m.seen).count();
-            if let Some(m) = rows.last() {
+            c.unread = rows.iter().filter(|m| !m.mine && !m.seen && !m.deleted).count();
+            if let Some(m) = rows.iter().rev().find(|m| !m.deleted) {
                 c.preview = if m.text.trim().is_empty() {
                     m.files.first().map_or(String::new(), |a| {
                         format!("{} {}", if is_image(&a.name) { "[图片]" } else { "[文件]" }, a.name)
@@ -175,7 +230,7 @@ impl Direct {
     #[allow(clippy::collapsible_match)]
     fn receive(&mut self, user: u64, packet: Packet) {
         match packet {
-            Packet::Text { id, text, at, files }
+            Packet::Text { id, text, at, files, reply }
                 if user != self.me
                     && at <= 253_402_300_799
                     && uuid::Uuid::parse_str(&id).is_ok()
@@ -199,6 +254,9 @@ impl Direct {
                     delivered: true,
                     seen: false,
                     files: kept,
+                    // what it answers, as the sender saw it: mine and theirs are the other way round here
+                    reply: reply.map(|q| Quote { text: q.text.chars().take(200).collect(), mine: !q.mine, ..q }),
+                    ..Default::default()
                 };
                 if self.commit(user, &m, true) {
                     if is_new {
@@ -212,6 +270,10 @@ impl Direct {
                     self.send_to(user, &Packet::Receipt { id: m.id, seen });
                 }
             }
+            // a change the other person made (a message they took back only for themselves is not theirs to send)
+            Packet::Op(op) if user != self.me && !matches!(op, Op::Delete { all: false, .. }) => self.changed(user, &op, false),
+            // a change made on another device of this user
+            Packet::Mirror { peer, op } if user == self.me && self.contacts.iter().any(|c| c.id == peer) => self.changed(peer, &op, true),
             Packet::Receipt { id, seen } if user != self.me => {
                 if let Some(mut m) = self
                     .history
@@ -266,8 +328,126 @@ impl Direct {
             list.push(path);
         }
     }
+    /// The menu of a message, while one is open: draws it and does what was picked.
+    fn menu_step(&mut self, ctx: &egui::Context, peer: u64) {
+        let Some(open) = &self.menu else { return };
+        let Some(message) = self.history.list(peer).iter().find(|m| m.id == open.id && !m.deleted).cloned() else {
+            self.menu = None;
+            return;
+        };
+        let people: Vec<(u64, String)> = self.contacts.iter().filter(|c| c.id != peer).map(|c| (c.id, c.name.clone())).collect();
+        let Some(pick) = menu::show(ctx, &mut self.menu, &message, &people) else { return };
+        let at = usage::now_millis();
+        let id = message.id.clone();
+        match pick {
+            menu::Pick::React(emoji) => self.change(peer, Op::React { id, emoji, at }),
+            menu::Pick::Reply => {
+                self.replying = Some((peer, Quote { id, text: Self::gist(&message), mine: message.mine }));
+                self.editing = None;
+                self.focus_box = true;
+            }
+            menu::Pick::Copy => ctx.copy_text(message.text.clone()),
+            menu::Pick::Edit => {
+                self.drafts.insert(peer, message.text.clone());
+                self.editing = Some((peer, id));
+                self.replying = None;
+                self.focus_box = true;
+            }
+            menu::Pick::Pin(on) => self.change(peer, Op::Pin { id, on, at }),
+            menu::Pick::Forward(to) => self.forward(to, &message),
+            menu::Pick::Choose => self.chosen = Some(std::iter::once(id).collect()),
+            menu::Pick::Delete => self.change(peer, Op::Delete { id, all: message.mine, at }),
+        }
+        ctx.request_repaint();
+    }
+
+    /// A change of a message came in (or was made here): keeps it, and the list of conversations up to date.
+    fn changed(&mut self, peer: u64, op: &Op, by_me: bool) {
+        match self.history.apply(peer, op, by_me) {
+            Ok(true) => self.summaries(),
+            Ok(false) => {}
+            Err(e) => self.error = Some(format!("无法保存私聊：{e}")),
+        }
+    }
+
+    /// Changes a message of this conversation: here, for the other person (unless it is only this side that forgets a
+    /// message) and for the other devices of this user.
+    fn change(&mut self, peer: u64, op: Op) {
+        let by_me = true;
+        match self.history.apply(peer, &op, by_me) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                self.error = Some(format!("无法保存私聊：{e}"));
+                return;
+            }
+        }
+        self.summaries();
+        if !matches!(op, Op::Delete { all: false, .. }) {
+            self.send_to(peer, &Packet::Op(op.clone()));
+        }
+        self.send_to(self.me, &Packet::Mirror { peer, op });
+    }
+
+    /// Sends a new message: kept here, over the link when there is one, at the platform's mailbox when there is none.
+    fn post(&mut self, peer: u64, text: String, blobs: Vec<Blob>, reply: Option<Quote>) -> bool {
+        let id = uuid::Uuid::new_v4().to_string();
+        let files = match self.history.store(&id, &blobs) {
+            Ok(files) => files,
+            Err(e) => {
+                self.error = Some(format!("无法保存附件：{e}"));
+                return false;
+            }
+        };
+        let m = Message {
+            id,
+            mine: true,
+            text,
+            at: usage::now_secs(),
+            files,
+            reply,
+            ..Default::default()
+        };
+        if !self.commit(peer, &m, true) {
+            return false;
+        }
+        self.send_to(peer, &m.packet(&self.history));
+        if !self.links.values().any(|l| l.user == peer) {
+            self.refresh();
+        }
+        true
+    }
+
+    /// Sends a message of the conversation on to another person: its words and its files, as a new message.
+    fn forward(&mut self, to: u64, m: &Message) {
+        let blobs = self.history.blobs(m);
+        self.post(to, m.text.clone(), blobs, None);
+    }
+
+    /// What the message is, in a few words (for a quote, or for the bar of the pinned one).
+    fn gist(m: &Message) -> String {
+        if m.text.trim().is_empty() {
+            m.files.first().map_or(String::new(), |a| format!("{} {}", if is_image(&a.name) { "[图片]" } else { "[文件]" }, a.name))
+        } else {
+            m.text.chars().take(120).collect()
+        }
+    }
+
     fn enqueue(&mut self, peer: u64) {
         let text = self.drafts.get(&peer).map_or("", |s| s.trim()).to_owned();
+        // the words of a message of mine are being changed: the box holds the new ones
+        if let Some((p, id)) = self.editing.clone().filter(|(p, _)| *p == peer) {
+            self.editing = None;
+            self.drafts.remove(&peer);
+            if !text.is_empty() {
+                let old = self.history.list(p).iter().find(|m| m.id == id).map(|m| m.text.clone());
+                if old.as_deref() != Some(text.as_str()) {
+                    let at = usage::now_millis();
+                    self.change(p, Op::Edit { id, text, at });
+                }
+            }
+            return;
+        }
         let paths = self.attach.get(&peer).cloned().unwrap_or_default();
         if text.is_empty() && paths.is_empty() {
             return;
@@ -286,30 +466,10 @@ impl Direct {
                 }
             }
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        let files = match self.history.store(&id, &blobs) {
-            Ok(files) => files,
-            Err(e) => {
-                self.error = Some(format!("无法保存附件：{e}"));
-                return;
-            }
-        };
-        let m = Message {
-            id,
-            mine: true,
-            text,
-            at: usage::now_secs(),
-            seen: false,
-            delivered: false,
-            files,
-        };
-        if self.commit(peer, &m, true) {
+        let reply = self.replying.take().filter(|(p, _)| *p == peer).map(|(_, q)| q);
+        if self.post(peer, text, blobs, reply) {
             self.drafts.remove(&peer);
             self.attach.remove(&peer);
-            self.send_to(peer, &m.packet(&self.history));
-            if !self.links.values().any(|l| l.user == peer) {
-                self.refresh();
-            }
         }
     }
     pub fn panel(&mut self, ui: &mut egui::Ui) {
@@ -327,6 +487,7 @@ impl Direct {
             "未直连 · 消息保留在本机待发送"
         };
         let mut retry = false;
+        let mut unpin: Option<String> = None;
         let mut send = false;
         let mut read = Vec::new();
         let rows: Vec<Message> = self.history.list(id).to_vec();
@@ -370,6 +531,33 @@ impl Direct {
                 let (line, _) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.), egui::Sense::hover());
                 ui.painter().rect_filled(line, 0., p.line);
+                // the message that is kept on top: a click goes to it, the cross lets it go
+                if let Some(m) = rows.iter().rev().find(|m| m.pinned && !m.deleted) {
+                    let (bar, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(bar, 0., p.bubble.gamma_multiply(0.4));
+                    }
+                    icons::paint_scaled(ui.painter(), Icon::Pin, egui::pos2(bar.left() + 28., bar.center().y), p.accent, 0.9);
+                    ui.painter().text(egui::pos2(bar.left() + 48., bar.center().y), egui::Align2::LEFT_CENTER, "置顶消息", egui::FontId::proportional(12.5), p.accent);
+                    let mut job = egui::text::LayoutJob::simple_singleline(Self::gist(m), egui::FontId::proportional(13.5), p.text);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width((bar.width() - 190.).max(40.));
+                    let galley = ui.painter().layout_job(job);
+                    ui.painter().galley(egui::pos2(bar.left() + 116., bar.center().y - galley.size().y / 2.), galley, p.text);
+                    let cross = egui::Rect::from_center_size(egui::pos2(bar.right() - 24., bar.center().y), egui::vec2(22., 22.));
+                    let cross_resp = ui.interact(cross, ui.make_persistent_id(("dm-unpin", &m.id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().circle(cross.center(), 9.5, if cross_resp.hovered() { p.bubble } else { p.card }, egui::Stroke::new(1., p.line));
+                    for d in [egui::vec2(1., 1.), egui::vec2(1., -1.)] {
+                        ui.painter().line_segment([cross.center() - d * 3.5, cross.center() + d * 3.5], egui::Stroke::new(1.3, p.text));
+                    }
+                    if cross_resp.clicked() {
+                        unpin = Some(m.id.clone());
+                    } else if resp.clicked() {
+                        self.scroll_to = Some(m.id.clone());
+                    }
+                    let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.), egui::Sense::hover());
+                    ui.painter().rect_filled(sep, 0., p.line);
+                }
                 let width = ui.available_width();
                 let col = (width - 2. * f32::from(gutter)).clamp(200., 760.);
                 let avail = ui.available_rect_before_wrap();
@@ -422,6 +610,13 @@ impl Direct {
                 );
                 let mut pick = false;
                 let mut remove = None;
+                let want_focus = std::mem::take(&mut self.focus_box);
+                let mut cancel_context = false;
+                // 0: nothing, 1: copy, 2: delete, 3: leave choosing
+                let mut chose = 0u8;
+                let chosen_count = self.chosen.as_ref().map_or(0, |set| set.len());
+                let in_reply = self.replying.clone().filter(|(peer, _)| *peer == id).map(|(_, q)| q);
+                let in_edit = self.editing.as_ref().is_some_and(|(peer, _)| *peer == id);
                 let floating = egui::Area::new(egui::Id::NULL.with(("dm_float", id)))
                     .order(egui::Order::Middle)
                     .pivot(egui::Align2::LEFT_BOTTOM)
@@ -455,6 +650,57 @@ impl Direct {
                             let paths: Vec<_> = pasted.iter().filter_map(|img| save_pasted(img)).collect();
                             if !paths.is_empty() {
                                 self.attach_paths(id, paths);
+                            }
+                        }
+                        // choosing messages: what can be done with them, in place of the box
+                        if self.chosen.is_some() {
+                            egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1., p.line)).corner_radius(22).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(format!("已选择 {chosen_count} 条")).color(p.text));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("取消").clicked() {
+                                            chose = 3;
+                                        }
+                                        if ui.add_enabled(chosen_count > 0, egui::Button::new(egui::RichText::new("删除").color(egui::Color32::from_rgb(230, 55, 45)))).clicked() {
+                                            chose = 2;
+                                        }
+                                        if ui.add_enabled(chosen_count > 0, egui::Button::new("复制")).clicked() {
+                                            chose = 1;
+                                        }
+                                    });
+                                });
+                            });
+                            return;
+                        }
+                        // what the next message answers, or the words that are being changed
+                        if in_reply.is_some() || in_edit {
+                            egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1., p.line)).corner_radius(14).inner_margin(egui::Margin::symmetric(12, 7)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    icons::paint_scaled(ui.painter(), if in_edit { Icon::Edit } else { Icon::Undo }, ui.cursor().min + egui::vec2(9., 11.), p.accent, 0.9);
+                                    ui.add_space(24.);
+                                    ui.vertical(|ui| {
+                                        let who = match &in_reply {
+                                            Some(q) if q.mine => "回复 我".to_string(),
+                                            Some(_) => format!("回复 {name}"),
+                                            None => "编辑消息".to_string(),
+                                        };
+                                        ui.label(egui::RichText::new(who).size(12.5).color(p.accent));
+                                        if let Some(q) = &in_reply {
+                                            ui.add(egui::Label::new(egui::RichText::new(&q.text).size(13.).color(p.weak)).truncate());
+                                        }
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if widgets::circle_close(ui, &p).clicked() {
+                                            cancel_context = true;
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(6.);
+                            if focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                cancel_context = true;
                             }
                         }
                         let files = self.attach.get(&id).cloned().unwrap_or_default();
@@ -518,7 +764,7 @@ impl Direct {
                                                         .desired_rows(1)
                                                         .desired_width(f32::INFINITY)
                                                         .lock_focus(true)
-                                                        .hint_text("发消息。Shift+Enter 换行，可拖入或粘贴图片、文件。"),
+                                                        .hint_text(if in_edit { "修改消息，Enter 保存" } else { "发消息。Shift+Enter 换行，可拖入或粘贴图片、文件。" }),
                                                 )
                                             })
                                             .inner
@@ -543,7 +789,7 @@ impl Direct {
                                     )
                                     .inner;
                                 send = clicked || enter;
-                                if send {
+                                if send || want_focus {
                                     text.inner.request_focus();
                                 }
                             });
@@ -553,6 +799,34 @@ impl Direct {
                         list.remove(i);
                     }
                 }
+                if cancel_context {
+                    if in_edit {
+                        self.drafts.remove(&id);
+                    }
+                    self.editing = None;
+                    self.replying = None;
+                }
+                // what was done with the messages that were chosen
+                match chose {
+                    1 => {
+                        let set = self.chosen.take().unwrap_or_default();
+                        let text: Vec<&str> = rows.iter().filter(|m| set.contains(&m.id) && !m.deleted).map(|m| m.text.as_str()).collect();
+                        ui.ctx().copy_text(text.join("\n"));
+                    }
+                    2 => {
+                        let set = self.chosen.take().unwrap_or_default();
+                        let doomed: Vec<(String, bool)> = rows.iter().filter(|m| set.contains(&m.id)).map(|m| (m.id.clone(), m.mine)).collect();
+                        for (mid, mine) in doomed {
+                            self.change(id, Op::Delete { id: mid, all: mine, at: usage::now_millis() });
+                        }
+                    }
+                    3 => self.chosen = None,
+                    _ => {}
+                }
+                if let Some(pinned) = unpin {
+                    self.change(id, Op::Pin { id: pinned, on: false, at: usage::now_millis() });
+                }
+                self.menu_step(ui.ctx(), id);
                 let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
                 let mut paths: Vec<std::path::PathBuf> =
                     dropped.iter().map(|f| f.path().to_path_buf()).collect();
@@ -622,10 +896,17 @@ impl Direct {
                 );
             });
         }
-        let visible = &rows[rows.len().saturating_sub(self.limit)..];
+        // what was taken back is not shown
+        let shown: Vec<&Message> = rows[rows.len().saturating_sub(self.limit)..].iter().filter(|m| !m.deleted).collect();
+        let choosing = self.chosen.is_some();
+        // while choosing, the circles take some room at the left
+        let col = if choosing { col - 34. } else { col };
+        let press = ui.input(|i| i.pointer.secondary_pressed().then(|| i.pointer.interact_pos()).flatten());
+        let (mut open_menu, mut react, mut toggle) = (None, None, None);
         let stamp_of = |m: &Message| usage_resets::local_stamp(m.at);
         let mut last_day = String::new();
-        for (i, m) in visible.iter().enumerate() {
+        for (i, m) in shown.iter().enumerate() {
+            let m: &Message = m;
             let stamp = stamp_of(m);
             let day = stamp[..10].to_string();
             let new_day = day != last_day;
@@ -644,7 +925,7 @@ impl Direct {
             }
             // a run of messages from one sender within a minute shares one face and one time
             let same = |o: &Message| o.mine == m.mine && stamp_of(o)[..16] == stamp[..16];
-            let last = visible.get(i + 1).is_none_or(|n| !same(n) || usage_resets::local_stamp(n.at)[..10] != stamp[..10]);
+            let last = shown.get(i + 1).is_none_or(|n| !same(n) || usage_resets::local_stamp(n.at)[..10] != stamp[..10]);
             let mark = if !m.mine {
                 None
             } else if m.seen {
@@ -662,7 +943,8 @@ impl Direct {
                 .enumerate()
                 .map(|(i, a)| self.history.file_path(&m.id, i, &a.name))
                 .collect();
-            let clock = stamp[11..].to_string();
+            let clock = if m.edited > 0 { format!("已编辑 {}", &stamp[11..]) } else { stamp[11..].to_string() };
+            let quote = m.reply.as_ref().map(|q| (if q.mine { "我".to_string() } else { name.to_string() }, q.text.clone()));
             // dark theme: the other person's words on dark grey, mine on blue, both in white
             let dark = ui.visuals().dark_mode;
             let (mine_fill, mine_ink, mine_stamp) = if dark {
@@ -681,46 +963,167 @@ impl Direct {
                 let t: u8 = if last { 4 } else { r };
                 if mine { egui::CornerRadius { nw: r, ne: r, sw: r, se: t } } else { egui::CornerRadius { nw: r, ne: r, sw: t, se: r } }
             };
-            let row = if m.mine {
-                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                    for (i, a) in m.files.iter().enumerate() {
-                        attachment(ui, p, &paths[i], a, col);
-                        ui.add_space(4.);
+            if self.scroll_to.as_deref() == Some(m.id.as_str()) {
+                ui.scroll_to_cursor(Some(egui::Align::Center));
+                self.scroll_to = None;
+            }
+            // what each answered it with: one pill per emoji, with the small faces of those who gave it
+            let mut pills: Vec<Pill> = Vec::new();
+            for r in &m.reactions {
+                let who = if r.mine { (self.own_name.clone(), self.own_face.clone()) } else { (name.to_string(), face.cloned()) };
+                match pills.iter_mut().find(|p| p.emoji == r.emoji) {
+                    Some(p) => {
+                        p.faces.push(who);
+                        p.mine |= r.mine;
                     }
-                    ui.scope(|ui| {
-                        ui.set_max_width((col * 0.82).max(80.));
-                        if m.text.trim().is_empty() {
-                            meta_line(ui, &m.id, &clock, mine_stamp, mark);
-                        } else {
-                            bubble(ui, &m.id, &m.text, mine_fill, mine_ink, &clock, mine_stamp, mark, tail(true));
+                    None => pills.push(Pill { emoji: r.emoji.clone(), faces: vec![who], mine: r.mine }),
+                }
+            }
+            let in_bubble = !m.text.trim().is_empty();
+            let mut pill_click: Option<(String, bool)> = None;
+            let mut content = |ui: &mut egui::Ui| -> egui::InnerResponse<()> {
+                if m.mine {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                        for (i, a) in m.files.iter().enumerate() {
+                            attachment(ui, p, &paths[i], a, col);
+                            ui.add_space(4.);
                         }
-                    });
-                })
-            } else {
-                // the other person's words, at the left: no face and no name, the conversation is with them
-                ui.vertical(|ui| {
-                    for (i, a) in m.files.iter().enumerate() {
-                        attachment(ui, p, &paths[i], a, col);
-                        ui.add_space(4.);
-                    }
-                    ui.scope(|ui| {
-                        ui.set_max_width((col * 0.82).max(80.));
-                        if m.text.trim().is_empty() {
-                            meta_line(ui, &m.id, &clock, their_stamp, None);
-                        } else {
-                            bubble(ui, &m.id, &m.text, their_fill, their_ink, &clock, their_stamp, None, tail(false));
+                        ui.scope(|ui| {
+                            ui.set_max_width((col * 0.82).max(80.));
+                            if m.text.trim().is_empty() {
+                                meta_line(ui, &m.id, &clock, mine_stamp, mark);
+                            } else {
+                                let accent = if dark { egui::Color32::WHITE } else { p.accent };
+                                if let Some(c) = bubble(ui, &m.id, &m.text, mine_fill, mine_ink, &clock, mine_stamp, mark, tail(true), quote.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), accent, &pills) {
+                                    pill_click = Some(c);
+                                }
+                            }
+                        });
+                    })
+                } else {
+                    // the other person's words, at the left: no face and no name, the conversation is with them
+                    ui.vertical(|ui| {
+                        for (i, a) in m.files.iter().enumerate() {
+                            attachment(ui, p, &paths[i], a, col);
+                            ui.add_space(4.);
                         }
-                    });
-                })
+                        ui.scope(|ui| {
+                            ui.set_max_width((col * 0.82).max(80.));
+                            if m.text.trim().is_empty() {
+                                meta_line(ui, &m.id, &clock, their_stamp, None);
+                            } else {
+                                if let Some(c) = bubble(ui, &m.id, &m.text, their_fill, their_ink, &clock, their_stamp, None, tail(false), quote.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), p.accent, &pills) {
+                                    pill_click = Some(c);
+                                }
+                            }
+                        });
+                    })
+                }
             };
+            let picked = self.chosen.as_ref().is_some_and(|set| set.contains(&m.id));
+            let row = if choosing {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    let (circle, _) = ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::hover());
+                    let centre = egui::pos2(circle.center().x, circle.top() + 14.);
+                    if picked {
+                        ui.painter().circle_filled(centre, 10., p.accent);
+                        icons::paint_scaled(ui.painter(), Icon::Check, centre, egui::Color32::WHITE, 0.8);
+                    } else {
+                        ui.painter().circle_stroke(centre, 10., egui::Stroke::new(1.5, p.weak));
+                    }
+                    ui.vertical(|ui| content(ui)).inner
+                })
+                .inner
+            } else {
+                content(ui)
+            };
+            if choosing {
+                let r = row.response.rect;
+                let band = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), r.top() - 2.), egui::pos2(ui.max_rect().right(), r.bottom() + 2.));
+                if picked {
+                    ui.painter().rect_filled(band, 10., p.accent.gamma_multiply(0.12));
+                }
+                if ui.interact(band, ui.make_persistent_id(("dm-pick", &m.id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    toggle = Some(m.id.clone());
+                }
+            } else if let Some(at) = press.filter(|at| row.response.rect.contains(*at)) {
+                open_menu = Some((m.id.clone(), at));
+            }
+            if let Some((emoji, mine_active)) = pill_click.take() {
+                react = Some((m.id.clone(), if mine_active { None } else { Some(emoji) }));
+            }
+            // what each answered it with, under it (a message that is only a picture or a file has no bubble to hold them)
+            if !m.reactions.is_empty() && !in_bubble {
+                let mut groups: Vec<(String, usize, bool)> = Vec::new();
+                for r in &m.reactions {
+                    match groups.iter_mut().find(|g| g.0 == r.emoji) {
+                        Some(g) => {
+                            g.1 += 1;
+                            g.2 |= r.mine;
+                        }
+                        None => groups.push((r.emoji.clone(), 1, r.mine)),
+                    }
+                }
+                let pills = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    for (emoji, n, mine_r) in &groups {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(if *n > 1 { 44. } else { 34. }, 22.), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let (fill, line) = if *mine_r { (p.accent.gamma_multiply(0.3), p.accent) } else { (p.bubble, p.line) };
+                        ui.painter().rect(rect, 12., fill, egui::Stroke::new(1., line), egui::StrokeKind::Inside);
+                        emoji::paint(ui, emoji, egui::Rect::from_center_size(egui::pos2(rect.left() + 14., rect.center().y), egui::Vec2::splat(15.)));
+                        if *n > 1 {
+                            ui.painter().text(egui::pos2(rect.left() + 25., rect.center().y), egui::Align2::LEFT_CENTER, n.to_string(), egui::FontId::proportional(12.), p.text);
+                        }
+                        if resp.clicked() {
+                            react = Some((m.id.clone(), if *mine_r { None } else { Some(emoji.clone()) }));
+                        }
+                    }
+                };
+                ui.add_space(3.);
+                if m.mine {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), pills);
+                } else {
+                    ui.horizontal(pills);
+                }
+            }
             ui.add_space(if last { 8. } else { 4. });
             if !m.mine && !m.seen && ui.is_rect_visible(row.response.rect) && ui.input(|i| i.focused) {
                 read.push(m.clone());
             }
         }
+        if let Some((id, pos)) = open_menu {
+            self.menu = Some(menu::Open { id, pos, more: false, forwarding: false, fresh: true });
+        }
+        if let (Some((id, emoji)), Some(peer)) = (react, self.peer) {
+            self.change(peer, Op::React { id, emoji, at: usage::now_millis() });
+        }
+        if let Some(id) = toggle {
+            if let Some(set) = self.chosen.as_mut() {
+                if !set.remove(&id) {
+                    set.insert(id);
+                }
+            }
+        }
         // room for the floating box
         ui.add_space(room);
     }
+}
+
+/// The answer of one emoji to a message: who gave it (their small faces), and whether one of them is this user.
+struct Pill {
+    emoji: String,
+    faces: Vec<(String, Option<egui::Image<'static>>)>,
+    mine: bool,
+}
+
+const PILL_H: f32 = 24.0;
+/// The sizes inside a pill: the emoji and the small faces.
+const PILL_ICON: f32 = 16.0;
+
+fn pill_width(p: &Pill) -> f32 {
+    8.0 + PILL_ICON + 5.0 + p.faces.len() as f32 * (PILL_ICON + 3.0) + 3.0
 }
 
 /// How far a message of mine has got.
@@ -756,7 +1159,8 @@ const CLOCK_SIZE: f32 = 12.5;
 /// bright (fainter still while it has not left, or not arrived).
 fn paint_ticks(ui: &mut egui::Ui, salt: &str, right: f32, cy: f32, mark: Mark, ink: egui::Color32) {
     let colour = match mark {
-        Mark::Read => ink,
+        // read: green, the one bright mark
+        Mark::Read => egui::Color32::from_rgb(52, 211, 105),
         Mark::Delivered => ink.gamma_multiply(0.55),
         Mark::Queued | Mark::Pending => ink.gamma_multiply(0.38),
     };
@@ -771,9 +1175,9 @@ fn paint_ticks(ui: &mut egui::Ui, salt: &str, right: f32, cy: f32, mark: Mark, i
 }
 
 /// A message as a bubble, as wide as its words need: the time (with the ticks, for mine) at the end of the last
-/// line, or under it when that line is full.
+/// line, or under it when that line is full. `quote`: who said what it answers, shown above the words.
 #[allow(clippy::too_many_arguments)]
-fn bubble(ui: &mut egui::Ui, salt: &str, text: &str, fill: egui::Color32, ink: egui::Color32, clock: &str, clock_ink: egui::Color32, mark: Option<Mark>, radius: egui::CornerRadius) {
+fn bubble(ui: &mut egui::Ui, salt: &str, text: &str, fill: egui::Color32, ink: egui::Color32, clock: &str, clock_ink: egui::Color32, mark: Option<Mark>, radius: egui::CornerRadius, quote: Option<(&str, &str)>, accent: egui::Color32, pills: &[Pill]) -> Option<(String, bool)> {
     use egui::text::{LayoutJob, TextFormat};
     const MARGIN: egui::Margin = egui::Margin { left: 13, right: 12, top: 7, bottom: 7 };
     let side = f32::from(MARGIN.left) + f32::from(MARGIN.right);
@@ -789,17 +1193,63 @@ fn bubble(ui: &mut egui::Ui, salt: &str, text: &str, fill: egui::Color32, ink: e
     measured.wrap.max_width = room_for_text;
     let galley = ui.painter().layout_job(measured);
     let last = galley.rows.last().map_or(0.0, |r| r.rect().right());
-    let fits = last + room <= room_for_text;
+    // with answers under the words, the time goes to their row
+    let fits = last + room <= room_for_text && pills.is_empty();
     // the width of what is inside the bubble: exactly what is needed (a pixel over, so that the text never wraps again)
-    let inner = (if fits { galley.size().x.max(last + room) } else { galley.size().x }).ceil() + 1.0;
+    let mut inner = (if fits { galley.size().x.max(last + room) } else { galley.size().x }).ceil() + 1.0;
+    if !pills.is_empty() {
+        let width: f32 = pills.iter().map(|p| pill_width(p) + 6.0).sum();
+        inner = inner.max((width + 10.0 + room).min(room_for_text.max(width + room)));
+    }
+    // the quote needs some room too (at most what the text has)
+    let quote_font = egui::FontId::proportional(13.0);
+    if let Some((who, said)) = quote {
+        let w = ui.painter().layout_no_wrap(who.to_string(), egui::FontId::proportional(12.5), accent).size().x.max(ui.painter().layout_no_wrap(said.to_string(), quote_font.clone(), ink).size().x);
+        inner = inner.max((w + 14.0).min(room_for_text));
+    }
     // the bubble is put where its column says (at the right, for mine) and is only as wide as that
-    ui.allocate_ui_with_layout(egui::vec2(inner + side, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+    let clicked = ui.allocate_ui_with_layout(egui::vec2(inner + side, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
         egui::Frame::new().fill(fill).corner_radius(radius).inner_margin(MARGIN).show(ui, |ui| {
+            let mut clicked: Option<(String, bool)> = None;
             ui.set_width(inner);
+            if let Some((who, said)) = quote {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(inner, 38.0), egui::Sense::hover());
+                ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.5, rect.height())), 1.0, accent);
+                ui.painter().text(rect.min + egui::vec2(9.0, 1.0), egui::Align2::LEFT_TOP, who, egui::FontId::proportional(12.5), accent);
+                let mut quoted = LayoutJob::simple_singleline(said.chars().take(120).collect(), quote_font.clone(), ink.gamma_multiply(0.85));
+                quoted.wrap = egui::text::TextWrapping::truncate_at_width((inner - 11.0).max(10.0));
+                let galley = ui.painter().layout_job(quoted);
+                ui.painter().galley(rect.min + egui::vec2(9.0, 19.0), galley, ink);
+                ui.add_space(4.0);
+            }
             let label = ui.add(egui::Label::new(job).selectable(true));
             let right = label.rect.left() + inner;
-            let line = if fits { label.rect.bottom() - 9.5 } else { label.rect.bottom() + 8.5 };
-            if !fits {
+            let mut line = if fits { label.rect.bottom() - 9.5 } else { label.rect.bottom() + 8.5 };
+            if !pills.is_empty() {
+                // the answers at the left of a row of their own, the time at its right end
+                ui.add_space(6.0);
+                let (row, _) = ui.allocate_exact_size(egui::vec2(inner, PILL_H), egui::Sense::hover());
+                line = row.center().y + 3.0;
+                let mut x = row.left();
+                for pill in pills {
+                    let rect = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(pill_width(pill), PILL_H));
+                    x += rect.width() + 6.0;
+                    let resp = ui.interact(rect, ui.make_persistent_id(("dm-pill", salt, &pill.emoji)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let tint = if pill.mine { 0.30 } else { 0.18 };
+                    ui.painter().rect_filled(rect, PILL_H / 2.0, ink.gamma_multiply(if resp.hovered() { tint + 0.08 } else { tint }));
+                    emoji::paint(ui, &pill.emoji, egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0 + PILL_ICON / 2.0, rect.center().y), egui::Vec2::splat(PILL_ICON)));
+                    for (n, (who, face)) in pill.faces.iter().enumerate() {
+                        let spot = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0 + PILL_ICON + 5.0 + PILL_ICON / 2.0 + n as f32 * (PILL_ICON + 3.0), rect.center().y), egui::Vec2::splat(PILL_ICON));
+                        match face {
+                            Some(image) => image.clone().corner_radius(PILL_ICON / 2.0).paint_at(ui, spot),
+                            None => widgets::letter_face(ui.painter(), spot, who),
+                        }
+                    }
+                    if resp.clicked() {
+                        clicked = Some((pill.emoji.clone(), pill.mine));
+                    }
+                }
+            } else if !fits {
                 ui.add_space(16.0);
             }
             let ticks = if mark.is_some() { TICKS_W } else { 0.0 };
@@ -807,8 +1257,12 @@ fn bubble(ui: &mut egui::Ui, salt: &str, text: &str, fill: egui::Color32, ink: e
             if let Some(mark) = mark {
                 paint_ticks(ui, salt, right, line, mark, clock_ink);
             }
-        });
-    });
+            clicked
+        })
+        .inner
+    })
+    .inner;
+    clicked
 }
 
 /// The time (and ticks) of a message that has no words, under its pictures or files.

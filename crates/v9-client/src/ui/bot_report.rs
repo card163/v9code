@@ -104,6 +104,7 @@ impl App {
             t.serves = Some(source.to_string());
             t.rounds = 0;
             t.posted = false;
+            t.watching = false;
         }
         self.say_in(bot_thread, message);
     }
@@ -135,13 +136,16 @@ impl App {
         }
         let name = self.state.thread_bot(id).map(|b| b.name.trim().to_string()).unwrap_or_default();
         let (reply, problem) = (t.last_reply(), t.last_failure().map(str::to_owned));
-        let posted = t.posted;
+        let (posted, watching) = (t.posted, t.watching);
         if let Some(t) = self.state.thread_mut(id) {
             t.serves = None;
             t.posted = false;
+            t.watching = false;
         }
         if !posted && self.state.thread(&source).is_some() {
             match end {
+                // listening in: nothing to add (PASS), a failure or a stop leave no trace in the conversation
+                _ if watching && (end != End::Finished || super::resident::is_pass(&reply)) => {}
                 End::Finished if !reply.trim().is_empty() => self.say_for_bot(&source, &name, reply.trim()),
                 End::Failed => self.hand_to_user(&source, &name, &problem.unwrap_or_else(|| tr("I could not finish this task.").to_string())),
                 _ => {}

@@ -29,6 +29,25 @@ impl Default for Bot {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DmBot {
+    /// The team member whose private chat the bot helps with.
+    pub peer: u64,
+    pub bot: String,
+    /// It sends the answers itself (labelled as a bot's); otherwise it only leaves a draft in the box.
+    #[serde(default)]
+    pub auto: bool,
+}
+
+/// The bot that helps with the comments of the team issues the user takes part in.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IssueBot {
+    pub bot: String,
+    /// It comments itself (labelled as a bot's); otherwise it only leaves a draft in the comment box.
+    #[serde(default)]
+    pub auto: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Bots {
     pub profiles: Vec<Bot>,
     pub selected: usize,
@@ -213,6 +232,12 @@ pub struct State {
     pub agent_http: bool,
     #[serde(default, deserialize_with = "read_bots")]
     pub bot: Bots,
+    /// Bots that help with private chats with team members.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dm_bots: Vec<DmBot>,
+    /// The bot that helps with team issue comments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_bot: Option<IssueBot>,
     /// Skills the user switched on or off, by the real path of the skill's folder (see `skills`).
     #[serde(default)]
     pub skills_choices: Vec<(String, bool)>,
@@ -313,7 +338,7 @@ impl State {
             if name.is_empty() {
                 return false;
             }
-            t.bot_id.as_deref() == Some(b.id.as_str()) || t.items.iter().any(|i| match i {
+            t.bot_id.as_deref() == Some(b.id.as_str()) || t.residents.contains(&b.id) || t.items.iter().any(|i| match i {
                 Item::User(x) if crate::runtime::attachments::bot_of(x).is_some_and(|(n, _)| n == name) => true,
                 Item::User(x) => x.split_whitespace().any(|w| w.strip_prefix('@').is_some_and(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(&token))),
                 Item::Agent(x) => x.trim_start().strip_prefix("**").and_then(|r| r.split_once("**")).is_some_and(|(n, _)| n.trim() == name),

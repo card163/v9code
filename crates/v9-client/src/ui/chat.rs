@@ -118,8 +118,13 @@ impl App {
             }
             // drawn last, so that it is on top of the messages and takes the clicks
             let greet: Vec<(String, f32)> = self.greet.iter().map(|(b, t)| (b.clone(), t.elapsed().as_secs_f32())).collect();
+            let residents = self.state.thread(&id).map(|t| t.residents.clone()).unwrap_or_default();
+            ui.ctx().data_mut(|d| d.insert_temp(ui_key("bot-residents"), residents));
             open_bot = participants_strip(ui, &bots, &greet, &p, strip);
         });
+        if let Some((bot, stay)) = ui.ctx().data_mut(|d| d.remove_temp::<(String, bool)>(ui_key("bot-resident-toggle"))) {
+            self.set_resident(&id, &bot, stay);
+        }
         // a face at the top was clicked: that bot's own conversation
         if let Some(bot) = open_bot {
             if let Some(index) = self.state.bot.profiles.iter().position(|b| b.id == bot) {
@@ -442,6 +447,18 @@ fn participants_strip(ui: &mut egui::Ui, bots: &[(String, u8, bool, String)], gr
         if resp.clicked() {
             open = Some(bot.clone());
         }
+        // right-click: stay in this conversation (listen in and chime in without an @), or leave it
+        let stays = ui.ctx().data(|d| d.get_temp::<Vec<String>>(ui_key("bot-residents"))).unwrap_or_default().contains(bot);
+        resp.context_menu(|ui| {
+            let label = if stays { tr("Leave this conversation") } else { tr("Stay in this conversation") };
+            let button = ui.button(label);
+            let clicked = button.clicked();
+            button.tip(tr("A resident bot reads each turn and may chime in without an @; it takes a turn of the bot each time."));
+            if clicked {
+                ui.ctx().data_mut(|d| d.insert_temp(ui_key("bot-resident-toggle"), (bot.clone(), !stays)));
+                ui.close();
+            }
+        });
         resp.tip(name);
     }
     open
