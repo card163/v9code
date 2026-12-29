@@ -899,7 +899,13 @@ impl Account {
                 self.direct_events.push(DirectEvent::Sync);
                 self.team_events.push(body);
             }
-            link::Event::Disconnected => self.link_online = false,
+            link::Event::Disconnected => {
+                self.link_online = false;
+                // without the socket nothing tells which computer is up: do not show a stale "online" until the next snapshot
+                for device in &mut self.devices {
+                    device.online = false;
+                }
+            }
             link::Event::Hello(devices) => {
                 // The server has now registered the socket, so a snapshot closes the reconnect gap.
                 self.direct_events.push(DirectEvent::Online);

@@ -17,6 +17,20 @@ fn main() {
     println!("cargo:rerun-if-changed={browser}");
     println!("cargo:rerun-if-changed=build.rs");
     std::fs::copy(plugins, &main).unwrap();
+    let lib = out.join("libv9web.a");
+    assert!(Command::new("xcrun")
+        .args(["--sdk", "macosx", "swiftc", "-O", "-parse-as-library", "-emit-library",
+            "-static", "-target", &format!("{arch}-apple-macosx11.0"), browser, "-o"])
+        .arg(lib).status().unwrap().success(), "Failed to build embedded WebKit");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    // Swift compatibility archives live in the selected Xcode toolchain.
+    let swift = Command::new("xcrun").args(["--find", "swiftc"]).output().unwrap();
+    let compiler = PathBuf::from(String::from_utf8(swift.stdout).unwrap().trim());
+    let libs = compiler.parent().unwrap().parent().unwrap().join("lib/swift/macosx");
+    println!("cargo:rustc-link-search=native={}", libs.display());
+    println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    println!("cargo:rustc-link-lib=static=v9web");
+    println!("cargo:rustc-link-lib=framework=WebKit");
     let helper = out.join("v9-helper");
     let status = Command::new("xcrun")
         .args([

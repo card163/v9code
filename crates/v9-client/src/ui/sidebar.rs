@@ -108,6 +108,8 @@ struct ChatCard<'a> {
     timestamp: u64,
     unread: usize,
     selected: bool,
+    /// The last card of its list: no line under it.
+    last: bool,
 }
 
 fn chat_card(ui: &mut egui::Ui, row: ChatCard<'_>) -> egui::Response {
@@ -156,6 +158,10 @@ fn chat_card(ui: &mut egui::Ui, row: ChatCard<'_>) -> egui::Response {
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(1.0));
     let galley = painter.layout_job(job);
     painter.galley(pos2(x, bottom_y - galley.size().y / 2.0), galley, p.weak);
+    // a grey line between cards, from the text to the right edge; the highlighted card needs none
+    if !row.last && !row.selected && !resp.hovered() {
+        painter.hline(x..=right, rect.bottom() - 0.5, egui::Stroke::new(1.0, p.line));
+    }
     resp
 }
 
@@ -198,7 +204,6 @@ impl App {
                     self.settings_open = false;
             self.source_sidebar = false;
             self.teams.open = false;
-            self.devices_sidebar = false;
             self.state.code_mode = false;
             self.code.file_front = false;
             self.pane_max = false;
@@ -279,10 +284,14 @@ impl App {
                         preview,
                         timestamp: thread.map_or(0, |t| t.last_message_at),
                         selected: selected && self.direct.peer.is_none(),
+                        last: false,
                     };
                     rows.push((row, Some(index), unread.map(|t| t.id.clone()), None));
                 }
                 rows.sort_by_key(|r| std::cmp::Reverse(r.0.timestamp));
+                if let Some(end) = rows.last_mut() {
+                    end.0.last = true;
+                }
                 for (row, bot, thread, peer) in rows {
                     let name = row.name;
                     let response = ui.push_id((bot.map(|i| &self.state.bot.profiles[i].id), peer), |ui| {
@@ -486,7 +495,7 @@ impl App {
                 // roomy, so that each icon is easy to hit
                 ui.spacing_mut().item_spacing.y = ACTIVITY_GAP;
                 for (code, icon, label) in [(false, Icon::Chat, "Chat"), (true, Icon::ModeCode, "Code")] {
-                    let active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && !self.source_sidebar && !self.teams.open && !self.devices_sidebar && self.state.code_mode == code && (code || !self.bot_sidebar && self.state.bot.active().is_none());
+                    let active = self.bot_editor.is_none() && !self.contacts_open && !self.cli.open && !self.settings_open && !self.source_sidebar && !self.teams.open && self.state.code_mode == code && (code || !self.bot_sidebar && self.state.bot.active().is_none());
                     let response = icons::activity_button(ui, icon, tr(label), active, &p);
                     let people_unread: usize = self.direct.contacts.iter().map(|c| c.unread).sum();
                     if !code && people_unread > 0 {
@@ -495,6 +504,7 @@ impl App {
                     if response.clicked() {
                         self.cli.open = false;
                         self.bot_editor = None;
+                        self.contacts_open = false;
                     self.settings_open = false;
                         if !code {
                             if self.state.bot.active().is_some() {
@@ -509,7 +519,6 @@ impl App {
                         } else {
                             self.source_sidebar = false;
                             self.teams.open = false;
-                            self.devices_sidebar = false;
                             self.state.code_mode = code;
                             if !code {
                                 self.pane_max = false;
@@ -528,13 +537,14 @@ impl App {
                     tip.push('\n');
                     tip.push_str(&trf(label, &[&count.to_string()]));
                 }
-                let source_active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.source_sidebar;
+                let source_active = self.bot_editor.is_none() && !self.contacts_open && !self.cli.open && !self.settings_open && self.source_sidebar;
                 let source = icons::activity_button(ui, Icon::Branch, &tip, source_active, &p);
                 if count > 0 {
                     paint_source_count(ui, source.rect, count, &p);
                 }
                 if source.clicked() {
                     self.bot_editor = None;
+                    self.contacts_open = false;
                     self.cli.open = false;
                     self.settings_open = false;
                     if source_active {
@@ -542,7 +552,6 @@ impl App {
                     } else {
                         self.source_sidebar = true;
                         self.teams.open = false;
-                        self.devices_sidebar = false;
                         self.show_sidebar();
                         if self.source_open {
                             self.close_tab(Pane::Source);
@@ -556,7 +565,7 @@ impl App {
                 }
                 let bot_view = (self.bot_sidebar || self.state.bot.active().is_some())
                     && !self.state.code_mode && !self.settings_open && !self.cli.open && !self.source_sidebar
-                    && !self.teams.open && !self.devices_sidebar;
+                    && !self.teams.open && !self.contacts_open;
                 let conversations = icons::activity_button(ui, Icon::Bot, tr("Bot"), bot_view, &p);
                 let unread = self.state.threads.iter().filter(|t| t.bot_id.is_some()).map(|t| t.unread_replies).sum::<usize>();
                 if unread > 0 { paint_unread(ui, conversations.rect.shrink(9.), unread); }
@@ -566,11 +575,11 @@ impl App {
                     } else {
                         self.direct.select(None);
                         self.bot_editor = None;
+                        self.contacts_open = false;
                         self.cli.open = false;
                     self.settings_open = false;
                         self.source_sidebar = false;
                         self.teams.open = false;
-                        self.devices_sidebar = false;
                         self.state.code_mode = false;
                         self.pane_max = false;
                         self.code.file_front = false;
@@ -581,25 +590,6 @@ impl App {
                         }
                     }
                 }
-                // the user's other computers
-                let devices_active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.devices_sidebar;
-                if icons::activity_button(ui, Icon::Monitor, tr("Remote devices"), devices_active, &p).clicked() {
-                    self.bot_editor = None;
-                    self.cli.open = false;
-                    self.settings_open = false;
-                    if devices_active {
-                        self.toggle_sidebar();
-                    } else {
-                        self.teams.open = false;
-                        self.devices_sidebar = true;
-                        self.source_sidebar = false;
-                        // the conversations of another computer are read as a chat
-                        self.state.code_mode = false;
-                        self.show_sidebar();
-                        self.dirty = true;
-                    }
-                    ui.ctx().request_repaint();
-                }
                 for (icon, tip, view) in [(Icon::Cli, "CLI", crate::cli_manager::View::Plugins), (Icon::Clock, "Scheduled tasks", crate::cli_manager::View::Scheduler)] {
                     let active = self.cli.open && self.cli.view == view;
                     if icons::activity_button(ui, icon, tr(tip), active, &p).clicked() {
@@ -607,20 +597,10 @@ impl App {
                         self.cli.view = view;
                         self.settings_open = false;
                         self.bot_editor = None;
+                        self.contacts_open = false;
                     }
                 }
-                let book_active = self.contacts_open && self.bot_editor.is_none() && !self.cli.open && !self.settings_open;
-                if icons::activity_button(ui, Icon::User, tr("Address book"), book_active, &p).clicked() {
-                    self.bot_editor = None;
-                    self.cli.open = false;
-                    self.settings_open = false;
-                    self.direct.select(None);
-                    self.contacts_open = !book_active;
-                    if self.contacts_open {
-                        self.show_sidebar();
-                    }
-                }
-                let active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.teams.open;
+                let active = self.bot_editor.is_none() && !self.contacts_open && !self.cli.open && !self.settings_open && self.teams.open;
                 let team_button = icons::activity_button(ui, Icon::Team, "团队", active, &p);
                 let mut issue_choice: Option<Option<(String, bool)>> = None;
                 team_button.context_menu(|ui| {
@@ -645,12 +625,12 @@ impl App {
                 }
                 if team_button.clicked() {
                     self.bot_editor = None;
+                    self.contacts_open = false;
                     self.cli.open = false;
                     self.settings_open = false;
                     if active {
                         self.toggle_sidebar();
                     } else {
-                        self.devices_sidebar = false;
                         self.source_sidebar = false;
                         self.teams.open = true;
                         self.show_sidebar();
@@ -710,8 +690,6 @@ impl App {
             "team_sidebar"
         } else if self.source_sidebar {
             "source_sidebar"
-        } else if self.devices_sidebar {
-            "devices_sidebar"
         } else if code {
             "code_sidebar"
         } else {
@@ -730,11 +708,13 @@ impl App {
                     return;
                 }
                 if self.teams.open {
-                    self.teams.show(ui, self.account.session(), &self.state.projects, &self.avatar_tex);
-                    return;
-                }
-                if self.devices_sidebar && !code {
-                    self.devices_body(ui, actions, &p);
+                    self.teams.show(ui, self.account.session(), &self.state.projects, &self.avatar_tex, self.contacts_open);
+                    if self.teams.take_book_request() {
+                        // the address book in the main area; no team project is open behind it
+                        self.contacts_open = !self.contacts_open;
+                        self.teams.close_project();
+                        self.direct.select(None);
+                    }
                     return;
                 }
                 if code {
@@ -785,15 +765,63 @@ impl App {
         let actions_before = actions.len();
         // the people of the teams to talk to: their rows come first under "Chats"
         let people: Vec<(u64, String, Option<egui::Image<'static>>, usize, String, u64)> = self.direct.contacts.iter()
-            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
-            .map(|c| (c.id, c.name.clone(), c.picture.as_deref().and_then(|url| self.teams.contact_picture(url)), c.unread, c.preview.lines().next().unwrap_or("团队成员").to_string(), c.at))
+            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle) || self.state.contact_notes.iter().any(|n| n.user == c.id && (n.remark.to_lowercase().contains(&needle) || n.aliases.iter().any(|a| a.to_lowercase().contains(&needle)))))
+            .map(|c| (c.id, self.state.contact_notes.iter().find(|n| n.user == c.id && !n.remark.is_empty()).map_or_else(|| c.name.clone(), |n| n.remark.clone()), c.picture.as_deref().and_then(|url| self.teams.contact_picture(url)), c.unread, c.preview.lines().next().unwrap_or("团队成员").to_string(), c.at))
             .collect();
         let peer = self.direct.peer;
         let mut picked = None;
         let mut dm_choice: Option<(u64, Option<(String, bool)>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
+            // keep the rows clear of the scroll bar, which floats over the right edge
+            ui.set_max_width((ui.available_width() - 12.0).max(0.0));
+            // the user's other computers, above the teams
+            self.devices_group(ui, actions, p, &needle);
             // while a person is open, no thread is the open one
             let selected_id = if peer.is_some() { None } else { self.state.selected.clone() };
+            // the people of the teams: their own section above the chats
+            if !people.is_empty() {
+                // the folded state lives in the saved state: bring the header to it once, then follow the header
+                let synced = ui.make_persistent_id("teams_synced");
+                if !ui.data(|d| d.get_temp::<bool>(synced).unwrap_or(false)) {
+                    let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(("section", "teams")), true);
+                    st.set_open(!self.state.teams_folded);
+                    st.store(ui.ctx());
+                    ui.data_mut(|d| d.insert_temp(synced, true));
+                }
+                let (mut team_fold, _) = section_head(ui, p, "teams", tr("Teams"), None);
+                if team_fold.is_open() == self.state.teams_folded {
+                    self.state.teams_folded = !team_fold.is_open();
+                    self.dirty = true;
+                }
+                team_fold.show_body_unindented(ui, |ui| {
+                for (n, (id, name, face, unread, preview, at)) in people.iter().enumerate() {
+                    let card = ChatCard { face: face.clone(), name, preview, timestamp: *at, unread: *unread, selected: peer == Some(*id), last: n + 1 == people.len() };
+                    let row = ui.push_id(("team_chat", id), |ui| chat_card(ui, card)).inner;
+                    let helper = self.state.dm_bots.iter().find(|d| d.peer == *id).cloned();
+                    let bots: Vec<(String, String)> = self.state.bot.profiles.iter().filter(|b| !b.name.trim().is_empty()).map(|b| (b.id.clone(), b.name.trim().to_string())).collect();
+                    row.context_menu(|ui| {
+                        ui.label(egui::RichText::new(tr("A bot helps with this chat")).small().weak());
+                        for (bot, name) in &bots {
+                            for (auto, label) in [(false, tr("drafts the answers")), (true, tr("answers by itself"))] {
+                                let on = helper.as_ref().is_some_and(|h| &h.bot == bot && h.auto == auto);
+                                if ui.button(format!("{}{name} · {label}", if on { "✓ " } else { "" })).clicked() {
+                                    dm_choice = Some((*id, Some((bot.clone(), auto))));
+                                    ui.close();
+                                }
+                            }
+                        }
+                        if helper.is_some() && ui.button(tr("No bot")).clicked() {
+                            dm_choice = Some((*id, None));
+                            ui.close();
+                        }
+                    });
+                    if row.clicked() {
+                        picked = Some(*id);
+                    }
+                }
+                });
+                ui.add_space(6.0);
+            }
             // loose chats
             let (mut fold, add) = section_head(ui, p, "chats", tr("Chats"), Some(tr("New thread")));
             if add {
@@ -806,33 +834,6 @@ impl App {
             }
             let chats: Vec<_> = self.state.threads.iter().filter(|t| self.state.visible_thread(t) && thread_matches(&self.state.threads, t, &None, &needle)).rev().collect();
             fold.show_body_unindented(ui, |ui| {
-                if !people.is_empty() {
-                    for (id, name, face, unread, preview, at) in &people {
-                        let card = ChatCard { face: face.clone(), name, preview, timestamp: *at, unread: *unread, selected: peer == Some(*id) };
-                        let row = ui.push_id(("team_chat", id), |ui| chat_card(ui, card)).inner;
-                        let helper = self.state.dm_bots.iter().find(|d| d.peer == *id).cloned();
-                        let bots: Vec<(String, String)> = self.state.bot.profiles.iter().filter(|b| !b.name.trim().is_empty()).map(|b| (b.id.clone(), b.name.trim().to_string())).collect();
-                        row.context_menu(|ui| {
-                            ui.label(egui::RichText::new(tr("A bot helps with this chat")).small().weak());
-                            for (bot, name) in &bots {
-                                for (auto, label) in [(false, tr("drafts the answers")), (true, tr("answers by itself"))] {
-                                    let on = helper.as_ref().is_some_and(|h| &h.bot == bot && h.auto == auto);
-                                    if ui.button(format!("{}{name} · {label}", if on { "✓ " } else { "" })).clicked() {
-                                        dm_choice = Some((*id, Some((bot.clone(), auto))));
-                                        ui.close();
-                                    }
-                                }
-                            }
-                            if helper.is_some() && ui.button(tr("No bot")).clicked() {
-                                dm_choice = Some((*id, None));
-                                ui.close();
-                            }
-                        });
-                        if row.clicked() {
-                            picked = Some(*id);
-                        }
-                    }
-                }
                 thread_rows(ui, &chats, &self.state, &needle, actions, selected_id.as_deref(), p);
             });
             ui.add_space(6.0);

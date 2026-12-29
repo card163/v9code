@@ -68,6 +68,7 @@ mod target;
 mod topbar;
 mod rail;
 mod side_file;
+mod file_win;
 mod trend;
 pub mod file_menu;
 mod usage;
@@ -339,10 +340,8 @@ pub struct App {
     sidebar_open: bool,
     /// The left sidebar shows Git instead of chats or files.
     source_sidebar: bool,
-    /// The sidebar lists the user's other computers instead of the threads (the devices button of the rail).
     mobile: mobile::Pairing,
     teams: teams::Teams,
-    devices_sidebar: bool,
     /// The address book is in the main area.
     contacts_open: bool,
     contacts_search: String,
@@ -442,12 +441,18 @@ pub struct App {
     file_open: bool,
     /// The file the File tab shows.
     side_file: Option<side_file::SideFile>,
+    /// The file in a window of its own beside the main one (see `file_win`).
+    file_win: Option<file_win::FileWin>,
+    /// The frame is drawing the file window (its title bar and status bar carry what the pane's header does).
+    in_file_win: bool,
     /// The project explicitly selected in source control.
     scm_project: Option<String>,
     terminal_open: bool,
     browser_open: bool,
     sim_open: bool,
-    /// The browser's address box while it is being edited, and the pictures the two device tabs show.
+    /// Visible WebKit area in egui points for this frame.
+    #[cfg(target_os = "macos")]
+    browser_rect: Option<egui::Rect>,
     browser_url: String,
     dev_tex: [Option<(u64, egui::TextureHandle)>; 2],
     /// Where a drag on the simulator picture started.
@@ -469,6 +474,8 @@ impl App {
     }
 
     pub fn from_state(ctx: egui::Context, path: PathBuf, state: State) -> App {
+        #[cfg(all(target_os = "macos", not(test)))]
+        devices::native::enable();
         let repaint = {
             let ctx = ctx.clone();
             Arc::new(move || ctx.request_repaint())
@@ -554,7 +561,6 @@ impl App {
             source_sidebar: false,
             mobile: Default::default(),
             teams,
-            devices_sidebar: false,
             contacts_open: false,
             contacts_search: String::new(),
             contacts_edit: None,
@@ -643,10 +649,14 @@ impl App {
             source_open: false,
             file_open: false,
             side_file: None,
+            file_win: None,
+            in_file_win: false,
             scm_project: None,
             terminal_open: false,
             browser_open: false,
             sim_open: false,
+            #[cfg(target_os = "macos")]
+            browser_rect: None,
             browser_url: String::new(),
             dev_tex: [None, None],
             sim_drag: None,
@@ -762,16 +772,21 @@ impl eframe::App for App {
                 *at = now;
             }
         }
+        #[cfg(target_os = "macos")]
+        { self.browser_rect = None; }
         self.run_demo(ui.ctx());
         if locked {
             if cfg!(windows) {
                 window_edges(ui.ctx());
             }
+            #[cfg(target_os = "macos")]
+            crate::mac::layout_browser(frame, None, zoom);
             self.login_gate(ui);
             self.save_soon(false);
             return;
         }
         let mut actions = Vec::new();
+        self.file_window(ui.ctx());
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             actions.push(Action::NewThread);
         }
@@ -842,11 +857,12 @@ impl eframe::App for App {
                 self.source_sidebar = false;
                 self.show_sidebar();
             }
-            if self.state.code_mode || self.teams.open || self.devices_sidebar || self.source_sidebar || self.bot_sidebar || self.state.bot.active().is_some() {
+            if self.state.code_mode || self.teams.open || self.source_sidebar || self.bot_sidebar || self.state.bot.active().is_some() {
                 self.direct.select(None);
             }
             self.sidebar(ui, &mut actions);
-            if self.direct.peer.is_some() || self.state.code_mode || self.teams.open || self.devices_sidebar || self.source_sidebar || self.settings_open || self.cli.open {
+            // the address book is opened from the team sidebar, and a team project picked there takes its place
+            if self.direct.peer.is_some() || self.state.code_mode || !self.teams.open || self.teams.has_project() || self.source_sidebar || self.settings_open || self.cli.open {
                 self.contacts_open = false;
             }
             if self.bot_editor.is_some() {
@@ -861,6 +877,7 @@ impl eframe::App for App {
                 // this user's own picture and name, for the small faces of their answers
                 self.direct.own_face = self.avatar_tex.as_ref().map(|t| egui::Image::new((t.1.id(), egui::Vec2::splat(22.0))));
                 self.direct.own_name = self.account.user().map(|u| u.display_name.clone()).unwrap_or_default();
+                self.direct.remarks = self.state.contact_notes.iter().filter(|n| !n.remark.is_empty()).map(|n| (n.user, n.remark.clone())).collect();
                 self.direct.panel(ui);
             } else if self.teams.open && self.teams.has_project() {
                 self.teams.panel(ui, &self.state.projects, &self.avatar_tex, self.account.session());
@@ -907,6 +924,11 @@ impl eframe::App for App {
                 Action::EditSend { thread, index, text, pics } => self.edit_send(ui.ctx(), &thread, index, text, pics),
                 a => self.apply(a),
             }
+        }
+        #[cfg(target_os = "macos")]
+        if devices::native::enabled() {
+            let rect = self.browser_rect.filter(|_| !egui::Popup::is_any_open(ui.ctx()) && ui.ctx().memory(|m| m.top_modal_layer().is_none()));
+            crate::mac::layout_browser(frame, rect, zoom);
         }
         self.backend.set_focus(self.state.selected.as_deref());
         self.take_code_folds();

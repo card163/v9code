@@ -263,11 +263,10 @@ impl App {
         match self.remote.open_viewer(&link, peer, &created.tunnel, &mut self.state) {
             Ok(()) => {
                 if resume.is_some() { return; }
-                // the new session is in the devices sidebar
+                // the new session is in the devices group of the chat sidebar
                 self.settings_open = false;
                 self.source_sidebar = false;
                 self.teams.open = false;
-                self.devices_sidebar = true;
                 self.state.code_mode = false;
                 self.show_sidebar();
             }
@@ -601,53 +600,47 @@ impl App {
 
     // ----------------------------------------------------------- sidebar
 
-    /// The sidebar of the devices mode: the search box, a card for each of the user's other computers, and under
-    /// the card of the one that is being controlled, its threads.
-    pub(super) fn devices_body(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette) {
-        self.search_box(ui, p, tr("Search devices"));
-        ui.add_space(8.0);
-        let needle = self.draft.search.trim().to_lowercase();
+    /// The "Devices" group on top of the chat sidebar: a card for each of the user's other computers, and under
+    /// the card of the one that is being controlled, its threads. Nothing shows when nobody is signed in or
+    /// there is no other computer.
+    pub(super) fn devices_group(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, p: &theme::Palette, needle: &str) {
         let selected_id = self.state.selected.clone();
         let mut start: Option<Device> = None;
         let mut end: Option<String> = None;
         let mut new_thread: Option<(String, Option<String>)> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
-            if !self.account.is_signed_in() {
-                ui.label(RichText::new(tr("Sign in to see and control your other computers.")).color(p.weak));
-                ui.add_space(8.0);
-                if widgets::dialog_button(ui, tr("Sign in"), true).clicked() {
-                    self.open_settings_page("Account");
-                }
-                return;
+        let needle = needle.to_string();
+        let needle = needle.as_str();
+        if !self.account.is_signed_in() {
+            return;
+        }
+        // only the desktop app can be controlled: not a browser page, and not this computer
+        let devices: Vec<Device> = self.account.devices().iter().filter(|d| d.kind == "client" && d.id != self.account.device_id()).cloned().collect();
+        let all_empty = devices.is_empty();
+        // a device stays when its name matches, or one of its threads does
+        let threads_hit = |id: &str| self.state.threads.iter().any(|t| t.remote.as_ref().is_some_and(|r| r.device == id) && t.title.to_lowercase().contains(&needle));
+        let devices: Vec<Device> = devices.into_iter().filter(|d| needle.is_empty() || d.name.to_lowercase().contains(&needle) || threads_hit(&d.id)).collect();
+        if all_empty || devices.is_empty() {
+            return;
+        }
+        // a session that ended because the other computer went away is forgotten once that computer is back online
+        for device in &devices {
+            let ended = self.remote.viewers().iter().any(|s| s.device == device.id && matches!(s.status, Status::Closed(_)));
+            if !ended {
+                self.remote_ui.lost.remove(&device.id);
+            } else if !device.online {
+                self.remote_ui.lost.insert(device.id.clone());
+            } else if self.remote_ui.lost.remove(&device.id) && self.remote.pending_upload(&device.id).is_none() {
+                self.remote.close_viewer(&device.id, &mut self.state);
+                self.remote.dismiss(&device.id);
             }
+        }
+        let sessions = self.remote.viewers();
+        let controllers: Vec<String> = self.remote.hosts().into_iter().filter(|h| !matches!(h.status, Status::Closed(_))).map(|h| h.device).collect();
+        let (mut fold, _) = super::widgets::section_head(ui, p, "devices", tr("Devices"), None);
+        fold.show_body_unindented(ui, |ui| {
             if let Some(error) = self.remote_ui.error.clone() {
                 ui.label(RichText::new(error).small().color(ERROR_RED));
-                ui.add_space(6.0);
             }
-            // only the desktop app can be controlled: not a browser page, and not this computer
-            let devices: Vec<Device> = self.account.devices().iter().filter(|d| d.kind == "client" && d.id != self.account.device_id()).cloned().collect();
-            let all_empty = devices.is_empty();
-            // a device stays when its name matches, or one of its threads does
-            let threads_hit = |id: &str| self.state.threads.iter().any(|t| t.remote.as_ref().is_some_and(|r| r.device == id) && t.title.to_lowercase().contains(&needle));
-            let devices: Vec<Device> = devices.into_iter().filter(|d| needle.is_empty() || d.name.to_lowercase().contains(&needle) || threads_hit(&d.id)).collect();
-            if all_empty {
-                ui.label(RichText::new(tr("No other computers yet. Sign in with this account in V9 Code on another computer.")).color(p.weak));
-                return;
-            }
-            // a session that ended because the other computer went away is forgotten once that computer is back online
-            for device in &devices {
-                let ended = self.remote.viewers().iter().any(|s| s.device == device.id && matches!(s.status, Status::Closed(_)));
-                if !ended {
-                    self.remote_ui.lost.remove(&device.id);
-                } else if !device.online {
-                    self.remote_ui.lost.insert(device.id.clone());
-                } else if self.remote_ui.lost.remove(&device.id) && self.remote.pending_upload(&device.id).is_none() {
-                    self.remote.close_viewer(&device.id, &mut self.state);
-                    self.remote.dismiss(&device.id);
-                }
-            }
-            let sessions = self.remote.viewers();
-            let controllers: Vec<String> = self.remote.hosts().into_iter().filter(|h| !matches!(h.status, Status::Closed(_))).map(|h| h.device).collect();
             ui.spacing_mut().item_spacing.y = 8.0;
             for device in &devices {
                 let session = sessions.iter().find(|s| s.device == device.id);
@@ -716,6 +709,7 @@ impl App {
                 }
             }
         });
+        ui.add_space(6.0);
         if let Some(device) = start {
             self.start_control(&device);
         }

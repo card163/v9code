@@ -2692,7 +2692,6 @@ fn devices_app(devices: Vec<crate::account::Device>) -> (App, egui::Context, efr
     app.account.pretend_platform("http://127.0.0.1:1");
     app.account.pretend_devices("me", true, devices);
     app.sidebar_open = true;
-    app.devices_sidebar = true;
     draw_frame(&mut app, &ctx, &mut frame, vec![]);
     (app, ctx, frame)
 }
@@ -2721,34 +2720,15 @@ fn chat_button_restores_plain_thread_after_bot_chat() {
 }
 
 #[test]
-fn the_devices_button_switches_the_sidebar_like_the_source_control_button() {
+fn the_rail_has_no_devices_button_and_the_team_button_still_works_in_code_mode() {
     let (mut app, ctx, mut frame, _) = account_app();
     app.sidebar_open = true;
     app.state.code_mode = true;
     let at = |n: f32| egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + 23.0 + n * (30.0 + 14.0));
     draw_frame(&mut app, &ctx, &mut frame, vec![]); // widgets are hit-tested against the previous frame
-    // The team directory also works in code mode and gives way to devices.
-    // (chat, code, source control, bots, devices, CLI, scheduled tasks, the address book, then the team)
-    click_at(&mut app, &ctx, &mut frame, at(8.0));
+    // (chat, code, source control, bots, CLI, scheduled tasks, then the team)
+    click_at(&mut app, &ctx, &mut frame, at(6.0));
     assert!(app.teams.open && app.state.code_mode);
-    // chat, code, source control, bots, then the devices
-    click_at(&mut app, &ctx, &mut frame, at(4.0));
-    assert!(app.devices_sidebar && !app.source_sidebar);
-    assert!(!app.teams.open);
-    assert!(!app.state.code_mode, "other computers' conversations are read as a chat");
-    // the source control button takes the sidebar back, and the devices button again
-    click_at(&mut app, &ctx, &mut frame, at(2.0));
-    assert!(app.source_sidebar && !app.devices_sidebar);
-    click_at(&mut app, &ctx, &mut frame, at(4.0));
-    assert!(app.devices_sidebar && !app.source_sidebar);
-    // chat brings the threads back
-    click_at(&mut app, &ctx, &mut frame, at(0.0));
-    assert!(!app.devices_sidebar && !app.source_sidebar);
-    // pressing the devices button while it is the one in front folds the sidebar, as the others do
-    click_at(&mut app, &ctx, &mut frame, at(4.0));
-    assert!(app.sidebar_open);
-    click_at(&mut app, &ctx, &mut frame, at(4.0));
-    assert!(!app.sidebar_open);
 }
 
 #[test]
@@ -2770,7 +2750,7 @@ fn the_devices_sidebar_has_a_card_for_each_computer_that_can_be_controlled() {
     assert!(!seen.iter().any(|t| t == "jack" || t == "Chrome on Mac"), "not this computer, and not a browser page: {seen:?}");
     assert_eq!(seen.iter().filter(|t| *t == tr("Online")).count(), 2);
     assert_eq!(seen.iter().filter(|t| *t == tr("Offline")).count(), 1);
-    assert!(seen.iter().any(|t| t == tr("Search devices")), "the search box stays on top");
+    assert!(seen.iter().any(|t| t == tr("Devices")), "the group has its head: {seen:?}");
 
     // The configured cat avatar and the larger default Mac screen both appear.
     let shapes = flat_shapes(&out);
@@ -2798,13 +2778,23 @@ fn clicking_a_card_starts_controlling_that_computer_but_not_an_offline_one() {
 }
 
 #[test]
-fn the_devices_sidebar_asks_to_sign_in_when_nobody_is() {
+fn the_devices_group_is_not_there_when_nobody_is_signed_in() {
     let (mut app, ctx, mut frame, _) = account_app();
     app.sidebar_open = true;
-    app.devices_sidebar = true;
     draw_frame(&mut app, &ctx, &mut frame, vec![]);
     let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
-    assert!(texts(&out).iter().any(|t| t == tr("Sign in to see and control your other computers.")));
+    assert!(!texts(&out).iter().any(|t| t == tr("Devices")));
+}
+
+#[test]
+fn the_devices_and_team_groups_are_not_there_without_cards() {
+    // signed in, but this is the only computer and nobody is in the address book
+    let (mut app, ctx, mut frame) = devices_app(vec![computer("me", "jack", "macos", true, "client"), computer("web", "Chrome on Mac", "web", true, "web")]);
+    let out = draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    let seen = texts(&out);
+    assert!(app.direct.contacts.is_empty());
+    assert!(!seen.iter().any(|t| t == tr("Devices") || t == tr("Teams")), "{seen:?}");
+    assert!(seen.iter().any(|t| t == tr("Chats")), "{seen:?}");
 }
 
 #[test]
@@ -3747,8 +3737,10 @@ fn a_conversation_a_bot_wrote_into_is_named_and_asked_for_a_summary() {
     let sent = app.run_agent_op(&id, "send_message", &serde_json::json!({"text": "run the full test suite and report", "project": "Shop"})).unwrap();
     let thread = sent["id"].as_str().unwrap().to_string();
     assert_eq!(app.state.thread(&thread).unwrap().title, "run the full test suite and report");
-    // two user messages (the prompt and a follow-up) and a title the agent never summed up: it still is asked for one
-    { let t = app.state.thread_mut(&thread).unwrap(); t.title = "New thread".into(); t.live = true; t.busy = false; t.connecting = false;
+    // the title was asked for as soon as the first message went out, not after the answer
+    assert!(app.state.thread(&thread).unwrap().title_asked, "the first message asks for the title");
+    // two user messages (the prompt and a follow-up) and a title nobody ever asked for: it still is asked for one
+    { let t = app.state.thread_mut(&thread).unwrap(); t.title = "New thread".into(); t.title_asked = false; t.live = true; t.busy = false; t.connecting = false;
       t.items.push(Item::User("again".into())); t.items.push(Item::Agent("Done".into())); }
     app.assist(&thread, None);
     assert!(!app.state.thread(&thread).unwrap().assist_owed, "asked for the title right away");
@@ -4068,7 +4060,7 @@ fn an_agent_types_into_and_reads_the_terminal_and_runs_git_on_its_project() {
     // no running agent, no shell
     assert!(app.run_agent_op(&me, "terminal_list", &json!({})).is_err());
     app.state.thread_mut(&me).unwrap().live = true;
-    let mut term = crate::model::Terminal::new("t1".into(), 24, 80);
+    let term = crate::model::Terminal::new("t1".into(), 24, 80);
     term.feed(b"hello from the shell\r\n$ ");
     let t = app.state.thread_mut(&me).unwrap();
     t.terminals.push(term);
@@ -4183,4 +4175,24 @@ fn an_agent_finds_a_person_by_a_name_the_user_noted() {
     assert!(app.run_agent_op(&me, "set_person_note", &json!({"user": 7})).is_err());
     app.run_agent_op(&me, "set_person_note", &json!({"user": 7, "remark": "", "aliases": []})).unwrap();
     assert!(app.state.contact_notes.is_empty());
+}
+
+#[test]
+fn the_address_book_lives_in_the_team_sidebar_and_a_project_picked_there_replaces_it() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.sidebar_open = true;
+    app.teams.open = true;
+    app.contacts_open = true;
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(app.contacts_open, "open next to the team sidebar");
+    // a project is picked in the sidebar: it is the main view now
+    app.teams.pick_project_for_test(2);
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(!app.contacts_open);
+    // leaving the teams takes the book away too
+    app.teams.close_project();
+    app.contacts_open = true;
+    app.teams.open = false;
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(!app.contacts_open);
 }

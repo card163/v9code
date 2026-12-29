@@ -392,7 +392,7 @@ fn tools(computer: &str) -> Value {
         },
         {
             "name": "browser",
-            "description": "A web browser on the user's own computer, which the user watches in a side panel. Every action except `text` and `eval` returns a screenshot (1000x700) and the page URL. Actions: navigate{url}, back, forward, reload, screenshot, elements (lists the clickable things in view with selectors and coordinates), click{selector | x,y}, type{text, selector?, submit?}, key{key: Enter, Tab, Escape, ArrowDown, ...}, scroll{dy}, text (the page's readable text), eval{expression} (JavaScript, returns JSON). Use it to try out a web app you are building, read documentation or check a page.",
+            "description": "A web browser on the user's own computer, which the user watches in a side panel. Every action except `text` and `eval` returns a screenshot at the current viewport size and the page URL. Actions: navigate{url}, back, forward, reload, screenshot, elements (lists the clickable things in view with selectors and coordinates), click{selector | x,y}, type{text, selector?, submit?}, key{key: Enter, Tab, Escape, ArrowDown, ...}, scroll{dy}, text (the page's readable text), eval{expression} (JavaScript, returns JSON). Use it to try out a web app you are building, read documentation or check a page.",
             "inputSchema": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["navigate", "back", "forward", "reload", "screenshot", "elements", "click", "type", "key", "scroll", "text", "eval"]},
                 "url": {"type": "string"}, "selector": {"type": "string", "description": "A CSS selector"},

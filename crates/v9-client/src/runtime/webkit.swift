@@ -4,17 +4,17 @@ import WebKit
 // One private browser per helper. Only the parent process can issue commands via stdin.
 private final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     let web: WKWebView
-    let window: NSWindow
+    let window: NSWindow?
     var navigation: ((String?) -> Void)?
-    init(width: Int, height: Int) {
+    init(width: Int, height: Int, embedded: Bool = false) {
         let rect = NSRect(x: 0, y: 0, width: width, height: height)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         web = WKWebView(frame: rect, configuration: config)
-        window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        window = embedded ? nil : NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
         super.init()
-        window.contentView = web
-        window.makeFirstResponder(web)
+        window?.contentView = web
+        window?.makeFirstResponder(web)
         web.navigationDelegate = self
         web.uiDelegate = self
     }
@@ -39,7 +39,7 @@ private final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         finish(error.localizedDescription)
     }
 
-    func handle(_ request: [String:Any]) {
+    func handle(_ request: [String:Any], send: @escaping (Data) -> Void = { FileHandle.standardOutput.write($0) }) {
         let id = request["id"] as? Int ?? 0
         let p = request["params"] as? [String:Any] ?? [:]
         func reply(_ result: Any = [:], error: String? = nil) {
@@ -51,7 +51,7 @@ private final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             }
             if var data = try? JSONSerialization.data(withJSONObject:obj) {
                 data.append(10)
-                FileHandle.standardOutput.write(data)
+                send(data)
             }
         }
         func script(_ body: String, _ args: [String:Any] = [:], value: Bool = false) {
@@ -63,6 +63,9 @@ private final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             }
         }
         switch request["method"] as? String {
+        case "Page.back": web.goBack(); reply()
+        case "Page.forward": web.goForward(); reply()
+        case "Page.reload": web.reload(); reply()
         case "Page.navigate":
             guard let raw = p["url"] as? String else { return reply(error:"Missing URL") }
             if navigation != nil { finish("Navigation superseded") }
@@ -146,4 +149,54 @@ func runWebKit() -> Never {
     }
     app.run()
     exit(0)
+}
+
+// Access the shared page only on AppKit's main thread.
+private var embedded: Browser?
+private func page() -> Browser {
+    if let browser = embedded { return browser }
+    let browser = Browser(width:1000, height:700, embedded:true)
+    // Return keyboard input to winit when the user clicks outside the page.
+    NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak web = browser.web] event in
+        if let web = web, let host = web.superview, let window = web.window,
+           event.window === window, !web.bounds.contains(web.convert(event.locationInWindow, from:nil)),
+           let responder = window.firstResponder as? NSView, responder.isDescendant(of:web) {
+            window.makeFirstResponder(host)
+        }
+        return event
+    }
+    embedded = browser
+    return browser
+}
+
+@_cdecl("v9_web_request")
+public func webRequest(_ input: UnsafePointer<CChar>, _ respond: @escaping @convention(c) (UnsafePointer<CChar>) -> Void) {
+    let data = Data(bytes:input, count:strlen(input))
+    DispatchQueue.main.async {
+        guard let request = try? JSONSerialization.jsonObject(with:data) as? [String:Any] else { return }
+        page().handle(request) { output in
+            String(decoding:output, as:UTF8.self).withCString(respond)
+        }
+    }
+}
+
+@_cdecl("v9_web_layout")
+public func webLayout(_ parent: UnsafeRawPointer, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
+                      _ report: @convention(c) (UnsafePointer<CChar>) -> Void) {
+    precondition(Thread.isMainThread)
+    let host = Unmanaged<NSView>.fromOpaque(parent).takeUnretainedValue()
+    guard w > 1, h > 1 else {
+        if let web = embedded?.web, web.superview != nil {
+            if let responder = host.window?.firstResponder as? NSView, responder.isDescendant(of:web) {
+                host.window?.makeFirstResponder(host)
+            }
+            web.removeFromSuperview()
+        }
+        return
+    }
+    let web = page().web
+    let rect = NSRect(x:x, y:host.isFlipped ? y : host.bounds.height-y-h, width:w, height:h)
+    if web.frame != rect { web.frame = rect }
+    if web.superview !== host { host.addSubview(web) }
+    (web.url?.absoluteString ?? "").withCString(report)
 }

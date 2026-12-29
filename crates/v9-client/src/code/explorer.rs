@@ -130,6 +130,10 @@ impl CodeView {
                     ui.close();
                 }
                 ui.separator();
+                if !e.dir && ui.button(tr("Open in a window")).clicked() {
+                    crate::ui::file_menu::request(ui.ctx(), crate::ui::file_menu::FileCmd::OpenWindow(e.path.clone()));
+                    ui.close();
+                }
                 if !e.dir && ui.button(tr("Open with default app")).clicked() {
                     open_external(&e.path, false);
                     ui.close();

@@ -118,7 +118,7 @@ impl Bot {
         if text.trim_start().starts_with('/') {
             return text;
         }
-        format!("Your name is {}. Follow these role instructions:\n{}\n\nUser message:\n{text}", bot.name.trim(), bot.instructions.trim())
+        format!("Your name is {}. Follow these role instructions:\n{}\n\nYou are inside V9 Code and can operate it through your `app` tool (call op \"list\"). When the user names a person to write to, look them up first with the app op find_person (the address book of the app: it knows remarks and aliases and forgives spelling), then use dm_send or dm_draft with the id it gives; try other directories only when it finds nobody, and when it finds nobody or several, ask the user.\n\nUser message:\n{text}", bot.name.trim(), bot.instructions.trim())
     }
 }
 
@@ -248,6 +248,9 @@ pub struct State {
     /// Remarks and other names of team members (the address book).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contact_notes: Vec<ContactNote>,
+    /// The "Teams" group of the sidebar is folded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub teams_folded: bool,
     /// The bot that helps with team issue comments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_bot: Option<IssueBot>,

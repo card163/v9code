@@ -35,6 +35,8 @@ pub(super) struct Direct {
     session: Option<(String, String)>,
     me: u64,
     pub contacts: Vec<Contact>,
+    /// The user's remarks of the contacts (address book); shown instead of the contact's own name.
+    pub remarks: HashMap<u64, String>,
     pub peer: Option<u64>,
     drafts: HashMap<u64, String>,
     /// Pictures and files waiting in the box, per contact.
@@ -335,7 +337,7 @@ impl Direct {
             self.menu = None;
             return;
         };
-        let people: Vec<(u64, String)> = self.contacts.iter().filter(|c| c.id != peer).map(|c| (c.id, c.name.clone())).collect();
+        let people: Vec<(u64, String)> = self.contacts.iter().filter(|c| c.id != peer).map(|c| (c.id, self.remarks.get(&c.id).filter(|r| !r.is_empty()).cloned().unwrap_or_else(|| c.name.clone()))).collect();
         let Some(pick) = menu::show(ctx, &mut self.menu, &message, &people) else { return };
         let at = usage::now_millis();
         let id = message.id.clone();
@@ -502,18 +504,21 @@ impl Direct {
         let face = self.face.clone();
         let today = usage_resets::local_stamp(usage::now_secs());
         let yesterday = usage_resets::local_stamp(usage::now_secs().saturating_sub(86_400));
-        let name = contact.name.clone();
+        let name = self.remarks.get(&contact.id).filter(|r| !r.is_empty()).cloned().unwrap_or_else(|| contact.name.clone());
         let gutter = (ui.available_width() * 0.02).clamp(8., 16.).round() as i8;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg))
             .show(ui, |ui| {
                 // a quiet one-line header
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .inner_margin(egui::Margin::symmetric(16, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.;
-                            direct_avatar(ui, &name, face.as_ref(), 36.);
+                            // the row is as tall as the face, whatever sits in it
+                            ui.spacing_mut().interact_size.y = 28.;
+                            // 28 + 2 * 8 = 44: the height of the bar above
+                            direct_avatar(ui, &name, face.as_ref(), 28.);
                             ui.label(egui::RichText::new(&name).size(15.).strong().color(p.text));
                             ui.label(egui::RichText::new(format!("#{id}")).size(11.).color(p.weak));
                             // the state of the connection is at the right end, with the way to try again beside it
@@ -523,7 +528,9 @@ impl Direct {
                                 ui.painter().circle_filled(r.center(), 3.5, dot);
                                 if !connecting {
                                     ui.add_space(6.);
-                                    retry = ui.button("重新连接").clicked();
+                                    // roomy enough that the words do not touch the edge of the button, yet low enough for the bar
+                                    ui.spacing_mut().button_padding = egui::vec2(10., 3.);
+                                    retry = ui.add(egui::Button::new(egui::RichText::new("重新连接").size(12.))).clicked();
                                 }
                             });
                         });

@@ -182,7 +182,12 @@ impl App {
                         _ => None,
                     };
                     let asked = if let Event::Permission { thread, .. } = &e { Some(thread.clone()) } else { None };
+                    let opened = if let Event::Opened { thread, .. } = &e { Some(thread.clone()) } else { None };
                     self.state.apply(e);
+                    // the first message went out while the agent was still connecting: its title is asked for now
+                    if let Some(id) = opened.filter(|id| self.state.thread(id).is_some_and(|t| t.title_pending)) {
+                        self.ask_title(&id);
+                    }
                     if let Some(id) = asked {
                         self.answer_waiting(&id);
                     }
@@ -399,7 +404,19 @@ impl App {
             if reply {
                 notification.reply("回复…");
             }
-            match notification.show() {
+            // macOS asks, from this thread, whether the main thread is idling in its run loop at that very moment; while
+            // the window is drawing it is not, and the notice is refused. The next moment it is: try again a few times
+            let mut tries = 0;
+            let shown = loop {
+                match notification.show() {
+                    Err(err) if tries < 40 && err.to_string().contains("Mainthread not running") => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    other => break other,
+                }
+            };
+            match shown {
                 // Windows tells a click on the toast from its being closed by the kind of response
                 #[cfg(windows)]
                 Ok(handle) => {
@@ -436,8 +453,18 @@ impl App {
         });
     }
 
-    /// After a turn: asks the agent for the next-message suggestion, and on the very first turn
-    /// also for a title that fits what the thread is about. The title is made once, never again.
+    /// Asks for the title of a thread from its first message, as soon as that is sent (no need to wait for the answer).
+    pub(super) fn ask_title(&mut self, id: &str) {
+        let Some(t) = self.state.thread_mut(id) else { return };
+        t.title_pending = false;
+        let user = t.items.iter().find_map(|i| if let Item::User(u) = i { Some(crate::runtime::attachments::display(u)) } else { None }).unwrap_or_default();
+        if !user.trim().is_empty() {
+            self.backend.send(Cmd::Assist { thread: id.to_string(), user, agent: String::new(), want_title: true, notice: None });
+        }
+    }
+
+    /// After a turn: asks the agent for the next-message suggestion. The title was asked for when the first
+    /// message went out; a thread that still has none (a bot wrote into it) gets it here. Made once, never again.
     /// Hidden threads defer suggestions unless a background notification needs one.
     pub(super) fn assist(&mut self, id: &str, notice: Option<String>) {
         let Some(t) = self.state.thread(id).filter(|t| t.live) else { return };
@@ -450,7 +477,7 @@ impl App {
         }
         let on_screen = notice.is_some() || self.state.selected.as_deref() == Some(id);
         // the first turn names a thread; one that still has no name after more (a bot wrote into it) is named now
-        let want_title = (users == 1 || t.title == "New thread" || t.title.is_empty()) && !t.title_given;
+        let want_title = (users == 1 || t.title == "New thread" || t.title.is_empty()) && !t.title_given && !t.title_asked;
         if let Some(t) = self.state.thread_mut(id) {
             t.assist_owed = !assist_now(on_screen, want_title);
         }

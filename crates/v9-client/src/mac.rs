@@ -133,3 +133,17 @@ pub fn stay_responsive() {
         std::mem::forget(NSProcessInfo::processInfo().beginActivityWithOptions_reason(NSActivityOptions::UserInitiatedAllowingIdleSystemSleep, &reason));
     }
 }
+
+
+pub fn layout_browser(frame: &eframe::Frame, rect: Option<eframe::egui::Rect>, zoom: f32) {
+    use std::ffi::{c_char, c_void};
+    unsafe extern "C" {
+        fn v9_web_layout(parent: *mut c_void, x: f64, y: f64, w: f64, h: f64, report: extern "C" fn(*const c_char));
+    }
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    let r = rect.unwrap_or(eframe::egui::Rect::ZERO);
+    let [x, y, width, height] = [r.left(), r.top(), r.width(), r.height()].map(|v| f64::from(v * zoom));
+    // Called on the UI thread while the frame owns the host NSView.
+    unsafe { v9_web_layout(h.ns_view.as_ptr(), x, y, width, height, crate::devices::native::url_changed) };
+}

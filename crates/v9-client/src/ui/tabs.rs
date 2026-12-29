@@ -72,6 +72,7 @@ impl App {
             Pane::Source => self.source_open = false,
             Pane::File => {
                 self.file_open = false;
+                self.file_win = None;
                 self.side_file = None;
             }
         }

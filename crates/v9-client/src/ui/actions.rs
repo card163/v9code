@@ -185,7 +185,6 @@ impl App {
             self.settings_open = false;
             self.source_sidebar = false;
             self.teams.open = false;
-            self.devices_sidebar = false;
             self.state.code_mode = false;
             self.code.file_front = false;
             self.pane_max = false;

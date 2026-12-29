@@ -157,7 +157,8 @@ impl State {
                 t.title = title.chars().take(40).collect();
             }
             // an answer that arrives after the user has moved on is stale
-            if !t.busy {
+            // (a title-only answer carries no guess and leaves the suggestion alone)
+            if !t.busy && next.is_some() {
                 t.suggestion = next.map(|n| n.chars().take(120).collect());
             }
         }

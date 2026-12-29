@@ -176,6 +176,8 @@ pub(super) struct Teams {
     seen_primed: bool,
     /// Issues that got a comment of somebody else, in which the user takes part, not yet handed on.
     fresh_comments: Vec<u64>,
+    /// The address book button under "create team" was pressed.
+    book_request: bool,
 }
 
 fn load(s: &Session, cmd: Option<&Value>) -> Result<Value, String> {
@@ -418,7 +420,7 @@ impl Teams {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, session: Option<Session>, projects: &[Project], own: &super::account::AvatarTexture) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, session: Option<Session>, projects: &[Project], own: &super::account::AvatarTexture, book_open: bool) {
         let Some(s) = session else {
             ui.label("请先登录平台账号以使用团队");
             return;
@@ -439,6 +441,17 @@ impl Teams {
         create.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, create.enabled(), "创建团队"));
         if create.clicked() {
             self.creating = !self.creating;
+        }
+        ui.add_space(6.);
+        // the address book: the same kind of button, lit while the book is open
+        let book = ui.add_sized([ui.available_width(), 36.], egui::Button::new("").stroke(outline).fill(if book_open { theme::pal(ui).bubble } else { egui::Color32::TRANSPARENT }));
+        let book_title = ui.painter().layout_no_wrap(super::tr("Address book").to_string(), egui::TextStyle::Button.resolve(ui.style()), color);
+        let book_start = book.rect.center() - egui::vec2(book_title.size().x / 2. + 11., 0.);
+        icons::paint_scaled(ui.painter(), Icon::User, book_start + egui::vec2(7., 0.), color, 1.);
+        ui.painter().galley(book_start + egui::vec2(22., -book_title.size().y / 2.), book_title, color);
+        book.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, book.enabled(), "通讯录"));
+        if book.clicked() {
+            self.book_request = true;
         }
         if !self.message.is_empty() {
             ui.weak(&self.message);
@@ -851,6 +864,16 @@ impl Teams {
     }
     pub(super) fn load_gitlab(&mut self,path:&std::path::Path) {
         self.gitlab=repository::Settings::load(path);
+    }
+    pub(super) fn take_book_request(&mut self) -> bool {
+        std::mem::take(&mut self.book_request)
+    }
+    #[cfg(test)]
+    pub(super) fn pick_project_for_test(&mut self, id: u64) {
+        self.current = Some(id);
+    }
+    pub(super) fn close_project(&mut self) {
+        self.current = None;
     }
     pub(super) fn has_project(&self) -> bool {
         self.current.is_some()
@@ -1307,7 +1330,7 @@ fn team_project_click_opens_only_its_issues() {
             |ui| {
                 egui::Panel::left("teams")
                     .default_size(320.)
-                    .show(ui, |ui| teams.show(ui, Some(session.clone()), &[], &None));
+                    .show(ui, |ui| teams.show(ui, Some(session.clone()), &[], &None, false));
                 if teams.has_project() {
                     teams.panel(ui, &[], &None, None);
                 }

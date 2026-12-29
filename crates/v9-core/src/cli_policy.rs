@@ -135,6 +135,11 @@ fn dws(args: &[String]) -> Access {
     if matches!(args.first().map(String::as_str), Some("schema" | "help" | "version")) {
         return Access::Read;
     }
+    // `dws aisearch ...` only looks for people and content (it finds, it does not change); what is searched for must
+    // not make it look like a change either
+    if args.first().map(String::as_str) == Some("aisearch") {
+        return Access::Read;
+    }
     const SEND: [&str; 5] = ["+send-to-group", "+messages-send", "+messages-reply", "+dm", "+messages-send-card"];
     if matches!(args.first().map(String::as_str), Some("chat" | "im")) && args.get(1).is_some_and(|c| SEND.contains(&c.as_str())) {
         return Access::Read;
@@ -172,6 +177,13 @@ mod tests {
         assert_eq!(c("dingtalk", "dws", &["schema", "--cli-path", "todo", "task", "create"]), Access::Read);
         assert_eq!(c("dingtalk", "dws", &["help", "chat", "+broadcast"]), Access::Read);
         assert_eq!(c("dingtalk", "dws", &["todo", "task", "create"]), Access::Write);
+    }
+
+    #[test]
+    fn searching_for_people_with_aisearch_is_a_read() {
+        assert_eq!(c("dingtalk", "dws", &["aisearch", "person", "--query", "Z.pefei"]), Access::Read);
+        assert_eq!(c("dingtalk", "dws", &["aisearch", "person", "--query", "send delete"]), Access::Read);
+        assert_eq!(c("dingtalk", "dws", &["contact", "user", "search", "--query", "张三"]), Access::Read);
     }
 
     #[test]

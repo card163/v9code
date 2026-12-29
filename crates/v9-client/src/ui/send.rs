@@ -272,7 +272,19 @@ impl App {
         self.clear_completion_notice(thread);
         self.interrupted.remove(thread);
         self.questions.remove(thread);
+        // the first message names the thread: ask for the title now, from the user's words alone, while the
+        // answer is still on its way
+        let first_message = self.state.thread(thread).is_some_and(|t| !t.title_given && !t.title_asked && t.items.iter().all(|i| !matches!(i, Item::User(_))));
         self.state.push_user(thread, &shown);
+        if first_message {
+            if let Some(t) = self.state.thread_mut(thread) {
+                t.title_asked = true;
+                t.title_pending = !live;
+            }
+            if live {
+                self.ask_title(thread);
+            }
+        }
         if live {
             let cmd = match model_change {
                 Some((via, model, previous)) => Cmd::BotPrompt { thread: thread.into(), text, images, via, model, previous },

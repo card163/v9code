@@ -215,7 +215,11 @@ impl App {
         use devices::{Input, Kind};
         let p = theme::pal(ui);
         devices::set_ctx(ui.ctx());
-        devices::poll(kind);
+        #[cfg(target_os = "macos")]
+        let embedded = kind == Kind::Browser && devices::native::enabled();
+        #[cfg(not(target_os = "macos"))]
+        let embedded = false;
+        if !embedded { devices::poll(kind); }
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let v = devices::view(kind);
         let slot = kind as usize;
@@ -252,6 +256,15 @@ impl App {
             }
         });
         ui.add_space(6.0);
+        #[cfg(target_os = "macos")]
+        if embedded {
+            if !v.status.is_empty() {
+                ui.label(RichText::new(tr(&v.status)).small().color(p.weak));
+            }
+            let rect = ui.allocate_space(ui.available_size()).1.intersect(ui.clip_rect());
+            self.browser_rect = rect.is_positive().then_some(rect);
+            return;
+        }
         let Some((_, tex)) = self.dev_tex[slot].as_ref() else {
             let msg = if !v.status.is_empty() {
                 tr(&v.status).to_string()

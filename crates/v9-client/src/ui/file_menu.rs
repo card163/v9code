@@ -13,6 +13,8 @@ use crate::i18n::tr;
 pub enum FileCmd {
     /// Show the file in the side pane (in the editor when the side pane is not there).
     OpenSide(PathBuf),
+    /// Show the file in a window of its own beside the main one (see `file_win`).
+    OpenWindow(PathBuf),
     /// Switch to the explorer and select the file in its tree.
     RevealInExplorer(PathBuf),
     /// 在侧边打开文件，并把光标放到指定行（从 1 起）。
@@ -274,6 +276,10 @@ pub fn file_menu(ui: &mut egui::Ui, path: &Path) {
     };
     if item(ui, tr("Open to the side"), Some(open_side_key()), true) {
         request(&ctx, FileCmd::OpenSide(path.to_path_buf()));
+        ui.close();
+    }
+    if item(ui, tr("Open in a window"), None, true) {
+        request(&ctx, FileCmd::OpenWindow(path.to_path_buf()));
         ui.close();
     }
     if item(ui, tr("Reveal in Explorer view"), None, rel.is_some()) {

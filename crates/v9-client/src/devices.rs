@@ -4,7 +4,7 @@
 //! which forward here as `v9/browser` and `v9/simulator` requests. The browser uses system WebKit on macOS by default,
 //! or a private Chromium session over DevTools elsewhere and for V9_BROWSER overrides;
 //! the simulator is driven with `xcrun simctl` (and `idb`, when installed, for touch and
-//! keyboard input). Both leave their latest picture in a [`View`] that the side panels draw.
+//! keyboard input). The macOS panel embeds WebKit directly. Other panels display frames from [`View`].
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use v9_core::rpc::RpcError;
 
-/// The browser page is this many CSS pixels; clicks use the same numbers as the picture.
+/// Default viewport for standalone sessions. Embedded WebKit follows the panel size.
 pub const VIEW_W: u32 = 1000;
 pub const VIEW_H: u32 = 700;
 
@@ -122,6 +122,19 @@ pub enum Input {
 
 pub fn user(k: Kind, input: Input) {
     rt().spawn(async move {
+        #[cfg(target_os = "macos")]
+        if k == Kind::Browser && native::enabled() {
+            let (method, params) = match input {
+                Input::Navigate(url) => ("Page.navigate", json!({"url": normalize_url(&url)})),
+                Input::Back => ("Page.back", json!({})),
+                Input::Forward => ("Page.forward", json!({})),
+                Input::Reload => ("Page.reload", json!({})),
+                _ => return,
+            };
+            let result = async { browser_session().await?.call(method, params).await }.await;
+            set_status(k, result.err().unwrap_or_default());
+            return;
+        }
         let r = match (k, input) {
             (Kind::Browser, Input::Navigate(u)) => browser(&json!({"action": "navigate", "url": u})).await,
             (Kind::Browser, Input::Click(x, y)) => browser(&json!({"action": "click", "x": x, "y": y})).await,
@@ -188,7 +201,7 @@ struct Cdp {
     pending: CdpPending,
     next: AtomicU64,
     session: String,
-    _child: tokio::process::Child,
+    _child: Option<tokio::process::Child>,
 }
 
 static BROWSER: tokio::sync::Mutex<Option<Arc<Cdp>>> = tokio::sync::Mutex::const_new(None);
@@ -289,7 +302,7 @@ async fn webkit() -> Result<Arc<Cdp>, String> {
         }
         waiting.lock().unwrap().clear();
     });
-    let session = Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: child });
+    let session = Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: Some(child) });
     session.call("Page.navigate", json!({"url":"about:blank"})).await?;
     Ok(session)
 }
@@ -305,7 +318,57 @@ fn deliver(waiting: &CdpPending, line: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) mod native {
+    use super::*;
+    use std::ffi::{c_char, CStr, CString};
+    use std::sync::atomic::AtomicBool;
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static PENDING: OnceLock<CdpPending> = OnceLock::new();
+
+    pub fn enable() {
+        ENABLED.store(std::env::var_os("V9_BROWSER").is_none(), Ordering::Release);
+    }
+
+    pub fn enabled() -> bool {
+        ENABLED.load(Ordering::Acquire)
+    }
+
+    unsafe extern "C" {
+        fn v9_web_request(input: *const c_char, respond: extern "C" fn(*const c_char));
+    }
+
+    extern "C" fn receive(line: *const c_char) {
+        // Swift keeps the UTF-8 response alive for this callback.
+        if let Some(waiting) = PENDING.get() {
+            deliver(waiting, &unsafe { CStr::from_ptr(line) }.to_string_lossy());
+        }
+    }
+
+    pub(super) fn session() -> Arc<Cdp> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let pending = PENDING.get_or_init(Default::default).clone();
+        rt().spawn(async move {
+            while let Some(line) = rx.recv().await {
+                // JSON escapes NUL. Swift copies the request before dispatching it.
+                let input = CString::new(line).unwrap();
+                unsafe { v9_web_request(input.as_ptr(), receive) };
+            }
+        });
+        Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: None })
+    }
+
+    pub extern "C" fn url_changed(ptr: *const c_char) {
+        let url = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+        if view(Kind::Browser).url != url {
+            update(Kind::Browser, |v| v.url = url.into_owned());
+        }
+    }
+}
+
 async fn launch() -> Result<Arc<Cdp>, String> {
+    #[cfg(target_os = "macos")]
+    if native::enabled() { return Ok(native::session()); }
     #[cfg(target_os = "macos")]
     if std::env::var_os("V9_BROWSER").is_none() {
         match webkit().await {
@@ -366,7 +429,7 @@ async fn launch() -> Result<Arc<Cdp>, String> {
         // the browser is gone: wake everything still waiting
         waiting.lock().unwrap().clear();
     });
-    let mut cdp = Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: child };
+    let mut cdp = Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: Some(child) };
     let target = cdp.call("Target.createTarget", json!({"url": "about:blank"})).await?;
     let attached = cdp.call("Target.attachToTarget", json!({"targetId": target["targetId"], "flatten": true})).await?;
     cdp.session = attached["sessionId"].as_str().ok_or("the browser gave no session")?.to_string();
@@ -390,6 +453,11 @@ async fn browser_session() -> Result<Arc<Cdp>, String> {
 async fn browser_shot(c: &Cdp) -> Result<Vec<u8>, String> {
     let r = c.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 75})).await?;
     let bytes = STANDARD.decode(r["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if native::enabled() {
+        if let Ok(Value::String(url)) = c.eval("location.href").await { update(Kind::Browser, |v| v.url = url); }
+        return Ok(bytes);
+    }
     set_image(Kind::Browser, bytes.clone());
     if let Ok(u) = c.eval("location.href").await {
         let u = u.as_str().unwrap_or("").to_string();
@@ -536,7 +604,8 @@ async fn browser(a: &Value) -> Result<Reply, String> {
         }
         "elements" => {
             let v = c.eval(ELEMENTS_JS).await?;
-            text = format!("Interactive elements in view ({VIEW_W}x{VIEW_H}):\n{}", v.as_str().unwrap_or(""));
+            let size = c.eval("innerWidth + 'x' + innerHeight").await?;
+            text = format!("Interactive elements in view ({}):\n{}", size.as_str().unwrap_or(""), v.as_str().unwrap_or(""));
         }
         "eval" => {
             let v = c.eval(a["expression"].as_str().ok_or("\"expression\" is required")?).await?;

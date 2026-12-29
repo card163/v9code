@@ -237,6 +237,12 @@ pub struct Thread {
     /// for a next-message suggestion; it is asked when the thread is opened.
     #[serde(skip)]
     pub assist_owed: bool,
+    /// Not persisted: the title was asked for when the first message went out (so it is not asked
+    /// for again after the turn), and whether that ask still waits for the agent to connect.
+    #[serde(skip)]
+    pub title_asked: bool,
+    #[serde(skip)]
+    pub title_pending: bool,
     /// Not persisted: this thread as JSON, kept so that saving only writes out again the threads
     /// that changed. Cleared whenever the thread is borrowed for writing (see [`State::thread_mut`]).
     #[serde(skip)]

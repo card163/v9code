@@ -66,21 +66,24 @@ impl App {
         }
         let Some(file) = &self.side_file else { return };
         let (path, name) = (file.path.clone(), file.name.clone());
-        let mut reload = false;
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(ui, Icon::Refresh, tr("Refresh"), false, &p).clicked() {
-                    reload = true;
-                }
-                if ui.add(egui::Button::new(RichText::new(tr("Open with default app")).small())).clicked() {
-                    crate::code::open_external(&path, false);
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&name).size(14.0).bold()).truncate());
+        // in a window of its own the title bar carries the name and the buttons, the status bar the path
+        if !self.in_file_win {
+            let mut pop = false;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pop = self.pop_out_button(ui);
+                    self.file_buttons(ui, &p, true);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&name).size(14.0).bold()).truncate());
+                    });
                 });
             });
-        });
-        ui.add(egui::Label::new(RichText::new(path.display().to_string()).small().color(p.weak)).truncate());
+            if pop {
+                self.pop_out_file();
+                return;
+            }
+            ui.add(egui::Label::new(RichText::new(path.display().to_string()).small().color(p.weak)).truncate());
+        }
         ui.add_space(6.0);
         let Some(file) = &self.side_file else { return };
         if file.cut {
@@ -118,8 +121,27 @@ impl App {
                 });
             }
         }
-        if reload {
-            self.side_file = Some(SideFile::load(&path));
+    }
+
+    /// Read again and hand to the file's own app: the buttons of the file's header, or of its window's title bar
+    /// (laid out right to left). `notice`: say why a file with unsaved changes cannot be read again.
+    pub(super) fn file_buttons(&mut self, ui: &mut egui::Ui, p: &theme::Palette, notice: bool) {
+        let Some(file) = &self.side_file else { return };
+        let (path, code) = (file.path.clone(), matches!(file.body, Body::Code));
+        let dirty = code && self.code.is_dirty(&path);
+        let refresh = ui.add_enabled_ui(!dirty, |ui| icons::button(ui, Icon::Refresh, tr("Refresh"), false, p)).inner;
+        if refresh.clicked() {
+            if code {
+                self.code.reload(&path);
+            } else {
+                self.side_file = Some(SideFile::load(&path));
+            }
+        }
+        if dirty && notice {
+            ui.label(RichText::new(tr("Unsaved changes: save before refreshing.")).small().color(p.weak));
+        }
+        if ui.add(egui::Button::new(RichText::new(tr("Open with default app")).small())).clicked() {
+            crate::code::open_external(&path, false);
         }
     }
 
@@ -132,22 +154,19 @@ impl App {
             return;
         };
         self.code.active = i;
-        // what the read-only view has too: read again, and hand the file to its own app
-        let dirty = self.code.is_dirty(&path);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let refresh = ui.add_enabled_ui(!dirty, |ui| icons::button(ui, Icon::Refresh, tr("Refresh"), false, p)).inner;
-                if refresh.clicked() {
-                    self.code.reload(&path);
-                }
-                if dirty {
-                    ui.label(RichText::new(tr("Unsaved changes: save before refreshing.")).small().color(p.weak));
-                }
-                if ui.add(egui::Button::new(RichText::new(tr("Open with default app")).small())).clicked() {
-                    crate::code::open_external(&path, false);
-                }
+        if !self.in_file_win {
+            let mut pop = false;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pop = self.pop_out_button(ui);
+                    self.file_buttons(ui, p, true);
+                });
             });
-        });
+            if pop {
+                self.pop_out_file();
+                return;
+            }
+        }
         let roots: Vec<std::path::PathBuf> = self.state.projects.iter().flat_map(|pr| pr.roots()).map(std::path::PathBuf::from).filter(|r| path.starts_with(r)).collect();
         self.code.inline_on = false;
         self.code.editor(ui, &roots, p);
@@ -226,7 +245,35 @@ impl App {
                     return;
                 }
                 self.side_file = Some(self.side_view_of(&path));
+                // a file window takes the new file itself
+                if let Some(w) = self.file_win.as_mut() {
+                    w.focus = true;
+                    return;
+                }
                 self.show_tab(Pane::File);
+            }
+            FileCmd::OpenWindow(path) => {
+                // the editor's front tab and what it shows stay as they are: the window has its own file
+                let (front, active) = (self.code.file_front, self.code.active);
+                let view = self.side_view_of(&path);
+                let is_code = matches!(view.body, Body::Code);
+                self.side_file = Some(view);
+                if is_code {
+                    self.code.file_front = front;
+                    if active < self.code.tabs.len() && self.code.tabs.get(active).is_some_and(|t| t.path != path) {
+                        self.code.active = active;
+                    }
+                }
+                match self.file_win.as_mut() {
+                    Some(w) => w.focus = true,
+                    None => {
+                        self.pop_out_file();
+                        if let Some(w) = self.file_win.as_mut() {
+                            w.focus = true;
+                        }
+                    }
+                }
+                self.dirty = true;
             }
             FileCmd::OpenAt(path, line) => {
                 self.on_file_cmd(FileCmd::OpenSide(path.clone()));
