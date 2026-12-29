@@ -2728,8 +2728,8 @@ fn the_devices_button_switches_the_sidebar_like_the_source_control_button() {
     let at = |n: f32| egui::pos2(ACTIVITY_WIDTH / 2.0, BAR_HEIGHT + 23.0 + n * (30.0 + 14.0));
     draw_frame(&mut app, &ctx, &mut frame, vec![]); // widgets are hit-tested against the previous frame
     // The team directory also works in code mode and gives way to devices.
-    // (chat, code, source control, bots, devices, CLI, scheduled tasks, then the team)
-    click_at(&mut app, &ctx, &mut frame, at(7.0));
+    // (chat, code, source control, bots, devices, CLI, scheduled tasks, the address book, then the team)
+    click_at(&mut app, &ctx, &mut frame, at(8.0));
     assert!(app.teams.open && app.state.code_mode);
     // chat, code, source control, bots, then the devices
     click_at(&mut app, &ctx, &mut frame, at(4.0));
@@ -4157,4 +4157,30 @@ fn a_resident_bot_listens_in_after_a_turn_and_chimes_in_only_when_it_has_somethi
     // and it can leave
     app.run_agent_op(&source, "leave_thread", &json!({"id": source, "bot": "Code Helper"})).unwrap();
     assert!(app.state.thread(&source).unwrap().residents.is_empty());
+}
+
+#[test]
+fn an_agent_finds_a_person_by_a_name_the_user_noted() {
+    use serde_json::json;
+    let (mut app, _ctx, me) = chat_app(1, false);
+    for (id, name) in [(7u64, "张鹏飞"), (8, "Alice")] {
+        app.direct.contacts.push(super::direct::Contact { id, name: name.into(), picture: None, preview: String::new(), at: 0, unread: 0 });
+    }
+    // nobody is called Z.pefei yet: it says so, and what it looked in
+    let none = app.run_agent_op(&me, "find_person", &json!({"query": "Z.pefei"})).unwrap();
+    assert!(none["matches"].as_array().unwrap().is_empty());
+    assert!(none["searched"].as_str().unwrap().contains("2 people") && none["not_searched"].as_str().unwrap().contains("DingTalk"));
+    // the user says who it is: noted, and found from then on, also by what is in the query
+    app.run_agent_op(&me, "set_person_note", &json!({"user": 7, "remark": "鹏飞", "aliases": ["Z.pefei", " z.pefei ", "老张"]})).unwrap();
+    let found = app.run_agent_op(&me, "find_person", &json!({"query": "Z.pefei"})).unwrap();
+    assert_eq!(found["matches"][0]["id"], 7);
+    assert_eq!(found["matches"][0]["matched"], "alias");
+    assert_eq!(found["matches"][0]["aliases"], json!(["Z.pefei", "老张"]), "no duplicate");
+    assert_eq!(found["matches"][0]["can_chat"], true);
+    assert_eq!(app.run_agent_op(&me, "find_person", &json!({"query": "alice"})).unwrap()["matches"][0]["id"], 8);
+    // a person who is not in the book cannot be noted; an empty note takes it away
+    assert!(app.run_agent_op(&me, "set_person_note", &json!({"user": 99, "remark": "x"})).is_err());
+    assert!(app.run_agent_op(&me, "set_person_note", &json!({"user": 7})).is_err());
+    app.run_agent_op(&me, "set_person_note", &json!({"user": 7, "remark": "", "aliases": []})).unwrap();
+    assert!(app.state.contact_notes.is_empty());
 }

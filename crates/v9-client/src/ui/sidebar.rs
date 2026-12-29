@@ -609,6 +609,17 @@ impl App {
                         self.bot_editor = None;
                     }
                 }
+                let book_active = self.contacts_open && self.bot_editor.is_none() && !self.cli.open && !self.settings_open;
+                if icons::activity_button(ui, Icon::User, tr("Address book"), book_active, &p).clicked() {
+                    self.bot_editor = None;
+                    self.cli.open = false;
+                    self.settings_open = false;
+                    self.direct.select(None);
+                    self.contacts_open = !book_active;
+                    if self.contacts_open {
+                        self.show_sidebar();
+                    }
+                }
                 let active = self.bot_editor.is_none() && !self.cli.open && !self.settings_open && self.teams.open;
                 let team_button = icons::activity_button(ui, Icon::Team, "团队", active, &p);
                 let mut issue_choice: Option<Option<(String, bool)>> = None;

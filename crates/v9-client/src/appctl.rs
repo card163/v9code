@@ -36,7 +36,7 @@ pub struct Op {
     pub risk: Risk,
 }
 
-pub const OPS: [Op; 58] = [
+pub const OPS: [Op; 60] = [
     Op { name: "list", about: "The operations this app offers an agent", args: "{}", risk: Risk::Read },
     Op { name: "read_quota", about: "Read account quota windows shown in Settings for all agent connections; used is a fraction, resets_at is Unix seconds; source distinguishes snapshot, last_reported and unavailable", args: "{}", risk: Risk::Read },
     Op { name: "state", about: "The thread on screen, the open panes, the project folder, the threads and the open files", args: "{}", risk: Risk::Read },
@@ -55,6 +55,8 @@ pub const OPS: [Op; 58] = [
     Op { name: "read_issue", about: "One team issue with its text and all its comments", args: "{id: issue id}", risk: Risk::Read },
     Op { name: "comment_issue", about: "Write a comment on a team issue, in the name of the signed-in user; the team members see it. A bot's comment is marked with its name and a robot sign", args: "{id: issue id, body: the comment (markdown)}", risk: Risk::Act },
     Op { name: "issue_draft", about: "Leave a suggested comment in the comment box of a team issue, without sending it: the user reads it and decides. Prefer this to comment_issue unless the user told you to comment for them", args: "{id: issue id, text: markdown}", risk: Risk::Ui },
+    Op { name: "find_person", about: "Find a person of the user's teams and private chats by name, remark or alias, however it is written (\"Z.pefei\" finds pefei). Use it before dm_send / dm_draft when the user names someone. Several equal matches or none: ask the user who is meant. Outside address books (DingTalk) are not searched", args: "{query}", risk: Risk::Read },
+    Op { name: "set_person_note", about: "Remember what the user calls a person: a remark and/or other names, so that find_person finds them next time. Do it when the user tells you who a name is", args: "{user: id from find_person, remark?, aliases?: [names] (replaces the list)}", risk: Risk::Ui },
     Op { name: "dm_contacts", about: "The team members one can write to privately, with unread counts", args: "{}", risk: Risk::Read },
     Op { name: "dm_read", about: "The latest private messages with a team member", args: "{peer: user id, limit?: default 20, at most 100}", risk: Risk::Read },
     Op { name: "dm_send", about: "Send a private message to a team member, in the name of the signed-in user (end-to-end, device to device; kept here until the direct link is up). A bot's message is marked with its name and a robot sign", args: "{peer: user id, text}", risk: Risk::Act },

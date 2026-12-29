@@ -239,6 +239,19 @@ impl Teams {
         self.send(s, Some(serde_json::json!({"op": "comment", "post": id, "body": body})));
         Ok(serde_json::json!({"issue": id, "note": "sent; read it back with read_issue"}))
     }
+    /// The people of the user's teams, each once: (id, name, the teams they are in, picture url).
+    pub(super) fn people(&self) -> Vec<(u64, String, Vec<String>, Option<String>)> {
+        let b = &self.board;
+        let mut out: Vec<(u64, String, Vec<String>, Option<String>)> = Vec::new();
+        for m in b.members.iter().filter(|m| m.3 && m.1 != b.me) {
+            let team = b.teams.iter().find(|t| t.0 == m.0).map(|t| t.1.clone()).unwrap_or_default();
+            match out.iter_mut().find(|p| p.0 == m.1) {
+                Some(p) => if !team.is_empty() && !p.2.contains(&team) { p.2.push(team) },
+                None => out.push((m.1, m.2.clone(), if team.is_empty() { vec![] } else { vec![team] }, b.pictures.get(&m.1).cloned())),
+            }
+        }
+        out
+    }
     /// Remembers the comments of the board; those of other people that are new, on an issue the user takes part in
     /// (wrote, is asked to do, or has commented on), are kept for `take_fresh_comments`. The first board only primes.
     fn note_comments(&mut self) {

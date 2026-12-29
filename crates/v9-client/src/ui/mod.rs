@@ -55,6 +55,7 @@ mod sidebar;
 mod cli;
 mod agent_ops;
 mod bot_report;
+mod contacts;
 mod dm_assist;
 mod issue_assist;
 mod resident;
@@ -342,6 +343,11 @@ pub struct App {
     mobile: mobile::Pairing,
     teams: teams::Teams,
     devices_sidebar: bool,
+    /// The address book is in the main area.
+    contacts_open: bool,
+    contacts_search: String,
+    /// The person whose remark and other names are being edited: (user, remark, other names as typed).
+    contacts_edit: Option<(u64, String, String)>,
     cli: crate::cli_manager::Manager,
     /// The widths and animation state used by the window layout.
     side_w: f32,
@@ -549,6 +555,9 @@ impl App {
             mobile: Default::default(),
             teams,
             devices_sidebar: false,
+            contacts_open: false,
+            contacts_search: String::new(),
+            contacts_edit: None,
             cli: crate::cli_manager::Manager::default(),
             side_w: 310.0,
             side_gen: 0,
@@ -837,8 +846,13 @@ impl eframe::App for App {
                 self.direct.select(None);
             }
             self.sidebar(ui, &mut actions);
+            if self.direct.peer.is_some() || self.state.code_mode || self.teams.open || self.devices_sidebar || self.source_sidebar || self.settings_open || self.cli.open {
+                self.contacts_open = false;
+            }
             if self.bot_editor.is_some() {
                 self.bot_panel(ui);
+            } else if self.contacts_open {
+                self.contacts_panel(ui);
             } else if self.direct.peer.is_some() {
                 self.direct.face = self.direct.peer
                     .and_then(|id| self.direct.contacts.iter().find(|c| c.id == id))
@@ -875,6 +889,7 @@ impl eframe::App for App {
         self.remote_dialogs(ui.ctx());
         if actions.iter().any(|a| matches!(a, Action::Select(_) | Action::NewThread)) {
             self.bot_editor = None;
+            self.contacts_open = false;
             self.direct.select(None);
             // picking or starting a thread brings the conversation tab forward
             self.code.file_front = false;

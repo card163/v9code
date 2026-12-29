@@ -38,6 +38,16 @@ pub struct DmBot {
     pub auto: bool,
 }
 
+/// What the user knows a team member as: a remark and other names (so that "Z.pefei" finds the person).
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContactNote {
+    pub user: u64,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
 /// The bot that helps with the comments of the team issues the user takes part in.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IssueBot {
@@ -235,6 +245,9 @@ pub struct State {
     /// Bots that help with private chats with team members.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dm_bots: Vec<DmBot>,
+    /// Remarks and other names of team members (the address book).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contact_notes: Vec<ContactNote>,
     /// The bot that helps with team issue comments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_bot: Option<IssueBot>,

@@ -574,6 +574,8 @@ impl App {
                 self.direct.agent_send(args["peer"].as_u64().ok_or("\"peer\" is required")?, &text)
             }
             "issue_draft" => self.teams.agent_issue_draft(args["id"].as_u64().ok_or("\"id\" is required")?, args["text"].as_str().ok_or("\"text\" is required")?),
+            "find_person" => self.op_find_person(args),
+            "set_person_note" => self.op_set_person_note(args),
             "dm_draft" => self.direct.agent_draft(args["peer"].as_u64().ok_or("\"peer\" is required")?, args["text"].as_str().ok_or("\"text\" is required")?),
             "ask_user" => {
                 let text = args["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("\"text\" is required")?;
