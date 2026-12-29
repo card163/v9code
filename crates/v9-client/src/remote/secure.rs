@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+const ONCE_PARAMS: &str = "Noise_X_25519_ChaChaPoly_BLAKE2s";
 /// Plaintext bytes per Noise message (the limit is 65535 with the tag).
 const CHUNK: usize = 60_000;
 /// The largest message a peer may make us assemble.
@@ -162,6 +163,63 @@ pub fn accept(me: &Identity, binding: &Binding, first: &[u8], expected: &[u8; 32
     let n = state.write_message(&[], &mut answer)?;
     answer.truncate(n);
     Ok((Session::new(state.into_transport_mode()?, caller)?, answer))
+}
+
+/// A message for a device that is not online: sealed in one go with the Noise `X` pattern, so that only the
+/// holder of `peer`'s private key can open it, and it proves which long-term key sealed it. `context` (the two
+/// devices) is bound in, so that it opens nowhere else. What comes out is the handshake and the frames of the
+/// message, each with its length in front.
+pub fn seal_once(me: &Identity, peer: &[u8; 32], context: &str, message: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut state = snow::Builder::new(once_params())
+        .local_private_key(&me.private_bytes())
+        .remote_public_key(peer)
+        .prologue(context.as_bytes())
+        .build_initiator()?;
+    let mut first = vec![0u8; 512];
+    let n = state.write_message(&[], &mut first)?;
+    first.truncate(n);
+    let mut session = Session::new(state.into_transport_mode()?, *peer)?;
+    let frames = session.seal(message)?;
+    let mut out = Vec::new();
+    for frame in std::iter::once(first).chain(frames) {
+        out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        out.extend_from_slice(&frame);
+    }
+    Ok(out)
+}
+
+/// Opens what [`seal_once`] made, when it was sealed by the device whose key is `expected`.
+pub fn open_once(me: &Identity, expected: &[u8; 32], context: &str, blob: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut frames = Vec::new();
+    let mut at = 0usize;
+    while at < blob.len() {
+        let len = blob.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(|| Error("cut short".into()))?;
+        let frame = blob.get(at + 4..at + 4 + len).ok_or_else(|| Error("cut short".into()))?;
+        frames.push(frame);
+        at += 4 + len;
+    }
+    let Some((first, rest)) = frames.split_first() else { return Err(Error("empty".into())) };
+    let mut state = snow::Builder::new(once_params())
+        .local_private_key(&me.private_bytes())
+        .prologue(context.as_bytes())
+        .build_responder()?;
+    let mut buf = vec![0u8; 512];
+    state.read_message(first, &mut buf)?;
+    let sealed_by: [u8; 32] = state.get_remote_static().and_then(|k| k.try_into().ok()).ok_or_else(|| Error("no key in the message".into()))?;
+    if &sealed_by != expected {
+        return Err(Error("sealed by another key than the one the platform listed".into()));
+    }
+    let mut session = Session::new(state.into_transport_mode()?, sealed_by)?;
+    for frame in rest {
+        if let Some(message) = session.open(frame)? {
+            return Ok(message);
+        }
+    }
+    Err(Error("the message is not complete".into()))
+}
+
+fn once_params() -> snow::params::NoiseParams {
+    ONCE_PARAMS.parse().expect("ONCE_PARAMS is a valid Noise pattern name")
 }
 
 /// An established session: messages of any size in, frames out, and back.

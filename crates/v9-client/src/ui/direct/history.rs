@@ -70,6 +70,17 @@ pub(super) fn is_image(name: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| n.ends_with(e))
 }
 
+impl Packet {
+    /// What makes this the same packet when it is sent again (the platform keeps one of each).
+    pub fn key(&self) -> String {
+        match self {
+            Packet::Text { id, .. } => format!("t:{id}"),
+            Packet::Receipt { id, seen } => format!("r:{id}:{}", u8::from(*seen)),
+            Packet::Copy { message, .. } => format!("c:{}:{}{}", message.id, u8::from(message.delivered), u8::from(message.seen)),
+        }
+    }
+}
+
 impl Message {
     pub fn packet(&self, history: &History) -> Packet {
         if self.mine {

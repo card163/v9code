@@ -166,6 +166,9 @@ pub struct State {
     /// Dictation records only while the microphone button is held down.
     #[serde(default)]
     pub voice_hold: bool,
+    /// No sound with the notifications of team messages, team news and bots.
+    #[serde(default)]
+    pub mute_sounds: bool,
     /// The account quota each connection's agent last reported.
     #[serde(default)]
     pub limits: Vec<(String, Vec<QuotaWindow>)>,

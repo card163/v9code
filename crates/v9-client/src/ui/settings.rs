@@ -185,6 +185,10 @@ impl App {
                     i18n::apply(&lang);
                     self.dirty = true;
                 }
+                if let Some(on) = settings_widgets::toggle_row(ui, p, tr("Notification sounds"), tr("Team messages, team news and bots each have a sound of their own, with their notifications."), !self.state.mute_sounds) {
+                    self.state.mute_sounds = !on;
+                    self.dirty = true;
+                }
             }
         }
     }

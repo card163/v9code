@@ -74,6 +74,46 @@ pub(super) fn effort_menu(ui: &mut egui::Ui, thread: &str, e: &v9_core::acp::Cho
     }
 }
 
+/// The permission policy of a thread: a quiet button that opens, above it, the three ways requests are answered.
+pub(super) fn perm_menu(ui: &mut egui::Ui, thread: &str, current: crate::model::PermPolicy, actions: &mut Vec<Action>, p: &theme::Palette) {
+    let resp = ui
+        .add(egui::Button::new(RichText::new(perm_name(current)).size(14.0).color(if current == crate::model::PermPolicy::AllowAll { p.accent } else { p.weak })).frame(false))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .tip(tr("Permissions"));
+    let mut pick = None;
+    let frame = egui::Frame::popup(ui.style());
+    egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).frame(frame).show(|ui| {
+        ui.set_width(310.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (n, policy) in crate::model::PermPolicy::ALL.into_iter().enumerate() {
+            let row = ChoiceRow { name: perm_name(policy), description: perm_hint(policy), current: policy == current, number: Some(n + 1) };
+            if choice_row(ui, row, p) {
+                pick = Some(policy);
+                ui.close();
+            }
+        }
+    });
+    if let Some(policy) = pick.filter(|q| *q != current) {
+        actions.push(Action::SetPerm { thread: thread.to_string(), policy });
+    }
+}
+
+fn perm_name(policy: crate::model::PermPolicy) -> &'static str {
+    match policy {
+        crate::model::PermPolicy::Manual => tr("Manual permissions"),
+        crate::model::PermPolicy::Assisted => tr("Assisted permissions"),
+        crate::model::PermPolicy::AllowAll => tr("Allow all"),
+    }
+}
+
+fn perm_hint(policy: crate::model::PermPolicy) -> &'static str {
+    match policy {
+        crate::model::PermPolicy::Manual => tr("Ask when the review settings do not apply"),
+        crate::model::PermPolicy::Assisted => tr("Assess the risk before running tools"),
+        crate::model::PermPolicy::AllowAll => tr("Run tool calls without asking"),
+    }
+}
+
 /// What a choice picker is called: the tooltip of its button.
 fn kind_label(kind: ChoiceKind) -> &'static str {
     match kind {

@@ -47,12 +47,31 @@ pub(super) struct Direct {
     announce: bool,
     limit: usize,
     pub error: Option<String>,
+    /// What it takes to leave messages for devices that are offline (set while signed in).
+    mail: Option<network::Mail>,
+    /// The devices that are not online, with their keys.
+    offline: Vec<(u64, String, [u8; 32])>,
+    /// Packets already handed to the platform for a device (`device|key`), so that each goes once.
+    mailed: HashSet<String>,
+    /// The messages that are with the platform, waiting for their receiver.
+    queued: HashSet<String>,
+    /// Handing over failed for these (the same `device|key`).
+    mail_failed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    mail_retry: Option<std::time::Instant>,
+    inbox: Option<mpsc::Receiver<Result<network::Inbox, String>>>,
+    fetch_inbox: bool,
+    /// New messages from other people, for the window to tell the user about: (who, what it says).
+    alerts: Vec<(u64, String)>,
     /// The picture of the open contact, set by the app before drawing the panel.
     pub face: Option<egui::Image<'static>>,
     /// Height of the floating message box, so that the list leaves room under it.
     box_h: f32,
 }
 impl Direct {
+    /// The new messages of other people since last asked.
+    pub(super) fn take_alerts(&mut self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.alerts)
+    }
     pub fn select(&mut self, id: Option<u64>) {
         if self.peer != id {
             self.peer = id;
@@ -126,6 +145,8 @@ impl Direct {
         {
             l.send(packet);
         }
+        // what a device cannot be told over a link waits for it at the platform, sealed for its key
+        self.mail(peer, packet);
     }
     fn commit(&mut self, peer: u64, m: &Message, mirror: bool) -> bool {
         match self.history.merge(peer, m.clone()) {
@@ -163,6 +184,13 @@ impl Direct {
                     && text.chars().count() <= 4000 =>
             {
                 let Ok(kept) = self.history.store(&id, &files) else { return };
+                // new, not one that came again (over the link and from the platform's mailbox, or a copy of it)
+                let is_new = !self.history.list(user).iter().any(|x| !x.mine && x.id == id);
+                let preview = if text.trim().is_empty() {
+                    kept.first().map_or(String::new(), |a| format!("{} {}", if is_image(&a.name) { "[图片]" } else { "[文件]" }, a.name))
+                } else {
+                    text.chars().take(120).collect()
+                };
                 let m = Message {
                     id,
                     mine: false,
@@ -173,6 +201,9 @@ impl Direct {
                     files: kept,
                 };
                 if self.commit(user, &m, true) {
+                    if is_new {
+                        self.alerts.push((user, preview));
+                    }
                     let seen = self
                         .history
                         .list(user)
@@ -320,14 +351,17 @@ impl Direct {
                     .inner_margin(egui::Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.;
+                            direct_avatar(ui, &name, face.as_ref(), 36.);
                             ui.label(egui::RichText::new(&name).size(15.).strong().color(p.text));
                             ui.label(egui::RichText::new(format!("#{id}")).size(11.).color(p.weak));
-                            ui.add_space(4.);
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(8., 14.), egui::Sense::hover());
-                            ui.painter().circle_filled(r.center(), 3.5, dot);
-                            ui.label(egui::RichText::new(status).size(12.).color(p.weak));
+                            // the state of the connection is at the right end, with the way to try again beside it
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(status).size(12.).color(p.weak));
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(8., 14.), egui::Sense::hover());
+                                ui.painter().circle_filled(r.center(), 3.5, dot);
                                 if !connecting {
+                                    ui.add_space(6.);
                                     retry = ui.button("重新连接").clicked();
                                 }
                             });
@@ -566,7 +600,7 @@ impl Direct {
         room: f32,
         read: &mut Vec<Message>,
     ) {
-        use egui::{Margin, RichText};
+        use egui::RichText;
         ui.add_space(8.);
         if rows.len() > self.limit
             && ui.vertical_centered(|ui| ui.small_button("加载更早的消息")).inner.clicked()
@@ -610,16 +644,17 @@ impl Direct {
             }
             // a run of messages from one sender within a minute shares one face and one time
             let same = |o: &Message| o.mine == m.mine && stamp_of(o)[..16] == stamp[..16];
-            let first = new_day || i == 0 || !same(&visible[i - 1]);
             let last = visible.get(i + 1).is_none_or(|n| !same(n) || usage_resets::local_stamp(n.at)[..10] != stamp[..10]);
-            let state = if !m.mine {
-                ""
+            let mark = if !m.mine {
+                None
             } else if m.seen {
-                " · 已读"
+                Some(Mark::Read)
             } else if m.delivered {
-                " · 已送达"
+                Some(Mark::Delivered)
+            } else if self.queued.contains(&m.id) {
+                Some(Mark::Queued)
             } else {
-                " · 待发送"
+                Some(Mark::Pending)
             };
             let paths: Vec<std::path::PathBuf> = m
                 .files
@@ -627,62 +662,53 @@ impl Direct {
                 .enumerate()
                 .map(|(i, a)| self.history.file_path(&m.id, i, &a.name))
                 .collect();
-            let time = RichText::new(format!("{}{state}", &stamp[11..])).size(11.).color(p.weak);
+            let clock = stamp[11..].to_string();
+            // dark theme: the other person's words on dark grey, mine on blue, both in white
+            let dark = ui.visuals().dark_mode;
+            let (mine_fill, mine_ink, mine_stamp) = if dark {
+                (egui::Color32::from_rgb(5, 98, 205), egui::Color32::WHITE, egui::Color32::from_rgb(205, 222, 242))
+            } else {
+                (p.bubble, p.text, p.weak)
+            };
+            let (their_fill, their_ink, their_stamp) = if dark {
+                (egui::Color32::from_rgb(44, 44, 46), egui::Color32::from_rgb(240, 240, 240), egui::Color32::from_rgb(150, 165, 185))
+            } else {
+                (p.side, p.text, p.weak)
+            };
+            // the corner beside the face (or at the edge, for mine) of the last bubble of a run is the small one
+            let tail = |mine: bool| {
+                let r: u8 = 18;
+                let t: u8 = if last { 4 } else { r };
+                if mine { egui::CornerRadius { nw: r, ne: r, sw: r, se: t } } else { egui::CornerRadius { nw: r, ne: r, sw: t, se: r } }
+            };
             let row = if m.mine {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                     for (i, a) in m.files.iter().enumerate() {
                         attachment(ui, p, &paths[i], a, col);
                         ui.add_space(4.);
                     }
-                    if !m.text.trim().is_empty() {
                     ui.scope(|ui| {
                         ui.set_max_width((col * 0.82).max(80.));
-                        egui::Frame::new()
-                            .fill(p.bubble)
-                            .corner_radius(16)
-                            .inner_margin(Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                let text = RichText::new(&m.text).color(p.text).line_height(Some(21.));
-                                ui.add(egui::Label::new(text).halign(egui::Align::Min).selectable(true));
-                            });
+                        if m.text.trim().is_empty() {
+                            meta_line(ui, &m.id, &clock, mine_stamp, mark);
+                        } else {
+                            bubble(ui, &m.id, &m.text, mine_fill, mine_ink, &clock, mine_stamp, mark, tail(true));
+                        }
                     });
-                    }
-                    if last {
-                        ui.label(time);
-                    }
                 })
             } else {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.;
-                    if first {
-                        direct_avatar(ui, name, face, 36.);
-                    } else {
-                        ui.add_space(36.);
+                // the other person's words, at the left: no face and no name, the conversation is with them
+                ui.vertical(|ui| {
+                    for (i, a) in m.files.iter().enumerate() {
+                        attachment(ui, p, &paths[i], a, col);
+                        ui.add_space(4.);
                     }
-                    ui.vertical(|ui| {
-                        ui.set_max_width((col - 50.).max(120.));
-                        if first {
-                            ui.label(RichText::new(name).small().bold().color(p.text));
-                        }
-                        for (i, a) in m.files.iter().enumerate() {
-                            attachment(ui, p, &paths[i], a, col);
-                            ui.add_space(4.);
-                        }
-                        if !m.text.trim().is_empty() {
-                        ui.scope(|ui| {
-                            ui.set_max_width(((col - 50.) * 0.9).max(120.));
-                            egui::Frame::new()
-                                .fill(p.side)
-                                .corner_radius(10)
-                                .inner_margin(Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    let text = RichText::new(&m.text).color(p.text).line_height(Some(21.));
-                                    ui.add(egui::Label::new(text).selectable(true));
-                                });
-                        });
-                        }
-                        if last {
-                            ui.label(time);
+                    ui.scope(|ui| {
+                        ui.set_max_width((col * 0.82).max(80.));
+                        if m.text.trim().is_empty() {
+                            meta_line(ui, &m.id, &clock, their_stamp, None);
+                        } else {
+                            bubble(ui, &m.id, &m.text, their_fill, their_ink, &clock, their_stamp, None, tail(false));
                         }
                     });
                 })
@@ -694,6 +720,106 @@ impl Direct {
         }
         // room for the floating box
         ui.add_space(room);
+    }
+}
+
+/// How far a message of mine has got.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    /// Not sent anywhere yet.
+    Pending,
+    /// With the platform, waiting for the other person to come online.
+    Queued,
+    /// Arrived on the other person's device.
+    Delivered,
+    /// Read: the mark is bright.
+    Read,
+}
+
+impl Mark {
+    fn tip(self) -> &'static str {
+        match self {
+            Mark::Pending => "待发送",
+            Mark::Queued => "已发送，待对方上线",
+            Mark::Delivered => "已送达",
+            Mark::Read => "已读",
+        }
+    }
+}
+
+/// Room kept at the right end of a line for the mark of a message.
+const TICKS_W: f32 = 19.0;
+/// The size of the time in a bubble.
+const CLOCK_SIZE: f32 = 12.5;
+
+/// The mark of a message of mine: a small circle with a tick in it. Grey until the other person has read it, then
+/// bright (fainter still while it has not left, or not arrived).
+fn paint_ticks(ui: &mut egui::Ui, salt: &str, right: f32, cy: f32, mark: Mark, ink: egui::Color32) {
+    let colour = match mark {
+        Mark::Read => ink,
+        Mark::Delivered => ink.gamma_multiply(0.55),
+        Mark::Queued | Mark::Pending => ink.gamma_multiply(0.38),
+    };
+    let radius = 6.5;
+    let centre = egui::pos2(right - radius, cy);
+    let stroke = egui::Stroke::new(1.25, colour);
+    ui.painter().circle_stroke(centre, radius - 0.6, stroke);
+    let points = vec![centre + egui::vec2(-2.7, 0.2), centre + egui::vec2(-0.8, 2.2), centre + egui::vec2(2.9, -2.2)];
+    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(1.35, colour)));
+    let area = egui::Rect::from_center_size(centre, egui::vec2(radius * 2.0 + 4.0, radius * 2.0 + 4.0));
+    ui.interact(area, ui.make_persistent_id(("dm-ticks", salt)), egui::Sense::hover()).tip(mark.tip());
+}
+
+/// A message as a bubble, as wide as its words need: the time (with the ticks, for mine) at the end of the last
+/// line, or under it when that line is full.
+#[allow(clippy::too_many_arguments)]
+fn bubble(ui: &mut egui::Ui, salt: &str, text: &str, fill: egui::Color32, ink: egui::Color32, clock: &str, clock_ink: egui::Color32, mark: Option<Mark>, radius: egui::CornerRadius) {
+    use egui::text::{LayoutJob, TextFormat};
+    const MARGIN: egui::Margin = egui::Margin { left: 13, right: 12, top: 7, bottom: 7 };
+    let side = f32::from(MARGIN.left) + f32::from(MARGIN.right);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::FontId::proportional(CLOCK_SIZE);
+    let clock_w = ui.painter().layout_no_wrap(clock.to_string(), small.clone(), clock_ink).size().x;
+    let room = clock_w + 12.0 + if mark.is_some() { TICKS_W } else { 0.0 };
+    let mut job = LayoutJob::default();
+    job.append(text, 0.0, TextFormat { font_id: body, color: ink, line_height: Some(21.0), ..Default::default() });
+    // how the text falls in the room there is, and whether the time fits after its last line
+    let room_for_text = (ui.available_width() - side).max(60.0);
+    let mut measured = job.clone();
+    measured.wrap.max_width = room_for_text;
+    let galley = ui.painter().layout_job(measured);
+    let last = galley.rows.last().map_or(0.0, |r| r.rect().right());
+    let fits = last + room <= room_for_text;
+    // the width of what is inside the bubble: exactly what is needed (a pixel over, so that the text never wraps again)
+    let inner = (if fits { galley.size().x.max(last + room) } else { galley.size().x }).ceil() + 1.0;
+    // the bubble is put where its column says (at the right, for mine) and is only as wide as that
+    ui.allocate_ui_with_layout(egui::vec2(inner + side, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        egui::Frame::new().fill(fill).corner_radius(radius).inner_margin(MARGIN).show(ui, |ui| {
+            ui.set_width(inner);
+            let label = ui.add(egui::Label::new(job).selectable(true));
+            let right = label.rect.left() + inner;
+            let line = if fits { label.rect.bottom() - 9.5 } else { label.rect.bottom() + 8.5 };
+            if !fits {
+                ui.add_space(16.0);
+            }
+            let ticks = if mark.is_some() { TICKS_W } else { 0.0 };
+            ui.painter().text(egui::pos2(right - ticks, line), egui::Align2::RIGHT_CENTER, clock, small, clock_ink);
+            if let Some(mark) = mark {
+                paint_ticks(ui, salt, right, line, mark, clock_ink);
+            }
+        });
+    });
+}
+
+/// The time (and ticks) of a message that has no words, under its pictures or files.
+fn meta_line(ui: &mut egui::Ui, salt: &str, clock: &str, ink: egui::Color32, mark: Option<Mark>) {
+    let small = egui::FontId::proportional(CLOCK_SIZE);
+    let galley = ui.painter().layout_no_wrap(clock.to_string(), small, ink);
+    let ticks = if mark.is_some() { TICKS_W } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + ticks + 2.0, 14.0), egui::Sense::hover());
+    ui.painter().galley(egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, ink);
+    if let Some(mark) = mark {
+        paint_ticks(ui, salt, rect.right() - 2.0, rect.center().y, mark, ink);
     }
 }
 

@@ -222,3 +222,42 @@ fn files_travel_with_a_message_and_are_kept_by_both_ends() {
     let many: Vec<Blob> = (0..7).map(|i| Blob { name: format!("{i}"), data: String::new() }).collect();
     assert!(b.history.store("x", &many).is_err());
 }
+#[test]
+fn a_message_left_at_the_platform_is_taken_in_when_the_device_comes_online() {
+    use base64::Engine;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = device(&tmp.path().join("a").join("state.json"), 1, 2);
+    let mut b = device(&tmp.path().join("b").join("state.json"), 2, 1);
+    let (ka, kb, eve) = (secure::Identity::generate(), secure::Identity::generate(), secure::Identity::generate());
+    // b is signed in on device "b-dev"; it knows a's device "a-dev" from the directory
+    b.mail = Some(network::Mail {
+        base: "http://127.0.0.1:9".into(),
+        token: "t".into(),
+        device: "b-dev".into(),
+        identity: kb.clone(),
+        repaint: std::sync::Arc::new(|| {}),
+    });
+    b.devices.insert("a-dev".into(), (1, ka.public_bytes()));
+    // a writes while b is offline: the message is only a sealed packet
+    a.drafts.insert(2, "while you were away".into());
+    a.enqueue(2);
+    let packet = a.history.list(2)[0].packet(&a.history);
+    let bytes = serde_json::to_vec(&packet).unwrap();
+    let seal = |by: &secure::Identity, from: &str, to: &str| {
+        let blob = secure::seal_once(by, &kb.public_bytes(), &network::context(from, to), &bytes).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(blob)
+    };
+    let item = |id: u64, from_user: u64, blob: String| serde_json::json!({"id": id, "from_device": "a-dev", "from_user": from_user, "key": "k", "blob": blob});
+    let inbox = |items: Vec<serde_json::Value>| serde_json::from_value::<network::Inbox>(serde_json::json!({"items": items, "more": false})).unwrap();
+    // sealed by another key, for another place, or claimed by another user: dropped
+    b.take_inbox(inbox(vec![item(1, 1, seal(&eve, "a-dev", "b-dev")), item(2, 1, seal(&ka, "a-dev", "other")), item(3, 9, seal(&ka, "a-dev", "b-dev"))]));
+    assert!(b.history.list(1).is_empty());
+    // the real one is taken in, once, however often it is handed over
+    for _ in 0..2 {
+        b.take_inbox(inbox(vec![item(4, 1, seal(&ka, "a-dev", "b-dev"))]));
+    }
+    assert_eq!(b.history.list(1).len(), 1);
+    assert_eq!(b.history.list(1)[0].text, "while you were away");
+    assert!(!b.history.list(1)[0].mine);
+    assert_eq!(b.contacts[0].unread, 1);
+}

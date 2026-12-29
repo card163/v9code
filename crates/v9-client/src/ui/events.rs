@@ -181,7 +181,11 @@ impl App {
                         Event::Choices { thread, .. } | Event::ChoiceSet { thread, .. } | Event::ChoiceFailed { thread, .. } => Some(thread.clone()),
                         _ => None,
                     };
+                    let asked = if let Event::Permission { thread, .. } = &e { Some(thread.clone()) } else { None };
                     self.state.apply(e);
+                    if let Some(id) = asked {
+                        self.answer_waiting(&id);
+                    }
                     if let Some(id) = choices_of {
                         self.restore_choices(&id);
                     }
@@ -221,7 +225,11 @@ impl App {
                             self.push_notice(Some(&id), None, tr("Response ready").to_string());
                         }
                         let needs_notice = !self.questions.contains_key(&id);
-                        if needs_notice && !background {
+                        // a bot answered in a conversation that is not the one in view: the system is told at once
+                        let bot_unseen = needs_notice && !background && self.unwatched(&id, false) && self.state.thread(&id).is_some_and(|t| t.bot_id.is_some());
+                        if bot_unseen {
+                            self.desktop_notice(ctx, &id, tr("Response ready. Click to view.").to_owned());
+                        } else if needs_notice && !background {
                             self.completed_threads.insert(id.clone());
                         }
                         let notice = (background && needs_notice).then(new_id);
@@ -323,6 +331,11 @@ impl App {
     }
 
     pub(super) fn open_notice(&mut self, ctx: &egui::Context, id: String) {
+        // a notice about a person (a team message) opens their conversation
+        if let Some(user) = id.strip_prefix("peer:").and_then(|u| u.parse::<u64>().ok()) {
+            self.show_peer(ctx, user);
+            return;
+        }
         let Some(thread) = self.state.thread(&id) else { return };
         if let Some(project) = thread.project.clone().filter(|p| self.state.project(p).is_some()) {
             self.code.project = Some(project);
@@ -348,7 +361,15 @@ impl App {
         let Some(thread) = self.state.thread(id) else { return };
         let title: String = thread.title.lines().next().unwrap_or_default().chars().take(80).collect();
         let summary = if title.is_empty() { "V9 Code".to_owned() } else { title };
-        let (ctx, clicks, id) = (ctx.clone(), self.notice_clicks.0.clone(), id.to_owned());
+        // a bot's conversation has its own sound; other threads stay quiet as before
+        let sound = if thread.bot_id.is_some() { self.sound_for(alerts::Kind::Bot) } else { None };
+        let face = self.state.thread_bot(id).map(|b| alerts::Face::Bot(b.avatar));
+        self.desktop_alert(ctx, id.to_owned(), summary, body, sound, face);
+    }
+
+    /// A notification of the system; a click on it sends `id` to the window (a thread, or a person).
+    pub(super) fn desktop_alert(&self, ctx: &egui::Context, id: String, summary: String, body: String, sound: Option<&'static str>, face: Option<alerts::Face>) {
+        let (ctx, clicks) = (ctx.clone(), self.notice_clicks.0.clone());
         // Desktop notification services can block while connecting.
         std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
@@ -360,8 +381,19 @@ impl App {
                     }
                 });
             }
+            // the face of the person or bot it is from (made here: a person's picture may have to be fetched).
+            // macOS shows it at the right of the notification; the icon at the left is always the app's own
+            let file = face.as_ref().and_then(alerts::face_file).map(|f| f.to_string_lossy().into_owned());
             let mut notification = notify_rust::Notification::new();
             notification.summary(&summary).body(&body);
+            if let Some(sound) = sound {
+                notification.sound_name(sound);
+            }
+            if let Some(file) = &file {
+                notification.image_path(file);
+                #[cfg(all(unix, not(target_os = "macos")))]
+                notification.icon(file);
+            }
             #[cfg(all(unix, not(target_os = "macos")))]
             notification.action("default", "Open");
             match notification.show() {

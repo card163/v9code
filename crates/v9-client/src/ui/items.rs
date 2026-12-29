@@ -283,6 +283,10 @@ fn user_bubble(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, 
     if t.trim().is_empty() && files.is_empty() && pieces.is_empty() {
         return;
     }
+    // a batch of DingTalk messages handed to a bot: the messages, with the rest folded away
+    if let Some((title, messages)) = dingtalk_batch(t) {
+        return dingtalk_card(ui, thread, t, title, messages, p, col);
+    }
     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         for f in &files {
@@ -309,9 +313,56 @@ fn user_bubble(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, 
         // the bubble hugs its text and sits at the right edge; the text is a label, so it can be selected
         ui.scope(|ui| {
             ui.set_max_width((col * 0.82).max(80.0));
-            egui::Frame::new().fill(p.bubble).corner_radius(16).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                let text = RichText::new(t).color(p.text).line_height(Some(21.0));
+            // dark theme: mine on blue in white, as in a chat with a person; the corner at the sender is the small one
+            let (fill, ink) = if ui.visuals().dark_mode { (Color32::from_rgb(5, 98, 205), Color32::WHITE) } else { (p.bubble, p.text) };
+            egui::Frame::new().fill(fill).corner_radius(egui::CornerRadius { nw: 18, ne: 18, sw: 18, se: 4 }).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                let text = RichText::new(t).color(ink).line_height(Some(21.0));
                 ui.add(egui::Label::new(text).halign(egui::Align::Min).selectable(true));
+            });
+        });
+    });
+}
+
+/// What a DingTalk batch for a bot holds: the conversation's title and the new messages. The rest of its text (who is who,
+/// the open matters, the rules for the bot) is for the bot.
+pub(super) fn dingtalk_batch(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("DingTalk conversation \"")?;
+    let (title, _) = rest.split_once("\" (chat id ")?;
+    let (_, after) = text.split_once("New messages:\n")?;
+    let (messages, _) = after.split_once("\n\nOPEN MATTERS")?;
+    Some((title, messages))
+}
+
+/// A DingTalk batch as a card: the conversation and the new messages, and a link to read all that the bot was sent.
+fn dingtalk_card(ui: &mut egui::Ui, thread: &str, full: &str, title: &str, messages: &str, p: &theme::Palette, col: f32) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    full.hash(&mut h);
+    let id = ui.make_persistent_id(("dingtalk-batch", thread, h.finish()));
+    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let dark = ui.visuals().dark_mode;
+    let (fill, ink) = if dark { (Color32::from_rgb(44, 44, 46), Color32::from_rgb(240, 240, 240)) } else { (p.bubble, p.text) };
+    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+        ui.scope(|ui| {
+            ui.set_max_width((col * 0.92).max(120.0));
+            egui::Frame::new().fill(fill).corner_radius(egui::CornerRadius { nw: 18, ne: 18, sw: 18, se: 4 }).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("DingTalk")).size(12.0).color(p.accent));
+                        ui.add(egui::Label::new(RichText::new(title).size(13.0).bold().color(ink)).truncate());
+                    });
+                    ui.add_space(2.0);
+                    if open {
+                        ui.add(egui::Label::new(RichText::new(full).size(13.0).color(p.weak).line_height(Some(20.0))).selectable(true));
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(messages).color(ink).line_height(Some(21.0))).selectable(true));
+                    }
+                    ui.add_space(4.0);
+                    let link = ui.add(egui::Label::new(RichText::new(if open { tr("Collapse") } else { tr("Read in full") }).size(12.5).color(p.accent)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if link.clicked() {
+                        ui.data_mut(|d| d.insert_temp(id, !open));
+                    }
+                });
             });
         });
     });
@@ -381,40 +432,34 @@ fn bot_voice<'a>(ui: &egui::Ui, text: &'a str) -> Option<(String, u8, &'a str)> 
 /// What a bot put into the conversation as a message: its face and name, and the words in a bubble.
 fn bot_said(ui: &mut egui::Ui, thread: &str, bot: &str, said: &str, p: &theme::Palette, col: f32) {
     let faces: Option<BotFaces> = ui.ctx().data(|d| d.get_temp(ui_key("bot-faces")));
-    let Some(avatar) = faces.and_then(|f| f.all.iter().find(|(n, _)| n == bot).map(|(_, a)| *a)) else {
+    if !faces.is_some_and(|f| f.all.iter().any(|(n, _)| n == bot)) {
         // a bot that is gone: its words, as anyone's
         return user_bubble(ui, thread, said, p, col);
-    };
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.add(super::sidebar::bot_image(ui, avatar, 36.0).corner_radius(9.0));
-        ui.vertical(|ui| {
-            ui.set_max_width((col - 50.0).max(120.0));
-            ui.label(RichText::new(bot).small().bold().color(p.text));
-            egui::Frame::new().fill(p.side).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                markdown(ui, said);
-            });
-        });
+    }
+    // what a bot wrote into the conversation: a bubble at the left, with no face and no name
+    bot_bubble(ui, |ui| markdown(ui, said), col);
+}
+
+/// The other side's words as a bubble at the left: dark grey in the dark theme, the small corner at the sender.
+fn bot_bubble(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui), col: f32) {
+    let p = theme::pal(ui);
+    ui.vertical(|ui| {
+        ui.set_max_width((col * 0.9).max(120.0));
+        egui::Frame::new()
+            .fill(if ui.visuals().dark_mode { Color32::from_rgb(44, 44, 46) } else { p.side })
+            .corner_radius(egui::CornerRadius { nw: 18, ne: 18, sw: 4, se: 18 })
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, content);
     });
 }
 
 fn agent_text(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, col: f32) {
     ui.ctx().data_mut(|d| d.insert_temp(ui_key("cur-thread"), thread.to_string()));
-    let Some((name, avatar, body)) = bot_voice(ui, text) else {
+    let Some((_, _, body)) = bot_voice(ui, text) else {
         return agent_body(ui, thread, text, p, col);
     };
-    // a bot speaks with its face and name, in a bubble
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.add(super::sidebar::bot_image(ui, avatar, 36.0).corner_radius(9.0));
-        ui.vertical(|ui| {
-            ui.set_max_width((col - 50.0).max(120.0));
-            ui.label(RichText::new(&name).small().bold().color(p.text));
-            egui::Frame::new().fill(p.side).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                agent_body(ui, thread, body, p, (col - 90.0).max(100.0));
-            });
-        });
-    });
+    // a bot speaks in a bubble, with no face and no name
+    bot_bubble(ui, |ui| agent_body(ui, thread, body, p, (col - 90.0).max(100.0)), col);
 }
 
 fn agent_body(ui: &mut egui::Ui, thread: &str, text: &str, p: &theme::Palette, col: f32) {
@@ -602,5 +647,21 @@ fn changed_file_row(ui: &mut egui::Ui, thread: &str, checkpoint: &str, f: &crate
     super::file_menu::attach(&resp, &changed_path(ui, thread, &f.path));
     if resp.clicked() {
         actions.push(Action::ShowFile { checkpoint: checkpoint.to_string(), path: f.path.clone() });
+    }
+}
+
+#[cfg(test)]
+mod dingtalk_tests {
+    use super::dingtalk_batch;
+
+    #[test]
+    fn a_dingtalk_batch_gives_its_title_and_its_messages() {
+        let text = "DingTalk conversation \"技术BUG反馈群\" (chat id cid1) needs your attention. I kept following it.\n\nROSTER (who is who):\n- 张三 | role: 后端\n\nEarlier in the conversation (already seen):\n[12-29 09:50:00] 李四: 早\n\nNew messages:\n[12-29 09:55:38] 张鹏飞 (@ me): 可以了\n[12-29 09:56:01] 张鹏飞: 再看下\n\nOPEN MATTERS in this chat:\n(none)\n\nYOUR TASK: ...";
+        let (title, messages) = dingtalk_batch(text).unwrap();
+        assert_eq!(title, "技术BUG反馈群");
+        assert_eq!(messages, "[12-29 09:55:38] 张鹏飞 (@ me): 可以了\n[12-29 09:56:01] 张鹏飞: 再看下");
+        // anything else is a message like any other
+        assert!(dingtalk_batch("hello").is_none());
+        assert!(dingtalk_batch("DingTalk conversation \"x\" (chat id y) without the rest").is_none());
     }
 }

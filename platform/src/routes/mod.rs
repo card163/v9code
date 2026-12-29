@@ -30,6 +30,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/dm/devices", get(messages::directory))
         .route("/api/dm/online", post(messages::online))
         .route("/api/dm/signal", post(messages::signal))
+        .route("/api/dm/mailbox", get(messages::mailbox_get).post(messages::mailbox_put).layer(DefaultBodyLimit::max(34 * 1024 * 1024)))
+        .route("/api/dm/mailbox/ack", post(messages::mailbox_ack))
         .route("/", get(web::index))
         .route("/app.js", get(web::app_js))
         .route("/admin", get(web::admin))

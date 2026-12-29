@@ -39,7 +39,14 @@ impl App {
             let root: std::path::PathBuf = self.state.thread(&id).and_then(|t| t.project.clone()).and_then(|p| self.state.project(&p).map(|p| std::path::PathBuf::from(&p.path))).unwrap_or_else(|| std::path::PathBuf::from(crate::local::chat_dir()));
             ui.ctx().data_mut(|d| d.insert_temp(ui_key(("root", id.clone())), root));
             // the bots in the conversation float over its top, the messages passing behind them
-            let bots = self.state.bot_participants(&id);
+            let mut bots = self.state.bot_participants(&id);
+            // the conversation of a bot has a bar of its own on top (face, name, the state at the right); the floating
+            // faces are for the other bots that take part
+            let own = self.state.thread_bot(&id).map(|b| (b.id.clone(), b.name.trim().to_string(), b.avatar));
+            if let Some((own_id, name, avatar)) = &own {
+                bot_bar(ui, &p, name, *avatar, t);
+                bots.retain(|b| b.3 != *own_id);
+            }
             let strip = egui::Rect::from_min_size(ui.cursor().min - egui::vec2(0.0, 6.0), egui::vec2(ui.available_width(), STRIP_H));
             let top = if bots.is_empty() { 0.0 } else { STRIP_H };
             self.chat_stats = ChatStats::default();
@@ -321,6 +328,35 @@ const GREETING: f32 = 3.2;
 /// its name in bold and what it does. A bot that is working has a ring turning round its face; one that was just
 /// named says "I'm here!" with a smile in a bubble over its head, and one with nothing to do sleeps.
 /// Returns the bot whose face was clicked.
+/// The top of a bot's own conversation: its face and name at the left, and at the right the state of the connection
+/// (and that it is working).
+fn bot_bar(ui: &mut egui::Ui, p: &theme::Palette, name: &str, avatar: u8, t: &Thread) {
+    let (state, dot) = if t.live {
+        (tr("Connected"), egui::Color32::from_rgb(52, 168, 83))
+    } else if t.connecting || t.recovering {
+        (tr("Reconnecting…"), egui::Color32::from_rgb(214, 160, 40))
+    } else {
+        (tr("Disconnected"), p.weak)
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.add(super::sidebar::bot_image(ui, avatar, 36.0).corner_radius(18.0));
+        ui.label(RichText::new(name).size(15.0).bold().color(p.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if t.busy {
+                ui.label(RichText::new(tr("Working…")).size(12.0).color(p.accent));
+                ui.label(RichText::new("·").size(12.0).color(p.weak));
+            }
+            ui.label(RichText::new(state).size(12.0).color(p.weak));
+            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.5, dot);
+        });
+    });
+    let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(line, 0.0, p.line);
+    ui.add_space(4.0);
+}
+
 fn participants_strip(ui: &mut egui::Ui, bots: &[(String, u8, bool, String)], greet: &[(String, f32)], p: &theme::Palette, area: egui::Rect) -> Option<String> {
     use egui::{pos2, vec2, Color32, CornerRadius, Rect};
     let mut open = None;

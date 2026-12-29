@@ -148,7 +148,8 @@ impl App {
     /// The pickers of a thread, right to left: mode next to the agent mark, then effort, then model.
     fn choice_menus(&self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette) {
         if let Some(t) = self.state.thread(id) {
-            // right to left: the mode sits next to the agent mark, then the effort, then the model
+            // right to left: the permissions sit next to the agent mark, then the mode, the effort, the model
+            perm_menu(ui, id, t.perm, actions, p);
             if let Some(c) = t.choices.get(ChoiceKind::Mode) {
                 choice_menu(ui, id, ChoiceKind::Mode, c, actions, p);
             }

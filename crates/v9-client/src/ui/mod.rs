@@ -21,6 +21,7 @@ use crate::theme::{self, Tip};
 
 pub(crate) mod document;
 mod account;
+mod alerts;
 mod admin;
 mod awake;
 mod device_icon;
@@ -112,6 +113,8 @@ enum Action {
     /// Changes the permission mode or the model of a thread's session.
     SetChoice { thread: String, kind: v9_core::acp::ChoiceKind, via: v9_core::acp::Via, value: String },
     Answer { thread: String, req: String, option: Option<String>, label: String },
+    /// The user picked how permission requests of a thread are answered.
+    SetPerm { thread: String, policy: crate::model::PermPolicy },
     RenameRemoteThread(String),
     DeleteThread(String),
     ToggleChanges,
@@ -702,6 +705,7 @@ impl eframe::App for App {
         self.tend_account(ctx);
         let events = self.account.take_direct_events();
         self.direct.tick(self.account.session(), events, self.account.identity(), &self.path, ctx);
+        self.tend_team_messages(ctx);
         self.tend_remote(ctx);
         self.drain(ctx, ui.input(|i| !i.focused || i.viewport().minimized == Some(true)));
         self.pay_assist();

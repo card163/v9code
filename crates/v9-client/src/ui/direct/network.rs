@@ -1,5 +1,56 @@
 use super::*;
 use crate::remote::direct::{Offer, Options};
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+/// What it takes to leave a message for a device at the platform.
+#[derive(Clone)]
+pub(super) struct Mail {
+    pub base: String,
+    pub token: String,
+    pub device: String,
+    pub identity: secure::Identity,
+    pub repaint: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+#[derive(Deserialize)]
+pub(super) struct Item {
+    id: u64,
+    from_device: String,
+    from_user: u64,
+    blob: String,
+}
+/// What waits for this device at the platform.
+#[derive(Deserialize)]
+pub(super) struct Inbox {
+    items: Vec<Item>,
+    #[serde(default)]
+    more: bool,
+}
+/// Who and what a sealed message is for: it opens nowhere else.
+pub(super) fn context(from: &str, to: &str) -> String {
+    format!("v9-dm-mail-v1\n{from}\n{to}")
+}
+fn fetch_inbox(mail: &Mail) -> mpsc::Receiver<Result<Inbox, String>> {
+    let (tx, rx) = mpsc::channel();
+    let mail = mail.clone();
+    std::thread::spawn(move || {
+        let result = request(&mail.base, "GET", "/api/dm/mailbox", Some(&mail.token), None).and_then(|r| {
+            if r.status != 200 {
+                return Err(api_error(&r));
+            }
+            serde_json::from_value(r.body).map_err(|_| "无法读取离线消息".to_owned())
+        });
+        let _ = tx.send(result);
+        (mail.repaint)();
+    });
+    rx
+}
+fn acknowledge(mail: &Mail, ids: Vec<u64>) {
+    let mail = mail.clone();
+    std::thread::spawn(move || {
+        let _ = request(&mail.base, "POST", "/api/dm/mailbox/ack", Some(&mail.token), Some(&serde_json::json!({ "ids": ids })));
+        (mail.repaint)();
+    });
+}
 
 #[derive(Deserialize)]
 pub(super) struct Directory {
@@ -89,6 +140,80 @@ impl Direct {
         }
         self.dial(s, from, call, Some(offer));
     }
+    /// Leaves `packet` at the platform for each device of `peer` that has no open link, sealed for the device's key.
+    pub(super) fn mail(&mut self, peer: u64, packet: &Packet) {
+        let Some(mail) = self.mail.clone() else { return };
+        let linked: HashSet<&String> = self.links.iter().filter(|(_, l)| l.ready()).map(|(d, _)| d).collect();
+        let targets: Vec<(String, [u8; 32])> = self
+            .offline
+            .iter()
+            .filter(|(u, ..)| *u == peer)
+            .map(|(_, d, k)| (d.clone(), *k))
+            .chain(self.devices.iter().filter(|(_, (u, _))| *u == peer).map(|(d, (_, k))| (d.clone(), *k)))
+            .filter(|(d, _)| !linked.contains(d))
+            .collect();
+        let Ok(bytes) = serde_json::to_vec(packet) else { return };
+        let key = packet.key();
+        for (device, public) in targets {
+            let marker = format!("{device}|{key}");
+            if !self.mailed.insert(marker.clone()) {
+                continue;
+            }
+            if let Packet::Text { id, .. } = packet {
+                self.queued.insert(id.clone());
+            }
+            let (mail, bytes, key, failed) = (mail.clone(), bytes.clone(), key.clone(), self.mail_failed.clone());
+            std::thread::spawn(move || {
+                let sent = (|| {
+                    let sealed = secure::seal_once(&mail.identity, &public, &context(&mail.device, &device), &bytes).ok()?;
+                    let body = serde_json::json!({ "to": device, "key": key, "blob": STANDARD.encode(sealed) });
+                    let r = request(&mail.base, "POST", "/api/dm/mailbox", Some(&mail.token), Some(&body)).ok()?;
+                    (r.status == 200).then_some(())
+                })();
+                if sent.is_none() {
+                    failed.lock().unwrap().push(marker);
+                }
+                (mail.repaint)();
+            });
+        }
+    }
+    /// Leaves what was never delivered at the platform, for the devices that are not on a link.
+    fn flush_mail(&mut self) {
+        let pending: Vec<(u64, Packet)> = self
+            .history
+            .chats
+            .iter()
+            .flat_map(|(peer, rows)| rows.iter().filter(|m| m.mine && !m.delivered).map(move |m| (*peer, m)))
+            .map(|(peer, m)| (peer, m.packet(&self.history)))
+            .collect();
+        for (peer, packet) in pending {
+            self.mail(peer, &packet);
+        }
+    }
+    /// Takes in what was left for this device: opens each message with the key of the device that sealed it.
+    pub(super) fn take_inbox(&mut self, inbox: Inbox) {
+        let Some(mail) = self.mail.clone() else { return };
+        let mut taken = Vec::new();
+        for item in inbox.items {
+            // gone from the list (or never on it): nobody to trust it to, so it is dropped
+            taken.push(item.id);
+            let sender = self
+                .devices
+                .get(&item.from_device)
+                .map(|(u, k)| (*u, *k))
+                .or_else(|| self.offline.iter().find(|(_, d, _)| *d == item.from_device).map(|(u, _, k)| (*u, *k)));
+            let Some((user, key)) = sender.filter(|(u, _)| *u == item.from_user) else { continue };
+            let Ok(blob) = STANDARD.decode(&item.blob) else { continue };
+            let Ok(plain) = secure::open_once(&mail.identity, &key, &context(&item.from_device, &mail.device), &blob) else { continue };
+            if let Ok(packet) = serde_json::from_slice::<Packet>(&plain) {
+                self.receive(user, packet);
+            }
+        }
+        if !taken.is_empty() {
+            acknowledge(&mail, taken);
+        }
+        self.fetch_inbox = inbox.more;
+    }
     pub fn tick(
         &mut self,
         session: Option<Session>,
@@ -113,6 +238,9 @@ impl Direct {
                 refresh: true,
                 ..Default::default()
             };
+        }
+        if self.mail.as_ref().is_none_or(|m| m.token != s.token || m.device != s.device) {
+            self.mail = Some(Mail { base: s.base.clone(), token: s.token.clone(), device: s.device.clone(), identity: identity.clone(), repaint: s.repaint.clone() });
         }
         for event in events {
             match event {
@@ -162,6 +290,11 @@ impl Direct {
                     }
                     self.error = None;
                     self.contacts = directory.contacts;
+                    self.offline = directory
+                        .offline
+                        .iter()
+                        .filter_map(|(user, device, key)| Some((*user, device.clone(), secure::parse_public(key)?)))
+                        .collect();
                     self.devices = directory
                         .devices
                         .into_iter()
@@ -186,6 +319,9 @@ impl Direct {
                         self.select(None);
                     }
                     self.summaries();
+                    // what could not be told over a link goes to the platform, and what waits there is taken in
+                    self.flush_mail();
+                    self.fetch_inbox = true;
                     for sig in std::mem::take(&mut self.waiting) {
                         if self.refresh && !self.devices.contains_key(&sig.from) {
                             self.waiting.push(sig);
@@ -198,6 +334,34 @@ impl Direct {
         }
         if self.pending.is_none() && std::mem::take(&mut self.refresh) {
             self.pending = Some(discover(s.clone(), std::mem::take(&mut self.announce)));
+        }
+        // handing over failed: tried again after a while
+        let failed: Vec<String> = std::mem::take(&mut *self.mail_failed.lock().unwrap());
+        if !failed.is_empty() {
+            for marker in &failed {
+                self.mailed.remove(marker);
+            }
+            self.mail_retry = Some(Instant::now() + Duration::from_secs(30));
+        }
+        if self.mail_retry.is_some_and(|t| Instant::now() >= t) {
+            self.mail_retry = None;
+            self.flush_mail();
+        }
+        if let Some(t) = self.mail_retry {
+            ctx.request_repaint_after(t.saturating_duration_since(Instant::now()));
+        }
+        // what waits for this device at the platform (once the directory is fresh: the senders' keys are in it)
+        if let Some(rx) = self.inbox.take() {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => self.inbox = Some(rx),
+                Err(_) | Ok(Err(_)) => {}
+                Ok(Ok(inbox)) => self.take_inbox(inbox),
+            }
+        }
+        if self.inbox.is_none() && !self.refresh && self.pending.is_none() && std::mem::take(&mut self.fetch_inbox) {
+            if let Some(mail) = &self.mail {
+                self.inbox = Some(fetch_inbox(mail));
+            }
         }
         let targets: Vec<_> = self
             .devices

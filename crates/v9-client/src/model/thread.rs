@@ -17,6 +17,46 @@ pub(super) fn transcript(items: &[Item]) -> Option<String> {
     (!keep.trim().is_empty()).then_some(keep.trim_end().to_string())
 }
 
+/// How permission requests of a thread's agent are answered: by the user, by a quick risk check, or always yes.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PermPolicy {
+    /// Ask the user, unless the agent's own settings do not need to ask.
+    #[default]
+    Manual,
+    /// Weigh the risk of each tool call before it runs: low risk goes through, the rest asks.
+    Assisted,
+    /// Run every tool call without asking.
+    AllowAll,
+}
+
+impl PermPolicy {
+    pub const ALL: [PermPolicy; 3] = [PermPolicy::Manual, PermPolicy::Assisted, PermPolicy::AllowAll];
+
+    /// Whether a request titled `title` is answered "allow" without asking the user.
+    pub fn allows(self, title: &str) -> bool {
+        match self {
+            PermPolicy::Manual => false,
+            PermPolicy::AllowAll => true,
+            PermPolicy::Assisted => !is_risky(title),
+        }
+    }
+}
+
+/// A rough risk check of a tool call from its title: reading and searching are low risk; deleting, force
+/// pushing, privileged or piped-to-shell commands, and anything that is not plainly a read, are not.
+pub fn is_risky(title: &str) -> bool {
+    let t = title.to_lowercase();
+    const DANGER: [&str; 24] = [
+        "rm ", "rm -", "rmdir", "sudo", "su ", "chmod", "chown", "mkfs", "dd ", "kill", "shutdown", "reboot",
+        "git push", "git reset", "git clean", "git checkout --", "| sh", "| bash", "curl ", "wget ", "drop ", "delete", "--force", "> /",
+    ];
+    if DANGER.iter().any(|d| t.contains(d)) {
+        return true;
+    }
+    const SAFE: [&str; 14] = ["read", "view", "list", "search", "grep", "glob", "find", "fetch", "ls", "cat ", "git status", "git diff", "git log", "pwd"];
+    !SAFE.iter().any(|s| t.starts_with(s) || t.contains(&format!("`{s}")))
+}
+
 /// What the user last picked for the mode, the model and the effort: kept in the state file so that a
 /// session that is opened again (a reconnect, a restart) goes on with the same picks, not the agent's defaults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -92,6 +132,9 @@ pub struct Thread {
     /// The mode, model and effort the user picked for this thread.
     #[serde(default)]
     pub chosen: Chosen,
+    /// How permission requests of this thread are answered.
+    #[serde(default)]
+    pub perm: PermPolicy,
     /// The thread behind the start page: its agent runs so that the modes and models are there, it is not
     /// listed, and it is dropped when left without a message. The first message makes it an ordinary thread.
     #[serde(default)]

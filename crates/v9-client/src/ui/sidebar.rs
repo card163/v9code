@@ -99,61 +99,64 @@ fn bot_avatar(ui: &mut egui::Ui, index: u8, size: f32, selected: Option<bool>) -
     response.tip(format!("{} {}", tr("Avatar"), index + 1))
 }
 
-// Shared presentation for bot and member conversations. The caller owns navigation.
-struct ConversationRow<'a> {
-    avatar: Option<egui::Image<'a>>,
-    unread: usize,
+/// A conversation in the lists (people of the teams, bots): a card with the round face, the name, the time of
+/// the last message and what it said, and what is unread.
+struct ChatCard<'a> {
+    face: Option<egui::Image<'static>>,
     name: &'a str,
     preview: &'a str,
     timestamp: u64,
+    unread: usize,
     selected: bool,
-    /// A round face (people) rather than a rounded square (bots).
-    round: bool,
 }
 
-fn conversation_row(ui: &mut egui::Ui, row: ConversationRow<'_>) -> egui::Response {
+fn chat_card(ui: &mut egui::Ui, row: ChatCard<'_>) -> egui::Response {
     use egui::{pos2, vec2, Color32, FontId};
     let p = theme::pal(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 65.0), egui::Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hover = response.contains_pointer() || response.has_focus();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 74.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let card = rect.shrink2(vec2(2.0, 2.0));
     let painter = ui.painter().clone();
-    let x = rect.left() + 58.0;
-    let right = rect.right() - 10.0;
-    let y = rect.center().y;
-    if row.selected || hover {
-        painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.bg_fill);
-    } else {
-        painter.hline(x..=right, rect.bottom(), egui::Stroke::new(0.5, p.line));
+    if row.selected {
+        painter.rect_filled(card, 14.0, p.bubble);
+    } else if resp.hovered() {
+        painter.rect_filled(card, 14.0, p.bubble.gamma_multiply(0.55));
     }
-    let avatar = egui::Rect::from_min_size(pos2(rect.left()+10.0, y-19.0), vec2(38.0,38.0));
-    if let Some(image) = &row.avatar {
-        image.clone().corner_radius(if row.round { 19.0 } else { 7.0 }).paint_at(ui, avatar);
-    } else if row.round {
-        widgets::letter_face(&painter, avatar, row.name);
-    } else {
-        painter.rect_filled(avatar, 7.0, Color32::from_rgb(68,108,173));
-        painter.text(avatar.center(), egui::Align2::CENTER_CENTER, row.name.chars().next().unwrap_or('?'), FontId::proportional(18.), Color32::WHITE);
+    // the face
+    let avatar = egui::Rect::from_center_size(pos2(card.left() + 35.0, card.center().y), vec2(46.0, 46.0));
+    match &row.face {
+        Some(image) => image.clone().fit_to_exact_size(avatar.size()).corner_radius(23.0).paint_at(ui, avatar),
+        None => widgets::letter_face(&painter, avatar, row.name),
     }
-    if row.unread > 0 { paint_unread(ui, avatar, row.unread); }
-    let ink = p.text;
-    let muted = p.weak;
-    let line = |text: &str, cy: f32, end: f32, size, color| {
-        let mut job = egui::text::LayoutJob::simple_singleline(text.chars().take(160).collect(), FontId::proportional(size), color);
-        job.wrap = egui::text::TextWrapping::truncate_at_width((end-x).max(1.0));
-        let galley = painter.layout_job(job);
-        painter.galley(pos2(x, cy-galley.size().y/2.0), galley, color);
-    };
+    // what is unread: an orange-red disc at the top right of the face
+    if row.unread > 0 {
+        let text = if row.unread > 99 { "99+".to_string() } else { row.unread.to_string() };
+        let w = if row.unread > 99 { 28.0 } else if row.unread > 9 { 22.0 } else { 17.0 };
+        let badge = egui::Rect::from_center_size(pos2(avatar.right() - 2.0 + (w - 17.0) / 2.0, avatar.top() + 3.0), vec2(w, 17.0));
+        painter.rect_filled(badge, 8.5, Color32::from_rgb(255, 87, 34));
+        painter.text(badge.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(11.0), Color32::WHITE);
+    }
+    let x = avatar.right() + 12.0;
+    let right = card.right() - 14.0;
+    let (top_y, bottom_y) = (card.center().y - 12.0, card.center().y + 13.0);
+    // the time, at the right end of the first line
     let mut end = right;
-    if row.timestamp > 0 && right-x > 75.0 {
+    if row.timestamp > 0 {
         let stamp = usage_resets::local_stamp(row.timestamp);
         let today = usage_resets::local_stamp(usage::now_secs());
         let label = if stamp[..10] == today[..10] { &stamp[11..] } else { &stamp[5..10] };
-        end = painter.text(pos2(right,y-10.0), egui::Align2::RIGHT_CENTER, label, FontId::proportional(11.0), muted).left()-6.0;
+        end = painter.text(pos2(right, top_y), egui::Align2::RIGHT_CENTER, label, FontId::proportional(13.0), p.weak).left() - 10.0;
     }
-    line(row.name, y-10.0, end, 14.5, ink);
-    line(row.preview, y+11.0, right, 12.5, muted);
-    response
+    let mut job = egui::text::LayoutJob::simple_singleline(row.name.chars().take(80).collect(), super::style::bold_font(14.5), p.text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((end - x).max(30.0));
+    let name = painter.layout_job(job);
+    painter.galley(pos2(x, top_y - name.size().y / 2.0), name, p.text);
+    // the last message
+    let mut job = egui::text::LayoutJob::simple_singleline(row.preview.chars().take(160).collect(), FontId::proportional(13.0), p.weak);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(1.0));
+    let galley = painter.layout_job(job);
+    painter.galley(pos2(x, bottom_y - galley.size().y / 2.0), galley, p.weak);
+    resp
 }
 
 impl App {
@@ -269,14 +272,13 @@ impl App {
                         Item::Agent(s) | Item::User(s) => crate::runtime::attachments::bot_of(s).map_or(s.as_str(), |(_, rest)| rest).trim_start().lines().next(),
                         _ => None,
                     })).unwrap_or_else(|| tr("No messages yet"));
-                    let row = ConversationRow {
-                        avatar: Some(bot_image(ui, bot.avatar, 38.0)),
+                    let row = ChatCard {
+                        face: Some(bot_image(ui, bot.avatar, 40.0)),
                         unread: self.state.threads.iter().filter(eligible).map(|t|t.unread_replies).sum(),
                         name: if bot.name.trim().is_empty() { tr("New bot") } else { bot.name.trim() },
                         preview,
                         timestamp: thread.map_or(0, |t| t.last_message_at),
                         selected: selected && self.direct.peer.is_none(),
-                        round: false,
                     };
                     rows.push((row, Some(index), unread.map(|t| t.id.clone()), None));
                 }
@@ -284,7 +286,7 @@ impl App {
                 for (row, bot, thread, peer) in rows {
                     let name = row.name;
                     let response = ui.push_id((bot.map(|i| &self.state.bot.profiles[i].id), peer), |ui| {
-                        conversation_row(ui, row)
+                        chat_card(ui, row)
                     }).inner;
                     if let Some(index) = bot {
                         response.context_menu(|ui| {
@@ -772,8 +774,8 @@ impl App {
             fold.show_body_unindented(ui, |ui| {
                 if !people.is_empty() {
                     for (id, name, face, unread, preview, at) in &people {
-                        let row = ConversationRow { avatar: face.clone(), name, preview, timestamp: *at, unread: *unread, selected: peer == Some(*id), round: true };
-                        if ui.push_id(("team_chat", id), |ui| conversation_row(ui, row)).inner.clicked() {
+                        let card = ChatCard { face: face.clone(), name, preview, timestamp: *at, unread: *unread, selected: peer == Some(*id) };
+                        if ui.push_id(("team_chat", id), |ui| chat_card(ui, card)).inner.clicked() {
                             picked = Some(*id);
                         }
                     }

@@ -90,6 +90,13 @@ impl App {
                 self.backend.send(Cmd::SetChoice { thread, kind, via, value });
             }
             Action::Answer { thread, req, option, label } => self.on_answer(thread, req, option, label),
+            Action::SetPerm { thread, policy } => {
+                if let Some(t) = self.state.thread_mut(&thread) {
+                    t.perm = policy;
+                }
+                // what already waits is answered by the new policy too
+                self.answer_waiting(&thread);
+            }
             Action::Send(thread) => self.send(&thread),
             Action::StartThread => {
                 let (text, images) = (std::mem::take(&mut self.draft.text), std::mem::take(&mut self.draft.images));
@@ -260,6 +267,21 @@ impl App {
         }
         self.draft.text.push_str(&quoted);
         self.draft.text.push('\n');
+    }
+
+    /// Answers the requests of `thread` that wait, as far as its permission policy allows.
+    pub(super) fn answer_waiting(&mut self, thread: &str) {
+        let Some(t) = self.state.thread(thread) else { return };
+        let policy = t.perm;
+        let todo: Vec<(String, String)> = t.items.iter().filter_map(|i| match i {
+            Item::Permission { req, title, answer: None, options } if policy.allows(title) => {
+                allow_option(options).map(|o| (req.clone(), o))
+            }
+            _ => None,
+        }).collect();
+        for (req, option) in todo {
+            self.on_answer(thread.to_string(), req, Some(option), "Allowed automatically".into());
+        }
     }
 
     /// The user answered a permission request: the card shows the answer, the agent gets it.
@@ -631,4 +653,9 @@ impl App {
             self.backend.send(Cmd::Prompt { thread, text: ask.into(), images: vec![] });
         }
     }
+}
+
+/// The option that lets a tool call run once (or, failing that, always).
+pub(super) fn allow_option(options: &[crate::model::OptionRow]) -> Option<String> {
+    options.iter().find(|o| o.kind == "allow_once").or_else(|| options.iter().find(|o| o.kind == "allow_always")).map(|o| o.id.clone())
 }

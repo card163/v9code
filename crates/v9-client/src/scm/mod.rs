@@ -256,7 +256,8 @@ impl Scm {
                         continue;
                     }
                 }
-                ui.scope(|ui| v.body(ui, p, i == active));
+                // one id space per folder: with several open, their commit boxes must not share an id
+                ui.push_id(("scm-folder", i), |ui| v.body(ui, p, i == active));
                 if std::mem::take(&mut v.picked_change) {
                     picked_change = Some(i);
                 }

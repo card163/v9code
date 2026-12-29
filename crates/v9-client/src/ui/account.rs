@@ -49,7 +49,7 @@ impl App {
         let events = self.account.take_team_events();
         self.teams.sync(ctx, self.account.session(), !events.is_empty());
         for body in events.into_iter().filter(|body| !body.is_empty()) {
-            self.push_notice(None, Some("团队动态".into()), body);
+            self.alert(ctx, alerts::Kind::TeamNews, None, "团队动态".into(), body, None);
         }
         if let Some(url) = self.account.take_open_url() {
             ctx.open_url(egui::OpenUrl::new_tab(url.clone()));

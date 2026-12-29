@@ -166,3 +166,24 @@ fn the_safety_code_is_the_same_on_both_screens_and_changes_with_either_key() {
     assert_ne!(on_a, safety_code(&c.public_bytes(), &b.public_bytes()), "another key for a: another code");
     assert_eq!(on_a, safety_code(&a.public_bytes(), &b.public_bytes()), "stable");
 }
+
+#[test]
+fn a_message_for_an_offline_device_opens_only_there_and_only_from_its_sender() {
+    let (alice, bob, eve) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    for message in [&b"hello"[..], &big[..], &b""[..]] {
+        let blob = seal_once(&alice, &bob.public_bytes(), "a>b", message).unwrap();
+        assert_eq!(open_once(&bob, &alice.public_bytes(), "a>b", &blob).unwrap(), message);
+        // not by another receiver, another claimed sender, or in another place
+        assert!(open_once(&eve, &alice.public_bytes(), "a>b", &blob).is_err());
+        assert!(open_once(&bob, &eve.public_bytes(), "a>b", &blob).is_err());
+        assert!(open_once(&bob, &alice.public_bytes(), "a>c", &blob).is_err());
+        // not altered or cut short
+        let mut altered = blob.clone();
+        let last = altered.len() - 1;
+        altered[last] ^= 1;
+        assert!(open_once(&bob, &alice.public_bytes(), "a>b", &altered).is_err());
+        assert!(open_once(&bob, &alice.public_bytes(), "a>b", &blob[..blob.len() - 5]).is_err());
+    }
+    assert!(open_once(&bob, &alice.public_bytes(), "a>b", &[]).is_err());
+}
