@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// How the picture of a notice face is made, when it is needed.
+type FaceImage = Box<dyn FnOnce() -> Option<(Vec<u8>, [usize; 2])>>;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Kind {
     /// A private message from a person of a team.
@@ -52,7 +55,7 @@ pub(super) fn face_file(face: &Face) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let dir = std::env::temp_dir().join("v9-notice-faces");
     std::fs::create_dir_all(&dir).ok()?;
-    let (name, rgba, size): (String, Box<dyn FnOnce() -> Option<(Vec<u8>, [usize; 2])>>, u32) = match face {
+    let (name, rgba, size): (String, FaceImage, u32) = match face {
         Face::Bot(index) => {
             let index = (*index).min(19);
             (

@@ -1507,7 +1507,7 @@ fn chip(ui: &mut egui::Ui, p: &theme::Palette, text: &str) -> bool {
     ui.painter().rect_filled(rect, 14.0, p.bubble);
     ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
     let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(18.0, 18.0));
-    let resp = ui.interact(x, egui::Id::unique(&format!("chip-{text}-{}", rect.min.y as i32)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = ui.interact(x, egui::Id::unique(format!("chip-{text}-{}", rect.min.y as i32)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     paint_x(ui, p, x.center(), 16.0, false, resp.hovered());
     resp.clicked()
 }

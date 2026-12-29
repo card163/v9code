@@ -439,7 +439,7 @@ pub fn parse_pickables(v: &serde_json::Value, groups: bool) -> Vec<Pickable> {
                 .collect()
         })
         .unwrap_or_default();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out.dedup_by(|a, b| a.id == b.id && !a.id.is_empty());
     out
 }

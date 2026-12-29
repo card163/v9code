@@ -73,7 +73,7 @@ pub fn parse_members(v: &serde_json::Value) -> Vec<Pickable> {
             Some(Pickable { id: o["userInfo"]["userId"].as_str().unwrap_or("").to_string(), name, ..Default::default() })
         }).collect())
         .unwrap_or_default();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 

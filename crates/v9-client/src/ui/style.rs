@@ -69,7 +69,7 @@ pub(crate) fn ttc_face_index(data: &[u8], wanted: &str) -> Option<u32> {
                 let (len, at) = (be16(entry + 8)?, be16(entry + 10)?);
                 let raw = data.get(names + strings + at..names + strings + at + len)?;
                 let name: String = if be16(entry)? == 3 || be16(entry)? == 0 {
-                    String::from_utf16_lossy(&raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>())
+                    String::from_utf16_lossy(&raw.chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>())
                 } else {
                     raw.iter().map(|&b| char::from(b)).collect()
                 };
