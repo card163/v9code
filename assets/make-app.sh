@@ -37,4 +37,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key><string>V9 Code uses the microphone for voice input.</string>
 </dict></plist>
 PLIST
+# A local build is only signed by the linker (ad hoc, no Info.plist bound, identifier "v9_client-<hash>"): macOS then
+# refuses every notification ("Desktop notification failed"). Sign the whole bundle ad hoc under its own identifier.
+# (A release is signed afterwards by its own workflow, which replaces this.)
+if [ "$APP" = "target/debug/V9 Code.app" ] || [ "${2:-}" = "--local-run" ]; then
+    codesign --force --deep --sign - --identifier dev.v9code.client "$APP"
+fi
 echo "built $APP"

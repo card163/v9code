@@ -21,6 +21,21 @@ pub enum View {
 /// What a DingTalk monitor listens to (`dws event +listen-im --kind`).
 pub const KINDS: [(&str, &str); 3] = [("all-direct", "Private messages"), ("at-me", "Group messages that @ me"), ("all-group", "All group messages")];
 
+/// How long a listener may stay without any output before the watchdog restarts it.
+const SILENCE: Duration = Duration::from_secs(600);
+
+/// One line in `~/.v9/logs/dingtalk-watch.log`, so that a drop-out can be traced afterwards.
+fn watch_log(msg: &str) {
+    use std::io::Write;
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = std::path::Path::new(&home).join(".v9/logs");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("dingtalk-watch.log")) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "{secs} {msg}");
+    }
+}
+
 /// The resident DingTalk message monitor: a `dws event` child whose NDJSON lines go into SQLite and to the UI.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
@@ -51,10 +66,48 @@ impl Watcher {
                         let err = ch.stderr.take();
                         *c.lock().unwrap() = Some(ch);
                         *st.lock().unwrap() = "Listening".into();
+                        // watchdog: a stream that went half-open keeps the process alive but delivers nothing, and the
+                        // read below would block for ever. Any output counts as a sign of life; after SILENCE without one
+                        // the child is stopped and the loop below connects again.
+                        let last = Arc::new(Mutex::new(std::time::Instant::now()));
+                        let done = Arc::new(AtomicBool::new(false));
+                        {
+                            let (last, done, c, s) = (last.clone(), done.clone(), c.clone(), s.clone());
+                            let label = target.join(" ");
+                            std::thread::spawn(move || {
+                                while !done.load(Ordering::SeqCst) && !s.load(Ordering::SeqCst) {
+                                    std::thread::sleep(Duration::from_secs(5));
+                                    let quiet = last.lock().unwrap().elapsed();
+                                    if quiet < SILENCE || done.load(Ordering::SeqCst) {
+                                        continue;
+                                    }
+                                    watch_log(&format!("[{label}] no output for {}s: restarting the listener", quiet.as_secs()));
+                                    if let Some(ch) = c.lock().unwrap().as_mut() {
+                                        #[cfg(unix)]
+                                        let _ = Command::new("kill").arg(ch.id().to_string()).status();
+                                        #[cfg(not(unix))]
+                                        let _ = ch.kill();
+                                    }
+                                    // it did not obey the polite stop: force it
+                                    for _ in 0..100 {
+                                        if done.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(100));
+                                    }
+                                    if let Some(ch) = c.lock().unwrap().as_mut() {
+                                        let _ = ch.kill();
+                                    }
+                                    return;
+                                }
+                            });
+                        }
                         if let Some(err) = err {
                             let st = st.clone();
+                            let last = last.clone();
                             std::thread::spawn(move || {
                                 for line in BufReader::new(err).lines().map_while(Result::ok) {
+                                    *last.lock().unwrap() = std::time::Instant::now();
                                     let line = line.trim().to_string();
                                     if !line.is_empty() && !line.contains("[event] ready") {
                                         *st.lock().unwrap() = line.chars().take(200).collect();
@@ -64,6 +117,7 @@ impl Watcher {
                         }
                         if let Some(out) = out {
                             for line in BufReader::new(out).lines().map_while(Result::ok) {
+                                *last.lock().unwrap() = std::time::Instant::now();
                                 if let Some(mut m) = crate::cli_store::parse_dingtalk(&line) {
                                     // read at each message, so a change of the choice counts at once
                                     let scope = cli_store::Scope::load();
@@ -86,6 +140,7 @@ impl Watcher {
                                     if let Some(id) = cli_store::insert(&m) {
                                         m.id = id;
                                         if tx.send(m).is_err() {
+                                            done.store(true, Ordering::SeqCst);
                                             return;
                                         }
                                     }
@@ -95,6 +150,8 @@ impl Watcher {
                         if let Some(mut ch) = c.lock().unwrap().take() {
                             let _ = ch.wait();
                         }
+                        done.store(true, Ordering::SeqCst);
+                        watch_log(&format!("[{}] listener ended; reconnecting", target.join(" ")));
                     }
                     Err(e) => *st.lock().unwrap() = e.to_string(),
                 }
