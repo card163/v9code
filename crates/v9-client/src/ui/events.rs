@@ -374,6 +374,7 @@ impl App {
     }
 
     /// A notification of the system; a click on it sends `id` to the window (a thread, or a person).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn desktop_alert(&self, ctx: &egui::Context, id: String, summary: String, body: String, sound: Option<&'static str>, face: Option<alerts::Face>, reply: bool) {
         let (ctx, clicks, replies) = (ctx.clone(), self.notice_clicks.0.clone(), self.notice_replies.0.clone());
         let _ = (&replies, reply);
@@ -434,11 +435,7 @@ impl App {
                                 ctx.request_repaint();
                             }
                         }
-                        notify_rust::NotificationResponse::Default => {
-                            if clicks.send(id.clone()).is_ok() {
-                                ctx.request_repaint();
-                            }
-                        }
+                        notify_rust::NotificationResponse::Default if clicks.send(id.clone()).is_ok() => ctx.request_repaint(),
                         _ => {}
                     });
                 }

@@ -11,7 +11,8 @@ use super::cmd::git;
 use super::*;
 
 /// The outcome of the last pull/push per folder: `None` while it runs.
-static SYNCS: Mutex<Option<HashMap<PathBuf, Option<Result<String, String>>>>> = Mutex::new(None);
+type SyncResults = HashMap<PathBuf, Option<Result<String, String>>>;
+static SYNCS: Mutex<Option<SyncResults>> = Mutex::new(None);
 
 const MAX_DIFF: usize = 60_000;
 

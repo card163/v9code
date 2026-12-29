@@ -326,6 +326,7 @@ pub(crate) mod native {
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static PENDING: OnceLock<CdpPending> = OnceLock::new();
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn enable() {
         ENABLED.store(std::env::var_os("V9_BROWSER").is_none(), Ordering::Release);
     }

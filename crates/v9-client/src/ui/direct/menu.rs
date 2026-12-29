@@ -109,7 +109,7 @@ pub(super) fn show(ctx: &egui::Context, open: &mut Option<Open>, message: &Messa
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(25.0, 25.0), egui::Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     ui.painter().circle_filled(rect.center(), 12.5, if resp.hovered() { l.line } else { l.hover });
-                    icons::paint_scaled(ui.painter(), if state.more { Icon::ChevronDown } else { Icon::ChevronDown }, rect.center(), l.ink, 0.7);
+                    icons::paint_scaled(ui.painter(), Icon::ChevronDown, rect.center(), l.ink, 0.7);
                     if resp.clicked() {
                         state.more = !state.more;
                     }

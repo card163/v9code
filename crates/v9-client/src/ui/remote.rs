@@ -608,8 +608,6 @@ impl App {
         let mut start: Option<Device> = None;
         let mut end: Option<String> = None;
         let mut new_thread: Option<(String, Option<String>)> = None;
-        let needle = needle.to_string();
-        let needle = needle.as_str();
         if !self.account.is_signed_in() {
             return;
         }
@@ -617,8 +615,8 @@ impl App {
         let devices: Vec<Device> = self.account.devices().iter().filter(|d| d.kind == "client" && d.id != self.account.device_id()).cloned().collect();
         let all_empty = devices.is_empty();
         // a device stays when its name matches, or one of its threads does
-        let threads_hit = |id: &str| self.state.threads.iter().any(|t| t.remote.as_ref().is_some_and(|r| r.device == id) && t.title.to_lowercase().contains(&needle));
-        let devices: Vec<Device> = devices.into_iter().filter(|d| needle.is_empty() || d.name.to_lowercase().contains(&needle) || threads_hit(&d.id)).collect();
+        let threads_hit = |id: &str| self.state.threads.iter().any(|t| t.remote.as_ref().is_some_and(|r| r.device == id) && t.title.to_lowercase().contains(needle));
+        let devices: Vec<Device> = devices.into_iter().filter(|d| needle.is_empty() || d.name.to_lowercase().contains(needle) || threads_hit(&d.id)).collect();
         if all_empty || devices.is_empty() {
             return;
         }
@@ -661,7 +659,7 @@ impl App {
                 }
                 if state == CardState::Live {
                     // top-level threads only: the sub-threads are listed under their parent, as on the device
-                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.parent.is_none() && t.remote.as_ref().is_some_and(|r| r.device == device.id) && (needle.is_empty() || device.name.to_lowercase().contains(&needle) || t.title.to_lowercase().contains(&needle))).rev().collect();
+                    let threads: Vec<_> = self.state.threads.iter().filter(|t| t.parent.is_none() && t.remote.as_ref().is_some_and(|r| r.device == device.id) && (needle.is_empty() || device.name.to_lowercase().contains(needle) || t.title.to_lowercase().contains(needle))).rev().collect();
                     let mut projects = self.remote.remote_projects(&device.id);
                     projects.sort_by_key(|p| !p.pinned);
                     let can_start = self.remote.can_start_thread(&device.id);
@@ -674,7 +672,7 @@ impl App {
                         chat_fold.set_open(true);
                     }
                     chat_fold.show_body_unindented(ui, |ui| {
-                        super::sidebar::thread_rows(ui, &chats, &self.state, &needle, actions, selected_id.as_deref(), p);
+                        super::sidebar::thread_rows(ui, &chats, &self.state, needle, actions, selected_id.as_deref(), p);
                     });
                     ui.add_space(6.0);
                     let (mut project_fold, _) = super::widgets::section_head(ui, p, &format!("remote-projects-{}", device.id), tr("Projects"), None);
@@ -703,7 +701,7 @@ impl App {
                                     new_thread = Some((device.id.clone(), project_id.clone()));
                                 }
                             }
-                            super::sidebar::thread_rows(ui, &group, &self.state, &needle, actions, selected_id.as_deref(), p);
+                            super::sidebar::thread_rows(ui, &group, &self.state, needle, actions, selected_id.as_deref(), p);
                         }
                     });
                 }

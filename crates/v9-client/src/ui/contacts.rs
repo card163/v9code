@@ -84,7 +84,7 @@ impl App {
                 p.aliases = n.aliases.clone();
             }
         }
-        out.sort_by(|a, b| plain(&a.remark_or_name()).cmp(&plain(&b.remark_or_name())));
+        out.sort_by_key(|a| plain(&a.remark_or_name()));
         out
     }
 

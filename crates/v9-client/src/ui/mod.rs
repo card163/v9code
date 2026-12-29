@@ -422,7 +422,7 @@ pub struct App {
     permission: permission::Permission,
     notice_clicks: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
     /// What was typed into a notification of the system: which notice (a person) and the words.
-    notice_replies: (std::sync::mpsc::Sender<(String, String)>, std::sync::mpsc::Receiver<(String, String)>),
+    notice_replies: (std::sync::mpsc::Sender<NoticeReply>, std::sync::mpsc::Receiver<NoticeReply>),
     /// The notification center (the bell in the status bar).
     notices: notices::Notices,
     questions: HashMap<String, StreamedQuestion>,
@@ -948,6 +948,8 @@ impl eframe::App for App {
 /// Window layout limits: the least width the sidebar keeps before it folds away, the least the
 /// conversation keeps, the narrowest side pane, and the narrowest window.
 const BAR_HEIGHT: f32 = 44.0;
+/// A notice (a person) and what was typed into it.
+type NoticeReply = (String, String);
 const ACTIVITY_WIDTH: f32 = 48.0;
 const SIDE_MIN: f32 = 230.0;
 const CENTER_MIN: f32 = 440.0;
