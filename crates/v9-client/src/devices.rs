@@ -826,9 +826,12 @@ fn native_browser() -> bool {
     false
 }
 
+/// The calls sent to the sidecar that have no answer yet, by id.
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Reply, String>>>>>;
+
 struct Pw {
     tx: mpsc::UnboundedSender<String>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Reply, String>>>>>,
+    pending: Pending,
     next: AtomicU64,
     _child: tokio::process::Child,
     _tree: Option<Tree>,
@@ -935,7 +938,7 @@ async fn spawn_playwright(node: &std::path::Path, dir: &std::path::Path, lib: &s
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut errors = BufReader::new(child.stderr.take().unwrap()).lines();
     // wait for {"event":"ready"}; if the sidecar dies first, its last error line says why
-    let ready = tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             tokio::select! {
                 line = lines.next_line() => match line {
@@ -951,10 +954,9 @@ async fn spawn_playwright(node: &std::path::Path, dir: &std::path::Path, lib: &s
             }
         }
     }).await.map_err(|_| "the browser did not start".to_string())??;
-    let _ = ready;
     tokio::spawn(async move { while let Ok(Some(_)) = errors.next_line().await {} });
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Reply, String>>>>> = Arc::default();
+    let pending: Pending = Arc::default();
     let waiting = pending.clone();
     tokio::spawn(async move {
         loop {
@@ -1426,7 +1428,7 @@ mod tests {
         let orphans = || {
             let out = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,command="]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).lines()
-                .filter(|l| l.contains("--remote-debugging-pipe") && !l.contains("--type=") && l.trim_start().split_whitespace().nth(1) == Some("1"))
+                .filter(|l| l.contains("--remote-debugging-pipe") && !l.contains("--type=") && l.split_whitespace().nth(1) == Some("1"))
                 .count()
         };
         let before = orphans();

@@ -518,7 +518,8 @@ fn live_input(ui: &mut egui::Ui, resp: &egui::Response, rect: egui::Rect, scale:
     use serde_json::json;
     use std::sync::Mutex;
     // (a press began on the picture, the last pointer position sent, the last press for double clicks)
-    static STATE: Mutex<(bool, Option<(i32, i32)>, Option<(Instant, egui::Pos2, u8)>)> = Mutex::new((false, None, None));
+    type Live = (bool, Option<(i32, i32)>, Option<(Instant, egui::Pos2, u8)>);
+    static STATE: Mutex<Live> = Mutex::new((false, None, None));
     let to_px = |pos: egui::Pos2| ((pos.x - rect.left()) / scale, (pos.y - rect.top()) / scale);
     let name = |b: egui::PointerButton| match b {
         egui::PointerButton::Primary => "left",
