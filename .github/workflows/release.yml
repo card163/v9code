@@ -119,7 +119,7 @@ jobs:
           mkdir -p dist
           case "$RUNNER_OS" in
             macOS)
-              V9_VERSION="${VERSION#v}" ./assets/make-app.sh "$T/v9-client"
+              V9_BUNDLE_PLAYWRIGHT=1 V9_VERSION="${VERSION#v}" ./assets/make-app.sh "$T/v9-client"
               ARCH="${{ matrix.target }}"; ARCH="${ARCH%%-*}"; [ "$ARCH" = aarch64 ] && ARCH=arm64
               PKG="dist/V9-Code-$VERSION-$NAME.pkg"
               if [ -n "$APPLE_CERTIFICATE" ]; then
@@ -134,12 +134,15 @@ jobs:
               tar -czf "dist/v9-proxy-$VERSION-$NAME.tar.gz" -C "$P" v9-proxy install.sh
               ;;
             Linux)
-              tar -czf "dist/V9-Code-$VERSION-$NAME.tar.gz" -C "$T" v9-client
+              P_LINUX="$(mktemp -d)"
+              ./assets/bundle-playwright.sh "$P_LINUX/playwright"
+              cp "$T/v9-client" "$P_LINUX/"
+              tar -czf "dist/V9-Code-$VERSION-$NAME.tar.gz" -C "$P_LINUX" v9-client playwright
               P="$(mktemp -d)"; cp target/x86_64-unknown-linux-musl/release/v9-proxy "$P/"; install -m 755 assets/proxy-install.sh "$P/install.sh"
               tar -czf "dist/v9-proxy-$VERSION-linux-x64-static.tar.gz" -C "$P" v9-proxy install.sh
               ;;
             Windows)
-              (cd target/windows-bundle && 7z a "../../dist/V9-Code-$VERSION-$NAME.zip" v9-client.exe '*.dll' browser)
+              (cd target/windows-bundle && 7z a "../../dist/V9-Code-$VERSION-$NAME.zip" v9-client.exe '*.dll' browser playwright)
               # the installer (Inno Setup is preinstalled on the runner; install it if not)
               command -v iscc >/dev/null || choco install innosetup -y --no-progress
               ISCC="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"

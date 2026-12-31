@@ -84,10 +84,7 @@ impl MessageList<'_> {
             // Transient thoughts do not split a run of tools.
             if matches!(t.items[n], Item::Tool(_)) {
                 let start = n;
-                while n < t.items.len() && (matches!(t.items[n], Item::Tool(_))
-                    || (matches!(t.items[n], Item::Thought(_)) && n + 1 < t.items.len())) {
-                    n += 1;
-                }
+                n = crate::model::tool_run_end(&t.items, start);
                 let tools: Vec<&crate::model::ToolItem> = t.items[start..n].iter().filter_map(|i| if let Item::Tool(t) = i { Some(t) } else { None }).collect();
                 // the review card of this turn, if the turn changed files
                 let changes = t.items[n..].iter().take_while(|i| !matches!(i, Item::User(_))).find_map(|i| if let Item::Changes { files, .. } = i { Some(files.as_slice()) } else { None });

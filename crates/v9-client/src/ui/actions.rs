@@ -57,12 +57,6 @@ impl App {
                 }
                 self.state.selected = Some(id);
             }
-            Action::CloseThreadTab(id) => {
-                if let Some(next) = self.state.close_thread_tab(&id) {
-                    self.apply(Action::Select(next));
-                }
-                self.dirty = true;
-            }
             Action::RenameRemoteThread(id) => self.edit_remote_thread(id, false),
             Action::DeleteThread(id) => {
                 if self.state.thread(&id).is_some_and(|t| t.remote.is_some()) {

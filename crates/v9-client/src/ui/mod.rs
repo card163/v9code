@@ -113,8 +113,6 @@ enum Action {
     RevealProject(String),
     RemoveProject(String),
     Select(String),
-    /// Takes a thread's tab out of the chat view's top bar (the thread stays).
-    CloseThreadTab(String),
     Send(String),
     Stop(String),
     /// Changes the permission mode or the model of a thread's session.
@@ -476,6 +474,7 @@ impl App {
     pub fn from_state(ctx: egui::Context, path: PathBuf, state: State) -> App {
         #[cfg(all(target_os = "macos", not(test)))]
         devices::native::enable();
+        devices::set_ctx(&ctx);
         let repaint = {
             let ctx = ctx.clone();
             Arc::new(move || ctx.request_repaint())
@@ -485,6 +484,7 @@ impl App {
         crate::local::set_agent_terminal(state.agent_terminal);
         crate::local::set_agent_app(state.agent_app);
         crate::local::set_agent_http(state.agent_http);
+        crate::local::set_browser_visible(state.browser_visible);
         crate::voice::set_selected(&state.voice_model);
         // not in tests: the choices are one for the whole process, and every test builds an app (see `skills::CHOICES_TEST_LOCK`)
         if !cfg!(test) {
@@ -786,6 +786,10 @@ impl eframe::App for App {
             return;
         }
         let mut actions = Vec::new();
+        // the agent's browser has started: show it
+        if devices::take_activated() {
+            self.show_tab(Pane::Browser);
+        }
         self.file_window(ui.ctx());
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             actions.push(Action::NewThread);
@@ -862,7 +866,8 @@ impl eframe::App for App {
             }
             self.sidebar(ui, &mut actions);
             // the address book is opened from the team sidebar, and a team project picked there takes its place
-            if self.direct.peer.is_some() || self.state.code_mode || !self.teams.open || self.teams.has_project() || self.source_sidebar || self.settings_open || self.cli.open {
+            // (code mode does not close it: the Team button leaves it on, and the book is drawn before the code view)
+            if self.direct.peer.is_some() || !self.teams.open || self.teams.has_project() || self.source_sidebar || self.settings_open || self.cli.open {
                 self.contacts_open = false;
             }
             if self.bot_editor.is_some() {
@@ -939,6 +944,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // the agent's browsers must not outlive the app
+        devices::shutdown();
         self.dirty = true;
         self.save_soon(true);
     }

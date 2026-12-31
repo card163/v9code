@@ -1081,6 +1081,13 @@ impl App {
         if self.code.tabs.is_empty() {
             self.code.file_front = false;
         }
+        // the open files as tabs at the top of the main window (not in the window's top bar, which is for dragging it)
+        if !self.code.tabs.is_empty() {
+            let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8, 0));
+            egui::Panel::top("code_tabs").exact_size(BAR_HEIGHT).frame(frame).show_separator_line(false).show(ui, |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.code.tab_strip(ui, &p));
+            });
+        }
         if self.code.has_prompt() {
             let frame = egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 14, right: 14, top: 6, bottom: 4 });
             egui::Panel::top("code_close").frame(frame).show_separator_line(false).show(ui, |ui| self.code.close_prompt(ui, &p));

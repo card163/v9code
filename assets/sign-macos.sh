@@ -39,6 +39,25 @@ cat > "$ENT" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
 PLIST
+# the bundled Playwright runtime (Node and Chromium): every Mach-O inside is signed first, innermost first. V8 and
+# Chromium need JIT and unsigned executable memory under the hardened runtime.
+JIT="$TMP/jit.entitlements"
+cat > "$JIT" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.cs.allow-jit</key><true/>
+<key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+<key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>
+PLIST
+if [ -d "$APP/Contents/Resources/playwright" ]; then
+  find "$APP/Contents/Resources/playwright" -type f | while read -r f; do
+    if file "$f" | grep -q "Mach-O"; then
+      codesign --force --options runtime --timestamp --entitlements "$JIT" --sign "$IDENTITY" "$f"
+    fi
+  done
+fi
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/v9-helper"
 codesign --force --options runtime --timestamp --entitlements "$ENT" --sign "$IDENTITY" "$APP"
 for f in "$@"; do

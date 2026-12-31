@@ -126,6 +126,11 @@ pub(super) const SETTINGS_PAGES: [SettingsPage; 12] = [
 
 /// One setting: title and description on the left, its control on the right, a hairline below.
 pub(super) fn setting_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
+    setting_row_with(ui, p, title, desc, 0.55, control);
+}
+
+/// A setting row whose text takes `frac` of the width: a wide one for a small control such as a switch.
+pub(super) fn setting_row_with(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, frac: f32, control: impl FnOnce(&mut egui::Ui)) {
     row_frame(ui, p, |ui| {
         let labels = |ui: &mut egui::Ui| {
             ui.label(RichText::new(title).size(14.0));
@@ -139,7 +144,7 @@ pub(super) fn setting_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, de
             ui.add_space(8.0);
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), control);
         } else {
-            split_row(ui, 0.55, labels, control);
+            split_row(ui, frac, labels, control);
         }
     });
 }
@@ -208,11 +213,30 @@ pub(super) fn segmented(ui: &mut egui::Ui, p: &theme::Palette, current: &mut Str
     });
 }
 
-/// A row with an Off / On switch. Returns the new value when it was changed.
+/// The round switch of the Skills page (its knob slides): blue with the knob at the right when on, grey at the left when
+/// off. Returns its click response.
+pub(super) fn switch(ui: &mut egui::Ui, p: &theme::Palette, id: impl std::hash::Hash + std::fmt::Debug, on: bool) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 22.0), egui::Sense::hover());
+    paint_switch(ui, p, ui.make_persistent_id(id), rect, on)
+}
+
+/// Draws the switch in `rect` and makes it clickable.
+pub(super) fn paint_switch(ui: &mut egui::Ui, p: &theme::Palette, id: egui::Id, rect: egui::Rect, on: bool) -> egui::Response {
+    let resp = ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    // slides between the two ends and fades its colour, over a short moment
+    let t = ui.ctx().animate_bool_with_time(id.with("slide"), on, 0.15);
+    ui.painter().rect_filled(rect, 11.0, p.line.lerp_to_gamma(p.accent, t));
+    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.5, egui::Color32::WHITE);
+    resp
+}
+
+/// A row with a switch. Returns the new value when it was changed.
 pub(super) fn toggle_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, current: bool) -> Option<bool> {
-    let mut on = if current { "on" } else { "off" }.to_string();
-    setting_row(ui, p, title, desc, |ui| {
-        segmented(ui, p, &mut on, &[("off", tr("Off")), ("on", tr("On"))]);
+    let mut clicked = false;
+    // a switch is small: the text gets almost the whole row
+    setting_row_with(ui, p, title, desc, 0.88, |ui| {
+        clicked = switch(ui, p, ("toggle", title), current).clicked();
     });
-    ((on == "on") != current).then_some(on == "on")
+    clicked.then_some(!current)
 }

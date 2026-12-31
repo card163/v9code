@@ -45,6 +45,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Source: "{#BundleDir}\v9-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundleDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundleDir}\browser\*"; DestDir: "{app}\browser"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BundleDir}\playwright\*"; DestDir: "{app}\playwright"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "v9.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

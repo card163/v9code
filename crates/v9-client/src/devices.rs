@@ -1,8 +1,9 @@
 //! A browser and the iOS Simulator that the agent can drive, and the user can watch and use.
 //!
 //! The agent reaches them through the `browser` and `simulator` tools of the proxy's MCP server,
-//! which forward here as `v9/browser` and `v9/simulator` requests. The browser uses system WebKit on macOS by default,
-//! or a private Chromium session over DevTools elsewhere and for V9_BROWSER overrides;
+//! which forward here as `v9/browser` and `v9/simulator` requests. The browser is a Playwright (Node sidecar,
+//! `runtime/playwright.mjs`) Chromium session; the panel opens by itself when it starts. Without Node or Playwright it falls
+//! back to system WebKit on macOS, or a private Chromium session over DevTools, and V9_BROWSER overrides;
 //! the simulator is driven with `xcrun simctl` (and `idb`, when installed, for touch and
 //! keyboard input). The macOS panel embeds WebKit directly. Other panels display frames from [`View`].
 
@@ -96,6 +97,8 @@ pub fn poll(k: Kind) {
         rt().spawn(async move {
             match k {
                 Kind::Browser => {
+                    // Playwright pushes its own frames
+                    if PW.try_lock().is_ok_and(|g| g.is_some()) { return; }
                     if let Some(c) = BROWSER.lock().await.clone() {
                         let _ = browser_shot(&c).await;
                     }
@@ -106,6 +109,34 @@ pub fn poll(k: Kind) {
             }
         });
     }
+}
+
+/// True while the agent's browser is the Playwright one: the panel shows its live picture and sends the user's input.
+pub fn live() -> bool {
+    PW.try_lock().is_ok_and(|g| g.as_ref().is_some_and(|p| p.alive()))
+}
+
+/// The user's mouse and keyboard in the panel, for the Playwright page (no answer comes back).
+pub fn pw_input(input: Value) {
+    if let Ok(g) = PW.try_lock() {
+        if let Some(pw) = g.as_ref() {
+            let _ = pw.tx.send(json!({"input": input}).to_string());
+        }
+    }
+}
+
+static FIT: Mutex<Option<((f32, f32), Instant)>> = Mutex::new(None);
+
+/// The page follows the panel's size (points): sent when it changed, not more than a few times a second.
+pub fn fit(w: f32, h: f32) {
+    let (w, h) = (w.max(200.0).round(), h.max(200.0).round());
+    let mut last = FIT.lock().unwrap();
+    if last.is_some_and(|((lw, lh), at)| ((lw - w).abs() < 6.0 && (lh - h).abs() < 6.0) || at.elapsed() < Duration::from_millis(200)) {
+        return;
+    }
+    *last = Some(((w, h), Instant::now()));
+    drop(last);
+    pw_input(json!({"type": "resize", "width": w, "height": h}));
 }
 
 /// What the user does in the panel.
@@ -172,7 +203,7 @@ pub async fn handle(method: &str, params: Value) -> Result<Value, RpcError> {
     let r = rt()
         .spawn(async move {
             match method.as_str() {
-                "v9/browser" => browser(&params).await,
+                "v9/browser" => { agent_active(); browser(&params).await }
                 "v9/simulator" => simulator(&params).await,
                 other => Err(format!("unknown method {other}")),
             }
@@ -193,6 +224,114 @@ pub async fn handle(method: &str, params: Value) -> Result<Value, RpcError> {
 
 // ---------------------------------------------------------------- the browser (DevTools protocol)
 
+/// Every browser process the app starts (the Playwright sidecar, the WebKit helper, the built-in Chromium): killed together
+/// with everything it started when this is dropped, and by [`shutdown`] when the app quits. Chrome puts its helpers, and
+/// Playwright puts Chrome, in process groups of their own, so a plain kill of the child would leave them running.
+struct Tree {
+    pid: u32,
+    profile: Option<std::path::PathBuf>,
+}
+
+static TREES: Mutex<Vec<(u32, Option<std::path::PathBuf>)>> = Mutex::new(Vec::new());
+
+impl Tree {
+    fn new(pid: Option<u32>, profile: Option<std::path::PathBuf>) -> Option<Tree> {
+        let pid = pid?;
+        TREES.lock().unwrap().push((pid, profile.clone()));
+        Some(Tree { pid, profile })
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        TREES.lock().unwrap().retain(|(p, _)| *p != self.pid);
+        kill_tree(self.pid);
+        if let Some(dir) = &self.profile {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The app is quitting (statics are not dropped then): take every browser down.
+pub fn shutdown() {
+    let all: Vec<_> = std::mem::take(&mut *TREES.lock().unwrap());
+    for (pid, profile) in all {
+        kill_tree(pid);
+        if let Some(dir) = profile {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Kills a process, everything below it (found before anything dies) and each one's process group.
+fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        fn children(pid: u32, out: &mut Vec<u32>) {
+            let kids = std::process::Command::new("/usr/bin/pgrep").args(["-P", &pid.to_string()]).output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            for kid in kids.split_whitespace().filter_map(|k| k.parse::<u32>().ok()) {
+                out.push(kid);
+                children(kid, out);
+            }
+        }
+        let kill = |target: String| { let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &target]).stdout(Stdio::null()).stderr(Stdio::null()).status(); };
+        let mut all = Vec::new();
+        children(pid, &mut all);
+        for p in all.iter().rev() {
+            kill(format!("-{p}"));
+            kill(p.to_string());
+        }
+        kill(format!("-{pid}"));
+        kill(pid.to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
+/// Browsers a Playwright sidecar left when it was killed outright (an older build, a crash): Chrome started with a debugging
+/// pipe whose other end is gone and whose parent is now `launchd` (pid 1). Nothing can use them again.
+#[cfg(unix)]
+fn sweep_orphan_playwright() {
+    let Ok(out) = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,command="]).output() else { return };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        // the columns are padded: split on runs of blanks
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (it.next().and_then(|p| p.parse::<u32>().ok()), it.next()) else { continue };
+        let cmd = line;
+        if ppid != "1" || !cmd.contains("--remote-debugging-pipe") || !cmd.contains("playwright_chromiumdev_profile") || cmd.contains("--type=") {
+            continue;
+        }
+        kill_tree(pid);
+        if let Some(dir) = cmd.split("--user-data-dir=").nth(1).and_then(|r| r.split(" --").next()) {
+            let _ = std::fs::remove_dir_all(dir.trim());
+        }
+    }
+}
+
+/// A browser left behind by an app that crashed or was killed (its Drop never ran): found by its profile folder, whose
+/// name carries the owner's process id, and killed when that owner is gone.
+#[cfg(unix)]
+fn sweep_stale_browsers() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(owner) = name.strip_prefix("v9-browser-profile-").and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let alive = owner == std::process::id()
+            || std::process::Command::new("/bin/kill").args(["-0", &owner.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        if alive { continue; }
+        let pids = std::process::Command::new("/usr/bin/pgrep").args(["-f", "--", &format!("--user-data-dir={}", entry.path().display())]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        for pid in pids.split_whitespace().filter_map(|p| p.parse::<u32>().ok()) {
+            kill_tree(pid);
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
 /// The requests sent to the browser that wait for their answer, by message id.
 type CdpPending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
@@ -202,6 +341,8 @@ struct Cdp {
     next: AtomicU64,
     session: String,
     _child: Option<tokio::process::Child>,
+    /// Declared after `_child`: when this goes the whole browser goes, not just its first process.
+    _tree: Option<Tree>,
 }
 
 static BROWSER: tokio::sync::Mutex<Option<Arc<Cdp>>> = tokio::sync::Mutex::const_new(None);
@@ -280,7 +421,9 @@ async fn webkit() -> Result<Arc<Cdp>, String> {
     let mut child = Command::new(crate::mac_helper().map_err(|e| e.to_string())?)
         .arg("--webkit").arg(VIEW_W.to_string()).arg(VIEW_H.to_string())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true)
+        .process_group(0)
         .spawn().map_err(|e| format!("Cannot start bundled WebKit helper: {e}"))?;
+    let tree = Tree::new(child.id(), None);
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -302,7 +445,7 @@ async fn webkit() -> Result<Arc<Cdp>, String> {
         }
         waiting.lock().unwrap().clear();
     });
-    let session = Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: Some(child) });
+    let session = Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: Some(child), _tree: tree });
     session.call("Page.navigate", json!({"url":"about:blank"})).await?;
     Ok(session)
 }
@@ -328,7 +471,8 @@ pub(crate) mod native {
 
     #[cfg_attr(test, allow(dead_code))]
     pub fn enable() {
-        ENABLED.store(std::env::var_os("V9_BROWSER").is_none(), Ordering::Release);
+        // the embedded WebKit view is opt-in now: the panel shows the Playwright browser
+        ENABLED.store(std::env::var("V9_BROWSER_ENGINE").is_ok_and(|v| v == "webkit"), Ordering::Release);
     }
 
     pub fn enabled() -> bool {
@@ -356,7 +500,7 @@ pub(crate) mod native {
                 unsafe { v9_web_request(input.as_ptr(), receive) };
             }
         });
-        Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: None })
+        Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: None, _tree: None })
     }
 
     pub extern "C" fn url_changed(ptr: *const c_char) {
@@ -379,6 +523,8 @@ async fn launch() -> Result<Arc<Cdp>, String> {
         }
     }
     let path = chromium_executable()?;
+    #[cfg(unix)]
+    sweep_stale_browsers();
     let profile = std::env::temp_dir().join(format!("v9-browser-profile-{}", std::process::id()));
     let mut cmd = Command::new(&path);
     cmd.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio", "--disable-gpu"])
@@ -391,7 +537,10 @@ async fn launch() -> Result<Arc<Cdp>, String> {
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("cannot start {path}: {e}"))?;
+    let tree = Tree::new(child.id(), Some(profile.clone()));
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let mut lines = BufReader::new(stderr).lines();
     let ws = tokio::time::timeout(Duration::from_secs(20), async {
@@ -430,7 +579,7 @@ async fn launch() -> Result<Arc<Cdp>, String> {
         // the browser is gone: wake everything still waiting
         waiting.lock().unwrap().clear();
     });
-    let mut cdp = Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: Some(child) };
+    let mut cdp = Cdp { tx, pending, next: AtomicU64::new(1), session: String::new(), _child: Some(child), _tree: tree };
     let target = cdp.call("Target.createTarget", json!({"url": "about:blank"})).await?;
     let attached = cdp.call("Target.attachToTarget", json!({"targetId": target["targetId"], "flatten": true})).await?;
     cdp.session = attached["sessionId"].as_str().ok_or("the browser gave no session")?.to_string();
@@ -542,6 +691,14 @@ async fn center_of(c: &Cdp, a: &Value) -> Result<(f64, f64), String> {
 
 async fn browser(a: &Value) -> Result<Reply, String> {
     let action = a["action"].as_str().ok_or("\"action\" is required")?;
+    if !native_browser() {
+        match playwright().await {
+            Ok(pw) => return pw.call(a).await,
+            // asked for a visible window: say why it is not there instead of quietly running headless
+            Err(e) if crate::local::browser_visible() => return Err(e),
+            Err(e) => eprintln!("Playwright unavailable ({e}), using the built-in browser"),
+        }
+    }
     let c = browser_session().await?;
     let mut text = String::new();
     match action {
@@ -633,6 +790,268 @@ async fn press(c: &Cdp, key: &str) -> Result<(), String> {
         }
         None if key.chars().count() == 1 => c.call("Input.insertText", json!({"text": key})).await.map(|_| ()),
         None => Err(format!("unknown key {key}")),
+    }
+}
+
+// ---------------------------------------------------------------- the browser (Playwright)
+
+const PLAYWRIGHT_JS: &str = include_str!("runtime/playwright.mjs");
+
+/// Set when a browser session starts; the window takes it and shows the browser tab.
+static ACTIVATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Playwright could not be set up (no Node, no network): use the built-in browser from then on.
+static PW_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// When the agent last used the browser: a call after a pause opens the panel again, a burst of calls does not.
+static LAST_AGENT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn agent_active() {
+    let mut last = LAST_AGENT.lock().unwrap();
+    if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+        ACTIVATED.store(true, Ordering::Release);
+        if let Some(c) = CTX.get() { c.request_repaint(); }
+    }
+    *last = Some(Instant::now());
+}
+
+/// True once a browser session has started since the last call: the right pane should open.
+pub fn take_activated() -> bool {
+    ACTIVATED.swap(false, Ordering::AcqRel)
+}
+
+fn native_browser() -> bool {
+    #[cfg(target_os = "macos")]
+    return native::enabled();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+struct Pw {
+    tx: mpsc::UnboundedSender<String>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Reply, String>>>>>,
+    next: AtomicU64,
+    _child: tokio::process::Child,
+    _tree: Option<Tree>,
+}
+
+static PW: tokio::sync::Mutex<Option<Arc<Pw>>> = tokio::sync::Mutex::const_new(None);
+
+impl Pw {
+    async fn call(&self, args: &Value) -> Result<Reply, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        if self.tx.send(json!({"id": id, "args": args}).to_string()).is_err() {
+            self.pending.lock().unwrap().remove(&id);
+            return Err("the browser has closed".into());
+        }
+        match tokio::time::timeout(Duration::from_secs(90), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("the browser has closed".into()),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err("the browser timed out".into())
+            }
+        }
+    }
+
+    fn alive(&self) -> bool {
+        !self.tx.is_closed()
+    }
+}
+
+fn find_tool(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let extra = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(std::path::PathBuf::from);
+    std::env::split_paths(&path).chain(extra)
+        .flat_map(|d| [d.join(name), d.join(format!("{name}.exe")), d.join(format!("{name}.cmd"))])
+        .find(|p| p.is_file())
+}
+
+/// `~/.v9/playwright`: the sidecar script and the `playwright-core` package it uses.
+fn playwright_dir() -> std::path::PathBuf {
+    dirs::home_dir().unwrap_or_else(|| ".".into()).join(".v9").join("playwright")
+}
+
+/// The Playwright runtime that ships with the app (`assets/bundle-playwright.sh`): Node, playwright-core and, on
+/// macOS, Chromium. macOS keeps it in `Contents/Resources/playwright`, Windows and Linux next to the executable.
+fn bundled_playwright() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [dir.join("../Resources/playwright"), dir.join("playwright")].into_iter()
+        .find(|d| d.join(if cfg!(windows) { "node.exe" } else { "node" }).is_file() && d.join("node_modules/playwright-core").is_dir())
+}
+
+/// With "Show the agent's browser window" on: a headed run of the installed Chrome. Without Chrome the agent is told.
+fn visible_envs() -> Result<Vec<(&'static str, std::path::PathBuf)>, String> {
+    if !crate::local::browser_visible() { return Ok(vec![]); }
+    let chrome = chrome_path().ok_or("The browser window needs Google Chrome (or Edge, Chromium) installed, or turn off \"Show the agent's browser window\" in Settings.")?;
+    Ok(vec![("V9_PLAYWRIGHT_HEADED", "1".into()), ("V9_PLAYWRIGHT_CHROME", chrome.into())])
+}
+
+/// Drops the running Playwright browser so the next use starts a new one (the setting changed).
+pub fn reset_browser() {
+    rt().spawn(async {
+        *PW.lock().await = None;
+        PW_FAILED.store(false, Ordering::Release);
+        *LAST_AGENT.lock().unwrap() = None;
+    });
+}
+
+async fn install_step(program: &std::path::Path, args: &[&str], dir: &std::path::Path) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir).stdin(Stdio::null()).kill_on_drop(true);
+    if let Some(bin) = program.parent() {
+        // npm runs `node` from PATH
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
+        cmd.env("PATH", joined);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+        .await.map_err(|_| "installing Playwright timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else {
+        Err(String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("install failed").to_string())
+    }
+}
+
+async fn spawn_playwright(node: &std::path::Path, dir: &std::path::Path, lib: &std::path::Path, envs: &[(&str, std::path::PathBuf)]) -> Result<Arc<Pw>, String> {
+    use tokio::io::AsyncWriteExt;
+    let script = dir.join("sidecar.mjs");
+    if std::fs::read_to_string(&script).ok().as_deref() != Some(PLAYWRIGHT_JS) {
+        std::fs::write(&script, PLAYWRIGHT_JS).map_err(|e| e.to_string())?;
+    }
+    let mut cmd = Command::new(node);
+    cmd.arg(&script).arg(lib).arg(VIEW_W.to_string()).arg(VIEW_H.to_string())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    for (k, v) in envs { cmd.env(k, v); }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start node: {e}"))?;
+    let tree = Tree::new(child.id(), None);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut errors = BufReader::new(child.stderr.take().unwrap()).lines();
+    // wait for {"event":"ready"}; if the sidecar dies first, its last error line says why
+    let ready = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) if l.contains("\"ready\"") => return Ok(()),
+                    Ok(Some(_)) => {}
+                    _ => {
+                        let mut all = String::new();
+                        while let Ok(Some(l)) = errors.next_line().await { if !l.trim().is_empty() && all.len() < 4000 { all.push_str(&l); all.push('\n'); } }
+                        return Err(all);
+                    }
+                },
+                l = errors.next_line() => { if !matches!(l, Ok(Some(_))) { tokio::time::sleep(Duration::from_millis(50)).await; } }
+            }
+        }
+    }).await.map_err(|_| "the browser did not start".to_string())??;
+    let _ = ready;
+    tokio::spawn(async move { while let Ok(Some(_)) = errors.next_line().await {} });
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Reply, String>>>>> = Arc::default();
+    let waiting = pending.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                line = rx.recv() => {
+                    let Some(mut line) = line else { break };
+                    line.push('\n');
+                    if stdin.write_all(line.as_bytes()).await.is_err() { break; }
+                }
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    match v["event"].as_str() {
+                        Some("url") => { let u = v["url"].as_str().unwrap_or("").to_string(); update(Kind::Browser, |view| view.url = u); }
+                        Some("frame") => {
+                            if let Ok(img) = STANDARD.decode(v["image"].as_str().unwrap_or("")) { set_image(Kind::Browser, img); }
+                        }
+                        _ => {
+                            let Some(id) = v["id"].as_u64() else { continue };
+                            let Some(tx) = waiting.lock().unwrap().remove(&id) else { continue };
+                            let image = v["image"].as_str().and_then(|s| STANDARD.decode(s).ok());
+                            if let Some(img) = &image { set_image(Kind::Browser, img.clone()); }
+                            let _ = tx.send(match v["error"].as_str() {
+                                Some(e) => Err(e.to_string()),
+                                None => Ok(Reply { text: v["text"].as_str().unwrap_or("").to_string(), image }),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // the browser is gone: wake everything still waiting
+        waiting.lock().unwrap().clear();
+    });
+    Ok(Arc::new(Pw { tx, pending, next: AtomicU64::new(1), _child: child, _tree: tree }))
+}
+
+/// The running Playwright session, started (and installed, the first time) on demand.
+async fn playwright() -> Result<Arc<Pw>, String> {
+    let mut slot = PW.lock().await;
+    if let Some(pw) = slot.as_ref().filter(|p| p.alive()) {
+        return Ok(pw.clone());
+    }
+    if PW_FAILED.load(Ordering::Acquire) {
+        return Err("Playwright setup failed earlier".into());
+    }
+    let result = async {
+        let dir = playwright_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        sweep_orphan_playwright();
+        set_status(Kind::Browser, "Starting the browser…");
+        if let Some(bundle) = bundled_playwright() {
+            // offline: everything comes with the app
+            let node = bundle.join(if cfg!(windows) { "node.exe" } else { "node" });
+            let mut envs = vec![("PLAYWRIGHT_BROWSERS_PATH", bundle.join("browsers"))];
+            if let Some(chrome) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("browser").join("chrome.exe"))).filter(|c| c.is_file()) {
+                envs.push(("V9_PLAYWRIGHT_CHROME", chrome));
+            }
+            envs.extend(visible_envs()?);
+            return spawn_playwright(&node, &dir, &bundle, &envs).await
+                .map_err(|e| e.lines().find(|l| l.contains("Error") || l.contains("error")).unwrap_or(e.lines().next().unwrap_or("the browser did not start")).trim().to_string());
+        }
+        // a build without the bundle (development): install playwright-core and Chromium on first use
+        let node = find_tool("node").ok_or("Node.js is not installed")?;
+        // keep the package out of any project's way
+        if !dir.join("package.json").exists() { let _ = std::fs::write(dir.join("package.json"), "{\"name\":\"v9-playwright\",\"private\":true,\"type\":\"module\"}"); }
+        if !dir.join("node_modules").join("playwright-core").is_dir() {
+            set_status(Kind::Browser, "Installing Playwright…");
+            let npm = find_tool("npm").ok_or("npm is not installed")?;
+            install_step(&npm, &["install", "--no-audit", "--no-fund", "playwright-core"], &dir).await?;
+        }
+        set_status(Kind::Browser, "Starting the browser…");
+        let envs = visible_envs()?;
+        match spawn_playwright(&node, &dir, &dir, &envs).await {
+            Ok(pw) => Ok(pw),
+            Err(e) if e.contains("xecutable doesn't exist") || e.contains("playwright install") => {
+                // the browser binary is missing: download Chromium once
+                set_status(Kind::Browser, "Downloading the browser…");
+                let cli = dir.join("node_modules").join("playwright-core").join("cli.js");
+                install_step(&node, &[&cli.to_string_lossy(), "install", "chromium-headless-shell"], &dir).await?;
+                spawn_playwright(&node, &dir, &dir, &envs).await
+            }
+            Err(e) => Err(e.lines().find(|l| l.contains("Error") || l.contains("error")).unwrap_or(e.lines().next().unwrap_or("the browser did not start")).trim().to_string()),
+        }
+    }.await;
+    match result {
+        Ok(pw) => {
+            set_status(Kind::Browser, "");
+            *slot = Some(pw.clone());
+            Ok(pw)
+        }
+        Err(e) => {
+            if !crate::local::browser_visible() { PW_FAILED.store(true, Ordering::Release); }
+            set_status(Kind::Browser, "");
+            Err(e)
+        }
     }
 }
 
@@ -894,14 +1313,137 @@ mod tests {
         }
         let r = handle("v9/browser", json!({"action": "navigate", "url": "data:text/html,<title>hi</title><button id=b onclick=\"document.title='clicked'\">Go</button>"})).await.unwrap();
         assert!(r["image"]["data"].as_str().is_some_and(|d| d.len() > 100));
+        // Playwright (not the built-in fallback) answered, and the panel is asked to open
+        assert!(PW.lock().await.is_some(), "Playwright did not start");
+        assert!(take_activated());
+        assert!(!take_activated(), "only the start opens the panel");
         let e = handle("v9/browser", json!({"action": "elements"})).await.unwrap();
         assert!(e["text"].as_str().unwrap().contains("button#b"), "{e}");
         handle("v9/browser", json!({"action": "click", "selector": "#b"})).await.unwrap();
         let t = handle("v9/browser", json!({"action": "text"})).await.unwrap();
         assert!(t["text"].as_str().unwrap().starts_with("clicked"), "{t}");
+        let snap = handle("v9/browser", json!({"action": "snapshot"})).await.unwrap();
+        assert!(snap["text"].as_str().unwrap().contains("clicked") || snap["text"].as_str().unwrap().contains("Go"), "{snap}");
         handle("v9/browser", json!({"action":"eval","expression":"document.body.innerHTML='<input id=q>'"})).await.unwrap();
         handle("v9/browser", json!({"action":"type","selector":"#q","text":"你好 V9"})).await.unwrap();
         let result = handle("v9/browser", json!({"action":"eval","expression":"Promise.resolve(document.querySelector('#q').value)"})).await.unwrap();
         assert_eq!(result["text"], "\"你好 V9\"");
+    }
+
+    /// The Settings switch: off is headless, on opens the installed Chrome as a window. Opens a window: `-- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn browser_visible_switch() {
+        assert!(crate::local::browser_visible(), "on by default");
+        crate::local::set_browser_visible(false);
+        reset_browser();
+        let ua = |v: Value| v["text"].as_str().unwrap().to_string();
+        let off = handle("v9/browser", json!({"action":"eval","expression":"navigator.userAgent"})).await.unwrap();
+        assert!(ua(off).contains("HeadlessChrome"));
+        crate::local::set_browser_visible(true);
+        reset_browser();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let on = handle("v9/browser", json!({"action":"eval","expression":"navigator.userAgent"})).await.unwrap();
+        assert!(!ua(on).contains("Headless"), "the window is a normal Chrome");
+        crate::local::set_browser_visible(false);
+        reset_browser();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let back = handle("v9/browser", json!({"action":"eval","expression":"navigator.userAgent"})).await.unwrap();
+        assert!(ua(back).contains("HeadlessChrome"));
+    }
+
+    /// The panel is the live page: frames arrive on their own, and mouse, keys and size go back. `-- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn browser_live_panel() {
+        handle("v9/browser", json!({"action": "navigate", "url": "data:text/html,<input id=q style=\"width:200px;height:30px\"><div style=\"height:3000px\"></div>"})).await.unwrap();
+        assert!(live());
+        let seq = view(Kind::Browser).seq;
+        fit(640.0, 480.0);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(view(Kind::Browser).seq > seq, "frames are pushed without anyone asking");
+        pw_input(json!({"type": "mouse", "kind": "down", "x": 40, "y": 15, "button": "left", "buttons": 1}));
+        pw_input(json!({"type": "mouse", "kind": "up", "x": 40, "y": 15, "button": "left", "buttons": 0}));
+        pw_input(json!({"type": "text", "text": "live"}));
+        pw_input(json!({"type": "wheel", "x": 100, "y": 100, "dx": 0, "dy": 200}));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let r = handle("v9/browser", json!({"action": "eval", "expression": "JSON.stringify([q.value, innerWidth, innerHeight, scrollY > 0])"})).await.unwrap();
+        assert_eq!(r["text"], "\"[\\\"live\\\",640,480,true]\"", "{r}");
+    }
+
+    fn browsers_of(dir: &std::path::Path) -> usize {
+        let out = std::process::Command::new("/usr/bin/pgrep").args(["-f", "--", &format!("--user-data-dir={}", dir.display())]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).split_whitespace().count()
+    }
+
+    /// The built-in Chromium (no Playwright): dropped, it takes its helpers and profile with it; a browser left by a
+    /// dead app is swept at the next start. Runs real Chrome: `-- --ignored --test-threads=1`
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore]
+    async fn fallback_browser_is_cleaned_up() {
+        let chrome = chrome_path().expect("needs Chrome");
+        std::env::set_var("V9_BROWSER", &chrome);
+        PW_FAILED.store(true, Ordering::Release);
+        *PW.lock().await = None;
+        let profile = std::env::temp_dir().join(format!("v9-browser-profile-{}", std::process::id()));
+        handle("v9/browser", json!({"action": "navigate", "url": "data:text/html,<p>x</p>"})).await.unwrap();
+        assert!(browsers_of(&profile) > 0, "the browser runs");
+        // dropped: everything goes
+        *BROWSER.lock().await = None;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(browsers_of(&profile), 0, "no process of the browser is left");
+        assert!(!profile.exists(), "its profile folder is gone");
+
+        // an orphan of an app that died: owner id 999999 is not running
+        let dead = std::env::temp_dir().join("v9-browser-profile-999999");
+        let mut orphan = std::process::Command::new(&chrome)
+            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--disable-gpu"])
+            .arg(format!("--user-data-dir={}", dead.display()))
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(browsers_of(&dead) > 0);
+        sweep_stale_browsers();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = orphan.wait();
+        assert_eq!(browsers_of(&dead), 0, "the orphan was swept");
+        assert!(!dead.exists());
+        std::env::remove_var("V9_BROWSER");
+        PW_FAILED.store(false, Ordering::Release);
+    }
+
+    /// A sidecar killed outright leaves its Chrome behind (that is how older builds and crashes ended); the next start
+    /// sweeps it. Runs a real browser: `-- --ignored --test-threads=1`
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore]
+    async fn killed_sidecar_leaves_nothing_after_the_next_start() {
+        use std::io::{BufRead, Write};
+        let node = find_tool("node").unwrap();
+        let dir = playwright_dir();
+        let script = dir.join("sidecar.mjs");
+        std::fs::write(&script, PLAYWRIGHT_JS).unwrap();
+        let orphans = || {
+            let out = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,command="]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines()
+                .filter(|l| l.contains("--remote-debugging-pipe") && !l.contains("--type=") && l.trim_start().split_whitespace().nth(1) == Some("1"))
+                .count()
+        };
+        let before = orphans();
+        // a window (headed Chrome) is the kind that stays when its parent dies; the headless one quits with its pipe
+        let mut child = std::process::Command::new(node).arg(&script).arg(&dir).arg("1000").arg("700")
+            .env("V9_PLAYWRIGHT_HEADED", "1").env("V9_PLAYWRIGHT_CHROME", chrome_path().expect("needs Chrome"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut ready).unwrap();
+        let _ = child.stdin.as_mut().unwrap().flush();
+        std::thread::sleep(Duration::from_millis(1500));
+        child.kill().unwrap(); // SIGKILL: no cleanup of any kind
+        let _ = child.wait();
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(orphans(), before + 1, "the killed sidecar left its browser behind");
+        sweep_orphan_playwright();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(orphans(), before, "the sweep removed it");
     }
 }

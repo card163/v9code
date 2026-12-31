@@ -125,7 +125,7 @@ impl Bot {
 impl State {
     /// A first run: the agent permissions in Settings start on.
     pub fn fresh() -> State {
-        State { agent_terminal: true, agent_app: true, agent_http: true, ..Default::default() }
+        State { agent_terminal: true, agent_app: true, agent_http: true, browser_visible: true, ..Default::default() }
     }
 }
 
@@ -240,6 +240,9 @@ pub struct State {
     /// Agents may make network requests from this computer (the first request to a host asks).
     #[serde(default = "yes")]
     pub agent_http: bool,
+    /// The agent's browser opens as a real Chrome window (the installed Google Chrome) instead of running headless.
+    #[serde(default = "yes")]
+    pub browser_visible: bool,
     #[serde(default, deserialize_with = "read_bots")]
     pub bot: Bots,
     /// Bots that help with private chats with team members.

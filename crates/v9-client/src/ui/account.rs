@@ -258,10 +258,9 @@ impl App {
             self.account.set_device_name(&name);
         }
         setting_row(ui, p, tr("Platform"), "", |ui| {
-            // right to left: the state, then the address
+            // only the state: the platform's address is not shown
             let (state, color) = if self.account.is_online() { (tr("Connected"), ONLINE_GREEN) } else { (tr("Reconnecting…"), p.weak) };
             ui.label(RichText::new(state).color(color));
-            ui.label(RichText::new(self.account.platform()).color(p.weak));
         });
         self.account_devices(ui, p);
         setting_row(ui, p, tr("Sign out"), tr("Removes the sign-in from this computer."), |ui| {

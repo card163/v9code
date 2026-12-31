@@ -4,7 +4,7 @@ use super::*;
 use crate::theme::Tip;
 
 impl CodeView {
-    /// The strip above the center: one tab per open file (the conversations have theirs in the chat view).
+    /// The strip at the top of the main window: one tab per open file (the conversations have theirs in the chat view).
     pub fn tab_strip(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut switch = None;
         let mut close = None;

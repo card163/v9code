@@ -210,7 +210,21 @@ pub fn delete_person(id: i64) {
 /// Stores a message and returns its row id. A message stored before (same event id) comes back only when this
 /// copy tells that it @ mentions the user and the first copy did not (the group's stream can be faster).
 pub fn insert(m: &Incoming) -> Option<i64> {
+    // the streams run on threads of their own: look-up and insert of one message must not interleave
+    static INSERTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSERTING.lock().unwrap_or_else(|e| e.into_inner());
     let c = open().ok()?;
+    // The event id names a delivery, not the message: the same message can come twice (two streams, or the stream and
+    // the bus) under two ids. The same chat, sender, millisecond and text is the same message: use the first copy's id.
+    let mut m = m.clone();
+    if let Ok(first) = c.query_row(
+        "SELECT event_id FROM cli_messages WHERE source = ?1 AND chat_id = ?2 AND sender = ?3 AND time = ?4 AND content = ?5 ORDER BY id LIMIT 1",
+        params![m.source, m.chat_id, m.sender, m.time, m.content],
+        |r| r.get::<_, String>(0),
+    ) {
+        m.event_id = first;
+    }
+    let m = &m;
     let n = c
         .execute(
             "INSERT OR IGNORE INTO cli_messages (source, event_id, sender, conversation, chat_id, mentioned, content, time, notified, direct) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9)",
@@ -517,6 +531,22 @@ mod tests {
         let scope = Scope { groups_only: true, people_only: true, groups: vec![("cidA".into(), "Bugs".into())], people: vec![("李森".into(), String::new())] };
         scope.save();
         assert_eq!(Scope::load(), scope);
+    }
+
+    #[test]
+    fn one_message_delivered_twice_under_two_event_ids_is_stored_once() {
+        let _db = DB.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("v9-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("V9_CLIENT_DB", dir.join("t.db"));
+        let m = |event: &str, mentioned: bool| Incoming { source: "dingtalk".into(), event_id: event.into(), sender: "A".into(), chat_id: "cidT".into(), mentioned, content: "hi".into(), time: 7, ..Default::default() };
+        let first = insert(&m("e1", false));
+        assert!(first.is_some());
+        assert!(insert(&m("e2", false)).is_none(), "the second delivery is the same message");
+        // the second copy knows it @ mentions the user: that is handed on once
+        assert_eq!(insert(&m("e3", true)), first);
+        assert!(insert(&m("e4", true)).is_none());
+        assert_eq!(recent("dingtalk", 10).iter().filter(|x| x.chat_id == "cidT").count(), 1);
     }
 
     #[test]

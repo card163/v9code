@@ -439,10 +439,7 @@ fn skill_row(ui: &mut egui::Ui, p: &theme::Palette, skill: &Skill, on: bool, con
         icons::paint(ui.painter(), Icon::Trash, egui::Rect::from_center_size(bin.center(), egui::vec2(16.0, 16.0)), if confirming { p.bad } else { p.weak });
         out.bin = r.clicked();
     }
-    let sw = ui.interact(switch, ui.make_persistent_id(("skill_switch", &skill.id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().rect_filled(switch, 11.0, if on { p.accent } else { p.line });
-    let knob = if on { switch.right_center() - egui::vec2(11.0, 0.0) } else { switch.left_center() + egui::vec2(11.0, 0.0) };
-    ui.painter().circle_filled(knob, 8.5, egui::Color32::WHITE);
+    let sw = paint_switch(ui, p, ui.make_persistent_id(("skill_switch", &skill.id)), switch, on);
     if sw.clicked() {
         out.switched = Some(!on);
     }

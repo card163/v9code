@@ -22,6 +22,10 @@ HELPER="$(dirname "$BIN")/v9-helper"
 cp "$HELPER" "$APP/Contents/MacOS/v9-helper.tmp.$$"
 mv -f "$APP/Contents/MacOS/v9-helper.tmp.$$" "$APP/Contents/MacOS/v9-helper"
 cp assets/v9.icns "$APP/Contents/Resources/v9.icns"
+# the agent's browser: Node, playwright-core and Chromium, so nothing is downloaded on first use (releases set this)
+if [ "${V9_BUNDLE_PLAYWRIGHT:-}" = 1 ]; then
+    ./assets/bundle-playwright.sh "$APP/Contents/Resources/playwright"
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

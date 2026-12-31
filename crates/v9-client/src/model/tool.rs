@@ -59,6 +59,39 @@ impl ToolItem {
     }
 }
 
+/// Where the run of tools that starts at `start` (a tool) ends, exclusive: the conversation folds it into one
+/// group. Thoughts do not split a run, unless one is the last item (the agent is still thinking).
+pub fn tool_run_end(items: &[super::Item], start: usize) -> usize {
+    let mut n = start;
+    while n < items.len() && (matches!(items[n], super::Item::Tool(_)) || (matches!(items[n], super::Item::Thought(_)) && n + 1 < items.len())) {
+        n += 1;
+    }
+    n
+}
+
+/// The tools of the last run of `items`, grouped as the conversation does.
+pub fn last_tool_run(items: &[super::Item]) -> Vec<&ToolItem> {
+    let (mut n, mut last) = (0, (0, 0));
+    while n < items.len() {
+        if matches!(items[n], super::Item::Tool(_)) {
+            let end = tool_run_end(items, n);
+            last = (n, end);
+            n = end;
+        } else {
+            n += 1;
+        }
+    }
+    items[last.0..last.1].iter().filter_map(|i| if let super::Item::Tool(t) = i { Some(t) } else { None }).collect()
+}
+
+/// The text the conversation shows for a run of tools: the one tool's explanation, or the group's summary.
+pub fn run_headline(tools: &[&ToolItem]) -> String {
+    match tools {
+        [one] => one.explanation(),
+        _ => tool_summary(tools),
+    }
+}
+
 pub fn tool_summary(tools: &[&ToolItem]) -> String {
     let mut labels = Vec::new();
     let mut failed = 0;

@@ -5,7 +5,7 @@ use super::*;
 /// A quiet "Sonnet 5.5" button that opens, above it, the options the agent offers for `kind`:
 /// the first four with their number keys, the rest under a submenu.
 pub(super) fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, c: &v9_core::acp::Choice, actions: &mut Vec<Action>, p: &theme::Palette) {
-    let current = c.current_name();
+    let current = tr(c.current_name());
     let current = if current.chars().count() > 28 { format!("{}…", current.chars().take(27).collect::<String>()) } else { current.to_string() };
     let resp = ui
         .add(egui::Button::new(RichText::new(current).size(14.0).color(if kind == ChoiceKind::Model { p.text } else { p.weak })).frame(false))
@@ -29,7 +29,7 @@ pub(super) fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, c: 
         }
         if c.options.len() > SHOWN {
             ui.separator();
-            ui.menu_button(format!("  {}", tr("More models")), |ui| {
+            ui.menu_button(format!("  {}", if kind == ChoiceKind::Model { tr("More models") } else { tr("More modes") }), |ui| {
                 ui.set_width(230.0);
                 for (n, o) in c.options.iter().enumerate().skip(SHOWN) {
                     if choice_row(ui, option_row(o, c, None), p) {
@@ -51,7 +51,7 @@ pub(super) fn choice_menu(ui: &mut egui::Ui, thread: &str, kind: ChoiceKind, c: 
 /// The reasoning effort: its own quiet button beside the mode, opening the levels above it.
 pub(super) fn effort_menu(ui: &mut egui::Ui, thread: &str, e: &v9_core::acp::Choice, actions: &mut Vec<Action>, p: &theme::Palette) {
     let resp = ui
-        .add(egui::Button::new(RichText::new(e.current_name()).size(14.0).color(p.weak)).frame(false))
+        .add(egui::Button::new(RichText::new(tr(e.current_name())).size(14.0).color(p.weak)).frame(false))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .tip(tr("Effort"));
     let mut pick: Option<usize> = None;
@@ -135,7 +135,7 @@ struct ChoiceRow<'a> {
 
 /// The row of a choice menu for option `o` of `c`.
 fn option_row<'a>(o: &'a v9_core::acp::ChoiceOption, c: &v9_core::acp::Choice, number: Option<usize>) -> ChoiceRow<'a> {
-    ChoiceRow { name: &o.name, description: &o.description, current: o.value == c.current, number }
+    ChoiceRow { name: tr(&o.name), description: tr(&o.description), current: o.value == c.current, number }
 }
 
 /// One roomy menu row: the name on the left, a blue check (current) or its number key on the right.

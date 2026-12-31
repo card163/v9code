@@ -344,9 +344,19 @@ fn shell_candidates() -> Vec<(std::ffi::OsString, Vec<String>)> {
     }
     #[cfg(not(windows))]
     {
+        // a login shell reads the profile files, so PATH and the user's variables are there even
+        // when the app was started from the Dock/Finder with a bare environment
         if let Some(s) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) {
-            v.push((s, vec![]));
+            let mut args = vec!["-l".to_string()];
+            if Path::new(&s).file_name().is_some_and(|n| n == "zsh") {
+                // no padding line before each prompt: the panel lays old output out again at a new width
+                // (tab switch, resize) and that line would wrap into a blank row
+                args.extend(["+o".into(), "PROMPT_SP".into()]);
+            }
+            v.push((s, args));
         }
+        #[cfg(target_os = "macos")]
+        v.push(("/bin/zsh".into(), vec!["-l".into(), "+o".into(), "PROMPT_SP".into()]));
         v.push(("/bin/sh".into(), vec![]));
     }
     v
@@ -405,6 +415,17 @@ pub fn set_agent_http(on: bool) {
 
 pub fn agent_http() -> bool {
     AGENT_HTTP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the agent's browser is a visible Chrome window (Settings; on by default).
+static BROWSER_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_browser_visible(on: bool) {
+    BROWSER_VISIBLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn browser_visible() -> bool {
+    BROWSER_VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn agent_terminal() -> bool {
@@ -466,6 +487,21 @@ impl Shells {
             }
             cmd.env("COLORTERM", "truecolor");
             cmd.env("V9_TERMINAL", "1");
+            // zsh marks a missing final newline with an inverse '%'; when the panel resizes the PTY
+            // right after start, that mark ends up stranded at the top. A user's own setting still wins.
+            #[cfg(not(windows))]
+            cmd.env("PROMPT_EOL_MARK", "");
+            // an app started from the Dock has no LANG: the shell would then print non-ASCII as '?'
+            #[cfg(not(windows))]
+            {
+                let utf8 = |k: &str| std::env::var(k).map(|v| v.to_ascii_lowercase().replace('-', "").contains("utf8")).unwrap_or(false);
+                let set = |k: &str| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false);
+                if !(utf8("LC_ALL") || (!set("LC_ALL") && (utf8("LC_CTYPE") || (!set("LC_CTYPE") && utf8("LANG"))))) {
+                    cmd.env_remove("LC_ALL");
+                    cmd.env("LANG", "en_US.UTF-8");
+                    cmd.env("LC_CTYPE", "en_US.UTF-8");
+                }
+            }
             match pair.slave.spawn_command(cmd) {
                 Ok(c) => {
                     spawned = Some(c);

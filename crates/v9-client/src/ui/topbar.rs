@@ -64,7 +64,7 @@ impl App {
         }
     }
 
-    /// The window controls, title or editor tabs, and right panel controls.
+    /// The window controls, the title, and right panel controls (no tabs: the whole bar drags the window).
     pub(super) fn topbar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let p = theme::pal(ui);
         if self.state.tend_thread_tabs() {
@@ -87,12 +87,12 @@ impl App {
                     });
                     return;
                 }
-                // on the right: the version and the side panel; the tabs take what is left
+                // on the right: the version and the side panel; the rest of the bar is free to drag the window by
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.state.code_mode {
-                        // code mode: the open files are the tabs in this strip (the conversations have theirs in the chat view)
+                        // code mode: the open files have their tabs above the main window (`code_panel`), so this
+                        // strip stays free to drag the window by
                         self.version_button(ui, &p);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.code.tab_strip(ui, &p));
                         return;
                     }
                     if selected.is_none() {
@@ -102,137 +102,11 @@ impl App {
                     if icons::button(ui, Icon::PaneRight, tr("Side panel: changes and terminal"), pane_shown, &p).clicked() {
                         actions.push(Action::TogglePane);
                     }
-                    // the app's version (export and delete are in the right-click menu of a thread and of its tab)
+                    // the app's version (export and delete are in the right-click menu of a thread)
                     self.version_button(ui, &p);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        // as tall as the buttons, so the tabs share one centre line with them
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            self.thread_tab_strip(ui, &p, actions);
-                        });
-                    });
                 });
             });
         });
-    }
-
-    /// The chat view's strip of tabs, one for each thread opened (see `State::thread_tabs`): a click shows the
-    /// thread, the cross (or a middle click) takes the tab away and leaves the thread. The thread of the
-    /// start page, which has no tab yet, is shown as one that cannot be closed.
-    pub(super) fn thread_tab_strip(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>) {
-        let selected = self.state.selected.as_deref();
-        let mut shown: Vec<(&crate::model::Thread, bool)> = self.state.thread_tabs.iter().filter_map(|id| self.state.thread(id)).filter(|t| self.state.visible_thread(t)).map(|t| (t, true)).collect();
-        if let Some(t) = selected.and_then(|id| self.state.thread(id)).filter(|t| t.start) {
-            shown.push((t, false));
-        }
-        // the scroll state of the last frame: (offset, furthest offset), and a scroll the buttons asked for
-        let state_id = egui::Id::NULL.with("thread_tabs_scroll_state");
-        let pending_id = egui::Id::NULL.with("thread_tabs_scroll_to");
-        let seen_id = egui::Id::NULL.with("thread_tabs_seen_selected");
-        let (offset, max_offset) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(state_id)).unwrap_or((0.0, 0.0));
-        let can_left = offset > 1.0;
-        let can_right = offset < max_offset - 1.0;
-        let seen = ui.ctx().data(|d| d.get_temp::<Option<String>>(seen_id)).flatten();
-        let reveal = seen.as_deref() != selected;
-        ui.ctx().data_mut(|d| d.insert_temp(seen_id, selected.map(str::to_string)));
-        let step = 240.0;
-        let mut jump: Option<f32> = None;
-        let strip = |ui: &mut egui::Ui, jump: &mut Option<f32>| {
-            // right button at the right edge, left button at the left edge of the strip: lit when there is more to scroll to
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if scroll_button(ui, Icon::ChevronRight, tr("Scroll tabs right"), can_right, p) {
-                    *jump = Some((offset + step).min(max_offset));
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if scroll_button(ui, Icon::ChevronLeft, tr("Scroll tabs left"), can_left, p) {
-                        *jump = Some((offset - step).max(0.0));
-                    }
-                    self.thread_tab_scroll(ui, p, actions, shown, selected, reveal, state_id, pending_id);
-                });
-            });
-        };
-        strip(ui, &mut jump);
-        if let Some(to) = jump {
-            ui.ctx().data_mut(|d| d.insert_temp(pending_id, to));
-            ui.ctx().request_repaint();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn thread_tab_scroll(&self, ui: &mut egui::Ui, p: &theme::Palette, actions: &mut Vec<Action>, shown: Vec<(&crate::model::Thread, bool)>, selected: Option<&str>, reveal: bool, state_id: egui::Id, pending_id: egui::Id) {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        // This layout contains only the tabs. Accept a vertical wheel as well as horizontal gestures.
-        ui.style_mut().always_scroll_the_only_direction = true;
-        let mut area = egui::ScrollArea::horizontal().id_salt("thread_tabs").max_width(ui.available_width()).auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-        if let Some(to) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(pending_id)) {
-            area = area.horizontal_scroll_offset(to);
-        }
-        let out = area.show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (t, closable) in shown {
-                    let on = selected == Some(t.id.as_str());
-                    let title = if t.title.is_empty() { tr("New thread").to_string() } else { t.title.clone() };
-                    let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font.clone(), if on { p.text } else { p.weak });
-                    job.wrap = egui::text::TextWrapping { max_width: 170.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                    let galley = ui.painter().layout_job(job);
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 66.0, theme::TOP_TAB_HEIGHT), egui::Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).tip(title);
-                    resp.context_menu(|ui| {
-                        theme::menu_look(ui);
-                        if closable && ui.button(tr("Close tab")).clicked() {
-                            actions.push(Action::CloseThreadTab(t.id.clone()));
-                            ui.close();
-                        }
-                        if ui.button(tr("Export conversation")).clicked() {
-                            ui.ctx().copy_text(thread_markdown(t));
-                            ui.close();
-                        }
-                        if t.remote.as_ref().is_some_and(|r| r.view.can_edit) && ui.button(tr("Rename")).clicked() {
-                            actions.push(Action::RenameRemoteThread(t.id.clone()));
-                            ui.close();
-                        }
-                        if t.remote.as_ref().is_none_or(|r| r.view.can_edit) && ui.button(tr("Delete thread")).clicked() {
-                            actions.push(Action::DeleteThread(t.id.clone()));
-                            ui.close();
-                        }
-                    });
-                    if on {
-                        ui.painter().rect(rect, 8.0, p.card, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, 8.0, p.bubble);
-                    }
-                    // the mark of the agent the thread talks to, then its title
-                    let brand = super::sidebar::thread_brand(&self.state, t).unwrap_or(icons::Brand::Other);
-                    icons::paint_brand(ui.painter(), brand, egui::pos2(rect.left() + 17.0, rect.center().y), 14.0, p.weak);
-                    // the glyphs centred, without the font's extra line spacing
-                    let text_center = if galley.mesh_bounds.is_positive() { galley.mesh_bounds.center().y } else { galley.rect.center().y };
-                    ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - text_center), galley, p.text);
-                    let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(18.0, 18.0));
-                    let cross = closable.then(|| ui.interact(x, resp.id.with("x"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand));
-                    let (cross_hovered, cross_clicked) = cross.as_ref().map_or((false, false), |c| (c.hovered(), c.clicked()));
-                    if cross_hovered {
-                        ui.painter().rect_filled(x, 5.0, p.line);
-                    }
-                    if closable && (on || resp.hovered() || cross_hovered) {
-                        icons::paint(ui.painter(), Icon::Close, egui::Rect::from_center_size(x.center(), egui::vec2(11.0, 11.0)), p.weak);
-                    } else if t.busy || t.connecting {
-                        // the thread works behind its tab
-                        ui.painter().circle_filled(x.center(), 3.5, p.accent);
-                    }
-                    if closable && (cross_clicked || resp.middle_clicked()) {
-                        actions.push(Action::CloseThreadTab(t.id.clone()));
-                    } else if resp.clicked() && !on {
-                        actions.push(Action::Select(t.id.clone()));
-                    }
-                    // a tab that just became the selected one is brought into view
-                    if on && reveal {
-                        ui.scroll_to_rect(rect, None);
-                    }
-                }
-            });
-        });
-        let max = (out.content_size.x - out.inner_rect.width()).max(0.0);
-        ui.ctx().data_mut(|d| d.insert_temp(state_id, (out.state.clamped_offset().x, max)));
     }
 
     /// The app's version at the right end of the bar, in both modes. A click checks for a newer release;
@@ -344,16 +218,5 @@ impl App {
         if widening && self.side_auto_folded && !pane_max && available - sidebar_width - right >= CENTER_MIN + 20.0 {
             self.show_sidebar();
         }
-    }
-}
-
-/// A scroll arrow of the tab strip: lit and clickable when the tabs can go that way, else dimmed.
-fn scroll_button(ui: &mut egui::Ui, icon: Icon, tip: &str, lit: bool, p: &theme::Palette) -> bool {
-    if lit {
-        icons::button(ui, icon, tip, false, p).clicked()
-    } else {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-        icons::paint(ui.painter(), icon, rect, p.weak.gamma_multiply(0.4));
-        false
     }
 }

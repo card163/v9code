@@ -145,14 +145,11 @@ impl App {
         resp.tip(if agent.is_empty() { status.to_string() } else { format!("{agent}: {status}") });
     }
 
-    /// The pickers of a thread, right to left: mode next to the agent mark, then effort, then model.
+    /// The pickers of a thread, right to left: permissions next to the agent mark, then effort, then model.
+    /// The agent's own mode picker is not shown: its options differ per agent and clash with the permissions.
     fn choice_menus(&self, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>, p: &theme::Palette) {
         if let Some(t) = self.state.thread(id) {
-            // right to left: the permissions sit next to the agent mark, then the mode, the effort, the model
             perm_menu(ui, id, t.perm, actions, p);
-            if let Some(c) = t.choices.get(ChoiceKind::Mode) {
-                choice_menu(ui, id, ChoiceKind::Mode, c, actions, p);
-            }
             if let Some(e) = t.choices.effort.as_ref() {
                 effort_menu(ui, id, &self.limited(ChoiceKind::Effort, e), actions, p);
             }

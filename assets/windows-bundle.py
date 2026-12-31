@@ -62,3 +62,5 @@ if __name__ == "__main__":
         with urllib.request.urlopen(URL, timeout=120) as response, archive.open("wb") as output:
             shutil.copyfileobj(response, output)
         stage(client, dest, archive, vc_runtime())
+    # Node and playwright-core; the browser is the Chromium in browser/
+    subprocess.run(["bash", str(Path(__file__).with_name("bundle-playwright.sh")), str(dest / "playwright"), "--no-browser"], check=True)

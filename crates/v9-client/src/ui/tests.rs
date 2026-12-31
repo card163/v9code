@@ -2321,26 +2321,6 @@ fn a_thread_with_sub_threads_has_a_fold_arrow_that_hides_them() {
     assert!(folded_end < open_end, "{folded_end} < {open_end}");
 }
 
-#[test]
-fn closing_a_thread_tab_keeps_the_thread_and_shows_the_next_tab() {
-    let (mut app, _ctx, first) = chat_app(1, false);
-    let second = app.state.new_thread("c", None);
-    app.state.thread_mut(&second).unwrap().items.push(Item::User("hello".into()));
-    app.state.tend_thread_tabs();
-    app.state.selected = Some(first.clone());
-    app.state.tend_thread_tabs();
-    assert_eq!(app.state.thread_tabs, vec![second.clone(), first.clone()]);
-    // closing the tab of the thread on screen: the neighbour tab's thread comes up, both threads remain
-    app.apply(Action::CloseThreadTab(first.clone()));
-    assert_eq!(app.state.selected.as_deref(), Some(second.as_str()));
-    assert_eq!(app.state.thread_tabs, vec![second.clone()]);
-    assert!(app.state.thread(&first).is_some(), "only the shortcut is gone");
-    // opening the thread again from the list gives it a tab again
-    app.apply(Action::Select(first.clone()));
-    app.state.tend_thread_tabs();
-    assert_eq!(app.state.thread_tabs, vec![second, first]);
-}
-
 
 // ------------------------------------------------------------------ account
 
@@ -3177,55 +3157,6 @@ fn remote_edits_keep_the_manual_title_and_remove_children_on_delete() {
     app.carry_out(HostCmd::DeleteThread { thread: thread.clone() });
     assert!(app.state.thread(&thread).is_none());
     assert!(app.state.thread(&child).is_none());
-}
-
-#[test]
-fn tab_arrows_and_wheel_keep_the_manual_position_until_selection_changes() {
-    let (mut app, ctx, first) = chat_app(1, false);
-    theme::install(&ctx);
-    app.state.thread_tabs = vec![first.clone()];
-    for i in 0..10 {
-        let id = app.state.new_thread("c", None);
-        app.state.thread_mut(&id).unwrap().title = format!("Long conversation number {i}");
-        app.state.thread_tabs.push(id);
-    }
-    app.state.selected = Some(first.clone());
-    let frame = |app: &App, events| {
-        let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520., 48.))), ..Default::default() };
-        let mut output = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                app.thread_tab_strip(ui, &theme::pal(ui), &mut Vec::new());
-            });
-        });
-        output.textures_delta.clear();
-        ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::NULL.with("thread_tabs_scroll_state"))).unwrap().0
-    };
-    let click = |app: &App, x| {
-        let pos = egui::pos2(x, 24.);
-        frame(app, vec![egui::Event::PointerMoved(pos)]);
-        for pressed in [true, false] {
-            frame(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
-        }
-        for _ in 0..30 { frame(app, vec![]); }
-        frame(app, vec![])
-    };
-    frame(&app, vec![]);
-    assert!(click(&app, 497.) > 230.);
-    assert!(click(&app, 497.) > 470.);
-    assert!((click(&app, 23.) - 240.).abs() < 2.);
-    let wheel = |dy| {
-        frame(&app, vec![egui::Event::PointerMoved(egui::pos2(240., 24.))]);
-        frame(&app, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]);
-        for _ in 0..30 { frame(&app, vec![]); }
-        frame(&app, vec![])
-    };
-    let right = wheel(-100.);
-    assert!(right > 250.);
-    assert!(wheel(100.) < right - 10.);
-    assert_eq!(app.state.selected.as_ref(), Some(&first));
-    app.state.selected = app.state.thread_tabs.last().cloned();
-    for _ in 0..30 { frame(&app, vec![]); }
-    assert!(frame(&app, vec![]) > 500.);
 }
 
 #[test]
@@ -4195,4 +4126,16 @@ fn the_address_book_lives_in_the_team_sidebar_and_a_project_picked_there_replace
     app.teams.open = false;
     draw_frame(&mut app, &ctx, &mut frame, vec![]);
     assert!(!app.contacts_open);
+}
+
+#[test]
+fn the_address_book_opens_in_the_team_view_reached_from_code_mode() {
+    let (mut app, ctx, mut frame, _) = account_app();
+    app.sidebar_open = true;
+    // Chat, then Code, then Team: the Team button leaves code mode on
+    app.state.code_mode = true;
+    app.teams.open = true;
+    app.contacts_open = true;
+    draw_frame(&mut app, &ctx, &mut frame, vec![]);
+    assert!(app.contacts_open, "the book stays open although code mode is on");
 }

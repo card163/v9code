@@ -240,6 +240,10 @@ impl App {
                 if icons::button(ui, Icon::Refresh, tr("Reload"), false, &p).clicked() {
                     devices::user(kind, Input::Reload);
                 }
+                // ends the browser process, whatever it is doing (the Dock's Quit does not reach it reliably)
+                if devices::live() && icons::button(ui, Icon::Close, tr("Close the browser"), false, &p).clicked() {
+                    devices::reset_browser();
+                }
                 let id = ui.make_persistent_id("browser-url");
                 if !ui.memory(|m| m.has_focus(id)) {
                     self.browser_url = v.url.clone();
@@ -279,6 +283,8 @@ impl App {
         };
         let size = tex.size_vec2();
         let avail = ui.available_size();
+        let live = kind == Kind::Browser && devices::live();
+        if live { devices::fit(avail.x, avail.y); }
         let scale = (avail.x / size.x).min(avail.y / size.y).min(if kind == Kind::Simulator { 1.6 } else { 4.0 });
         let shown = size * scale;
         let slot_rect = ui.allocate_space(avail).1;
@@ -287,7 +293,9 @@ impl App {
         ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, p.weak.gamma_multiply(0.4)), egui::StrokeKind::Outside);
         let to_px = |pos: egui::Pos2| ((pos.x - rect.left()) / scale, (pos.y - rect.top()) / scale);
-        if kind == Kind::Browser {
+        if live {
+            live_input(ui, &resp, rect, scale);
+        } else if kind == Kind::Browser {
             if resp.clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let (x, y) = to_px(pos);
@@ -500,6 +508,84 @@ impl App {
                     });
                 }
             }
+        }
+    }
+}
+
+/// The live browser picture is used like the page itself: the mouse (move, buttons, wheel, double clicks) and the
+/// keyboard go to Playwright's page once the picture has been clicked.
+fn live_input(ui: &mut egui::Ui, resp: &egui::Response, rect: egui::Rect, scale: f32) {
+    use serde_json::json;
+    use std::sync::Mutex;
+    // (a press began on the picture, the last pointer position sent, the last press for double clicks)
+    static STATE: Mutex<(bool, Option<(i32, i32)>, Option<(Instant, egui::Pos2, u8)>)> = Mutex::new((false, None, None));
+    let to_px = |pos: egui::Pos2| ((pos.x - rect.left()) / scale, (pos.y - rect.top()) / scale);
+    let name = |b: egui::PointerButton| match b {
+        egui::PointerButton::Primary => "left",
+        egui::PointerButton::Secondary => "right",
+        egui::PointerButton::Middle => "middle",
+        _ => "none",
+    };
+    let (events, down) = ui.input(|i| (i.events.clone(), i.pointer.primary_down()));
+    let mut st = STATE.lock().unwrap();
+    for e in &events {
+        match e {
+            egui::Event::PointerButton { pos, button, pressed: true, .. } if rect.contains(*pos) && resp.hovered() => {
+                resp.request_focus();
+                st.0 = true;
+                let clicks = match st.2 {
+                    Some((at, p, n)) if at.elapsed() < Duration::from_millis(400) && p.distance(*pos) < 6.0 => (n + 1).min(3),
+                    _ => 1,
+                };
+                st.2 = Some((Instant::now(), *pos, clicks));
+                let (x, y) = to_px(*pos);
+                devices::pw_input(json!({"type": "mouse", "kind": "down", "x": x, "y": y, "button": name(*button), "buttons": 1, "clicks": clicks}));
+            }
+            // a release counts even outside the picture, after a drag that began on it
+            egui::Event::PointerButton { pos, button, pressed: false, .. } if st.0 => {
+                st.0 = false;
+                let (x, y) = to_px(*pos);
+                let clicks = st.2.map_or(1, |s| s.2);
+                devices::pw_input(json!({"type": "mouse", "kind": "up", "x": x, "y": y, "button": name(*button), "buttons": 0, "clicks": clicks}));
+            }
+            _ => {}
+        }
+    }
+    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|p| (resp.hovered() && rect.contains(*p)) || st.0) {
+        let (x, y) = to_px(pos);
+        let at = (x.round() as i32, y.round() as i32);
+        if st.1 != Some(at) {
+            st.1 = Some(at);
+            devices::pw_input(json!({"type": "mouse", "kind": "move", "x": x, "y": y, "button": if down { "left" } else { "none" }, "buttons": down as u8}));
+        }
+    }
+    drop(st);
+    if resp.hovered() {
+        let d = ui.input(|i| i.smooth_scroll_delta);
+        if d.length() > 0.5 {
+            let (x, y) = ui.input(|i| i.pointer.hover_pos()).map_or((0.0, 0.0), to_px);
+            devices::pw_input(json!({"type": "wheel", "x": x, "y": y, "dx": -d.x / scale, "dy": -d.y / scale}));
+        }
+    }
+    if !resp.has_focus() {
+        return;
+    }
+    // Tab, the arrows and Escape belong to the page now, not to the window's focus movement
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+    const SPECIAL: [&str; 12] = ["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "Home", "End", "PageUp"];
+    for e in &events {
+        match e {
+            egui::Event::Text(t) | egui::Event::Paste(t) if !t.is_empty() => devices::pw_input(json!({"type": "text", "text": t})),
+            egui::Event::Key { key, pressed, modifiers, .. } => {
+                let k = key.name();
+                if SPECIAL.contains(&k) || k == "PageDown" {
+                    devices::pw_input(json!({"type": "key", "key": k, "down": pressed}));
+                } else if *pressed && (modifiers.command || modifiers.ctrl) && k.len() == 1 && !matches!(k, "C" | "V" | "X") {
+                    // Cmd/Ctrl+A, Z, F, ...: the page's own shortcut
+                    devices::pw_input(json!({"type": "key", "key": k, "chord": true}));
+                }
+            }
+            _ => {}
         }
     }
 }

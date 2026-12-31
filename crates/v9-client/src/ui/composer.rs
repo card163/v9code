@@ -1005,13 +1005,19 @@ impl App {
         }
     }
 
-    /// "Working… 2m 47s" with what is running and how many messages wait, above the box.
+    /// "Working… 2m 47s" (or what is running, if the steps above do not say it) with how many messages wait, above the box.
     fn activity_line(&mut self, ui: &mut egui::Ui, id: &str, p: &theme::Palette) {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let secs = self.busy_since.get(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        let doing = self.state.thread(id).and_then(|t| match t.items.last() {
-            Some(Item::Tool(tool)) if matches!(tool.status.as_str(), "pending" | "in_progress") => Some(tool.explanation()),
-            _ => None,
+        // what is running, unless the step group above the box already says the same
+        let doing = self.state.thread(id).and_then(|t| {
+            let Some(Item::Tool(tool)) = t.items.last() else { return None };
+            if !matches!(tool.status.as_str(), "pending" | "in_progress") {
+                return None;
+            }
+            let run = crate::model::last_tool_run(&t.items);
+            let what = tool.explanation();
+            (!crate::model::run_headline(&run).starts_with(&what)).then_some(what)
         });
         let queued = self.queue.get(id).map_or(0, Vec::len);
         ui.horizontal(|ui| {

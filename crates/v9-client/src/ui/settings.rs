@@ -141,6 +141,13 @@ impl App {
                     crate::local::set_agent_http(on);
                     self.dirty = true;
                 }
+                if let Some(on) = toggle_row(ui, p, tr("Show the agent's browser window"), tr("The agent's browser opens as a real Google Chrome window you can watch and use, instead of running in the background. Some sites block background browsers. Needs Google Chrome (or Edge, Chromium) installed. Takes effect on the browser's next start. On by default."), self.state.browser_visible) {
+                    self.state.browser_visible = on;
+                    crate::local::set_browser_visible(on);
+                    // the running browser restarts in the new mode on the agent's next use
+                    crate::devices::reset_browser();
+                    self.dirty = true;
+                }
             }
             "Speech recognition" => self.settings_voice(ui, p),
             "Terminal" => {
