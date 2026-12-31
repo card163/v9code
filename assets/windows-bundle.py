@@ -15,6 +15,16 @@ SOURCE = "https://github.com/ungoogled-software/ungoogled-chromium-windows"
 URL = f"{SOURCE}/releases/download/{VERSION}/ungoogled-chromium_{VERSION}_windows_x64.zip"
 
 
+def git_bash():
+    """Git for Windows' bash: a plain `bash` on a Windows runner is WSL's (System32), which has no distribution."""
+    if os.name == "nt":
+        for var in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(var)
+            if base and (Path(base) / "Git" / "bin" / "bash.exe").exists():
+                return str(Path(base) / "Git" / "bin" / "bash.exe")
+    return "bash"
+
+
 def vc_runtime():
     locator = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
     vs = subprocess.check_output([locator, "-latest", "-products", "*", "-requires",
@@ -63,4 +73,4 @@ if __name__ == "__main__":
             shutil.copyfileobj(response, output)
         stage(client, dest, archive, vc_runtime())
     # Node and playwright-core; the browser is the Chromium in browser/
-    subprocess.run(["bash", str(Path(__file__).with_name("bundle-playwright.sh")), str(dest / "playwright"), "--no-browser"], check=True)
+    subprocess.run([git_bash(), str(Path(__file__).with_name("bundle-playwright.sh")), str(dest / "playwright"), "--no-browser"], check=True)
